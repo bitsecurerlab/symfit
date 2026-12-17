@@ -149,6 +149,16 @@ This verifies the command sandbox only. Applying the same policy to a complete
 Codex evaluation and its MCP worker remains pending; the probe is not a model
 baseline result.
 
+The actual MCP launch probe exposed two startup issues: the per-user
+`RLIMIT_NPROC=64` prevents namespace creation on this shared host, and binding
+the whole root read-only prevented creation of `/aci`. The worker now constructs
+its root from explicit system-directory mounts and exposes only the current run
+artifact directory, with read-only task and interface mounts. A diagnostic probe
+omitting only `RLIMIT_NPROC` initialized MCP and listed 38 tools, while confirming
+that benchmark files and other runs were hidden and the target was read-only.
+The production process limit remains enabled pending a suitable per-run process
+budget; that diagnostic success does not yet establish a production-ready run.
+
 ```sh
 PYTHONPATH=aci-evolution python3 -m aci_evolution prepare-task \
   --public-task /tmp/aci-testcomp-dynamiq/public/case_0042 \

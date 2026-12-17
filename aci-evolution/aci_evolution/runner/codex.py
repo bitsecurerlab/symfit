@@ -78,8 +78,10 @@ def _mcp_bwrap_args(spec: RunSpec, repo_root: Path, api_log: Path) -> list[str]:
     artifacts = spec.artifacts_dir.resolve(strict=True)
     api_log_rel = api_log.resolve().relative_to(artifacts)
     bwrap_args = [
-        "--die-with-parent", "--unshare-net", "--unshare-pid", "--new-session",
-        "--ro-bind", "/", "/",
+        "--die-with-parent", "--unshare-user", "--unshare-net", "--unshare-pid", "--new-session",
+        "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin",
+        "--ro-bind", "/lib", "/lib", "--ro-bind", "/lib64", "/lib64",
+        "--ro-bind", "/etc", "/etc",
         "--tmpfs", "/home", "--tmpfs", "/root", "--size", str(64 * 1024 * 1024),
         "--tmpfs", "/tmp",
         "--tmpfs", "/opt", "--tmpfs", "/mnt", "--tmpfs", "/media",
@@ -94,7 +96,11 @@ def _mcp_bwrap_args(spec: RunSpec, repo_root: Path, api_log: Path) -> list[str]:
         "--ro-bind", str(adapter_src), "/aci/adapter/mcp_adapter.py",
         "--ro-bind", str(interface_dir), "/aci/interface",
         "--bind", str(workspace), "/workspace",
-        "--bind", str(artifacts), "/artifacts",
+        "--dir", f"/artifacts/{spec.run_id}",
+        "--bind", str(api_log.parent.resolve(strict=True)), f"/artifacts/{spec.run_id}",
+        "--ro-bind", str(workspace / "target.elf"), "/workspace/target.elf",
+        "--ro-bind", str(workspace / "task.json"), "/workspace/task.json",
+        "--ro-bind", str(workspace / "interface"), "/workspace/interface",
         "--proc", "/proc", "--dev", "/dev",
         "--chdir", "/workspace", "--clearenv",
         "--setenv", "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
