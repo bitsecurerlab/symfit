@@ -116,8 +116,9 @@ restrict the tested agent's file view to its prepared public workspace and
 required runtime files, keep private benchmark sources and witnesses
 inaccessible, and block network access from the agent's shell/tool environment
 while allowing the Codex model transport. Its configured SHA-256 is checked
-when loading the configuration and immediately before each run. Codex's own
-network-off workspace setting remains enabled too. Pinning verifies wrapper
+when loading the configuration and immediately before each run. Both harnesses
+disable workspace networking, hosted web search, app connectors, and browser
+tools. Pinning verifies wrapper
 identity; operators must validate its isolation behavior on the target host.
 The MCP worker remains separately isolated.
 
@@ -162,6 +163,8 @@ that removed the execute bit.
 The host probe confirmed the effective memory, swap, and task caps. Dynamiq
 initialized MCP, listed 38 tools, and started and closed instrumented QEMU on
 the synthetic `case_0001` fixture. The worker wrote four primitive API events.
+The separate candidate validator also initialized the checked-in baseline
+bundle and listed 38 tools in its own network-isolated namespace.
 
 ```sh
 PYTHONPATH=aci-evolution python3 -m aci_evolution prepare-task \

@@ -49,10 +49,11 @@ def validate_runtime_bundle(bundle: Path, *, repo_root: Path,
     args = [
         f"--cpu={timeout_s}:{timeout_s}",
         f"--as={4 * 1024**3}:{4 * 1024**3}",
-        "--nproc=32:32", f"--fsize={MAX_VALIDATION_OUTPUT}:{MAX_VALIDATION_OUTPUT}",
+        f"--fsize={MAX_VALIDATION_OUTPUT}:{MAX_VALIDATION_OUTPUT}",
         "--nofile=128:128", "--", "/usr/bin/bwrap",
-        "--die-with-parent", "--unshare-net", "--unshare-pid", "--new-session",
-        "--ro-bind", "/", "/",
+        "--die-with-parent", "--unshare-user", "--unshare-net", "--unshare-pid", "--new-session",
+        "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin",
+        "--ro-bind", "/lib", "/lib", "--ro-bind", "/lib64", "/lib64",
         "--tmpfs", "/home", "--tmpfs", "/root",
         "--size", str(64 * 1024 * 1024), "--tmpfs", "/tmp",
         "--tmpfs", "/opt", "--tmpfs", "/mnt",
@@ -66,7 +67,7 @@ def validate_runtime_bundle(bundle: Path, *, repo_root: Path,
         "--setenv", "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "--setenv", "PYTHONPATH", "/aci/adapter:/aci/dynamiq/src:/aci/interface",
         "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
-        "python3", "-c", script,
+        "/usr/bin/prlimit", "--nproc=32:32", "--", "python3", "-c", script,
     ]
     command = ["/usr/bin/prlimit", *args]
     with tempfile.TemporaryFile(mode="w+b") as output:

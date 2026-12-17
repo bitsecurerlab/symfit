@@ -22,6 +22,13 @@ MAX_SCRIPT_API_LOG_BYTES = 128 * 1024 * 1024
 MAX_STDERR_BYTES = 8 * 1024 * 1024
 MAX_PROPOSAL_STREAM_BYTES = 128 * 1024 * 1024
 _REDACT_KEYS = ("password", "secret", "token", "credential", "api_key", "authorization")
+_LOCAL_CODEX_TOOLS = (
+    "-c", 'web_search="disabled"',
+    "-c", "features.apps=false",
+    "-c", "features.browser_use=false",
+    "-c", "features.browser_use_external=false",
+    "-c", "features.in_app_browser=false",
+)
 
 
 def _sha256(path: Path) -> str:
@@ -154,6 +161,7 @@ def build_codex_command(spec: RunSpec, *, api_log: Path, repo_root: Path,
         codex_executable, "exec", "--json", "--ephemeral", "--ignore-user-config",
         "--skip-git-repo-check", "--sandbox", "workspace-write",
         "-c", "sandbox_workspace_write.network_access=false",
+        *_LOCAL_CODEX_TOOLS,
         "--ask-for-approval", "never", "--cd",
         str(spec.public_workspace.resolve()), "--model", spec.model,
         "--output-schema", str(Path(__file__).with_name("output_schema.json")),
@@ -446,6 +454,7 @@ class CodexProposalHarness:
             "--ignore-user-config", "--skip-git-repo-check",
             "--sandbox", "workspace-write", "--ask-for-approval", "never",
             "-c", "sandbox_workspace_write.network_access=false",
+            *_LOCAL_CODEX_TOOLS,
             "--cd", str(workspace),
             "--model", model,
             "--output-schema", str(Path(__file__).parents[1] / "optimizer" / "proposal_schema.json"),
