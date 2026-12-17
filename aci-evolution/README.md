@@ -121,10 +121,16 @@ network-off workspace setting remains enabled too. Pinning verifies wrapper
 identity; operators must validate its isolation behavior on the target host.
 The MCP worker remains separately isolated.
 
-No wrapper is configured for this development host. Its namespace creation is
-denied, and the available Codex sandbox helper cannot start, so baseline,
-proposal, evolution, and final holdout calls continue to fail closed until a
-validated wrapper is configured. Do not invoke the tested agent before then.
+No wrapper is configured for this development host. Host-permission probes on
+2026-12-17 successfully ran both bubblewrap with user/network/PID namespaces and
+Codex's network-disabled sandbox. Earlier failures occurred inside the enclosing
+development session's sandbox. A synthetic probe confirmed that the Codex
+workspace profile blocked a host loopback connection but could still see a file
+outside its workspace. Therefore an outer filesystem boundary remains required;
+the built-in workspace profile alone does not protect benchmark sources.
+Baseline, proposal, evolution, and final holdout calls remain gated until that
+boundary is configured and verified. These probes made no model calls and used
+no benchmark sources or credentials.
 
 ```sh
 PYTHONPATH=aci-evolution python3 -m aci_evolution prepare-task \
@@ -232,8 +238,8 @@ candidate, the Dynamiq session replay reached its target, and independent GDB
 replay confirmed reachability of the public target. This is an orchestrated
 `ScriptSession` smoke, not a model-agent run. Candidate runtime validation and
 the MCP worker require bubblewrap namespaces. On hosts where namespace creation
-is denied, they fail closed; the current development host reports
-`Creating new namespace failed: Resource temporarily unavailable`. No real
+is denied, they fail closed. Host-level namespace probes now pass on the current
+development host, as described above; outer filesystem isolation remains pending. No real
 Codex/model call or final holdout evaluation has been run. The checked-in
 benchmark has 26 validated tasks in seven families. Several witnesses are simple
 enough that static inspection may solve them without Dynamiq. No model baseline
