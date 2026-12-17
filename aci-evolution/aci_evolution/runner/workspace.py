@@ -51,7 +51,9 @@ def prepare_public_workspace(task_dir: Path, destination: Path,
     interface_target = destination / "interface"
     shutil.copytree(selected_interface, interface_target,
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    for path in (destination / "task.json", destination / binary_name, *docs.iterdir()):
+    # QEMU user mode requires the guest ELF to have an execute bit.
+    (destination / binary_name).chmod(0o555)
+    for path in (destination / "task.json", *docs.iterdir()):
         path.chmod(0o444)
     for path in interface_target.rglob("*"):
         if path.is_file():

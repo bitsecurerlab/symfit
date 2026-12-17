@@ -115,9 +115,20 @@ def _mcp_bwrap_args(spec: RunSpec, repo_root: Path, api_log: Path) -> list[str]:
     ]
     return [
         f"--cpu={spec.time_limit_s}:{spec.time_limit_s}",
-        f"--as={8 * 1024 * 1024 * 1024}:{8 * 1024 * 1024 * 1024}",
         f"--fsize={64 * 1024 * 1024}:{64 * 1024 * 1024}",
         "--nofile=256:256", "--", "/usr/bin/bwrap", *bwrap_args,
+    ]
+
+
+def _mcp_worker_command(spec: RunSpec, repo_root: Path, api_log: Path) -> list[str]:
+    # SymFit reserves sparse sanitizer mappings that exceed a practical address
+    # space cap. Limit charged memory across all worker processes with a cgroup.
+    return [
+        "/usr/bin/env", f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{os.getuid()}/bus",
+        "/usr/bin/systemd-run", "--user", "--scope", "--quiet",
+        "--property=MemoryMax=8G", "--property=MemorySwapMax=0",
+        "--property=TasksMax=64", f"--property=RuntimeMaxSec={spec.time_limit_s}s",
+        "--", "/usr/bin/prlimit", *_mcp_bwrap_args(spec, repo_root, api_log),
     ]
 
 
@@ -132,9 +143,10 @@ def build_codex_command(spec: RunSpec, *, api_log: Path, repo_root: Path,
         "DYNAMIQ_MCP_QEMU_USER_PATH": str(spec.qemu_user_path.resolve(strict=True)) if spec.qemu_user_path else "",
     }
     toml_env = ", ".join(f"{key} = {json.dumps(value)}" for key, value in env.items())
+    launcher, *launcher_args = _mcp_worker_command(spec, repo_root, api_log)
     mcp_config = (
-        "{ command = \"/usr/bin/prlimit\", args = "
-        + json.dumps(_mcp_bwrap_args(spec, repo_root, api_log))
+        f"{{ command = {json.dumps(launcher)}, args = "
+        + json.dumps(launcher_args)
         + f", env = {{ {toml_env} }}, cwd = {json.dumps(str(spec.public_workspace.resolve()))}, "
         + "startup_timeout_sec = 30, tool_timeout_sec = 120, required = true, enabled = true }"
     )

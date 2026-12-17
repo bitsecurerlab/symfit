@@ -149,20 +149,19 @@ This verifies the command sandbox only. Applying the same policy to a complete
 Codex evaluation and its MCP worker remains pending; the probe is not a model
 baseline result.
 
-The actual MCP launch probe exposed two startup issues: the per-user
-`RLIMIT_NPROC=64` prevents namespace creation on this shared host, and binding
-the whole root read-only prevented creation of `/aci`. The worker now constructs
-its root from explicit system-directory mounts and exposes only the current run
-artifact directory, with read-only task and interface mounts. A diagnostic probe
-omitting only `RLIMIT_NPROC` initialized MCP and listed 38 tools, while confirming
-that benchmark files and other runs were hidden and the target was read-only.
-The process limit is now applied inside the user namespace, after bubblewrap
-setup. The full MCP launch succeeds with all limits present, and a bounded fork
-probe confirms that the 64-process limit is enforced. Starting the instrumented
-QEMU then exposed a separate incompatibility: its sanitizer requests a sparse
-48 GiB mapping, which the current 8 GiB virtual-address-space limit rejects.
-MCP start returns an error and records it. A compatible memory limit remains
-necessary before a production model run.
+The MCP worker requires a local systemd user manager reachable at
+`/run/user/<uid>/bus`, with the cgroup v2 memory and PID controllers available.
+Each worker runs in its own scope with an 8 GiB memory cap, zero swap allowance,
+a 64-task limit, and the configured wall-clock limit. This lets the sanitizer
+reserve its sparse virtual mappings while keeping memory use bounded across the
+worker and its descendants. The scope must start successfully before the worker
+runs. Bubblewrap exposes only the current run's artifacts and mounts the public
+binary read-only. Prepare a fresh workspace if its ELF was copied by a runner
+that removed the execute bit.
+
+The host probe confirmed the effective memory, swap, and task caps. Dynamiq
+initialized MCP, listed 38 tools, and started and closed instrumented QEMU on
+the synthetic `case_0001` fixture. The worker wrote four primitive API events.
 
 ```sh
 PYTHONPATH=aci-evolution python3 -m aci_evolution prepare-task \
