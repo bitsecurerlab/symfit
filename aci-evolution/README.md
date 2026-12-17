@@ -132,6 +132,23 @@ Baseline, proposal, evolution, and final holdout calls remain gated until that
 boundary is configured and verified. These probes made no model calls and used
 no benchmark sources or credentials.
 
+A stricter named Codex permissions profile was also exercised on this host:
+deny the filesystem root, allow the minimal runtime and explicit system/Codex
+runtime directories, and allow writes only in a synthetic workspace. The
+repeatable probe passed public-file reading, workspace writing, denial of a
+private sibling file, denial of a symlink escape, and blocking of a host
+loopback listener. Run it with host permissions when the enclosing development
+sandbox prevents namespace creation:
+
+```sh
+python3 aci-evolution/aci_evolution/runner/probe_isolation.py \
+  --codex /path/to/codex --codex-runtime /path/to/installed/codex/package
+```
+
+This verifies the command sandbox only. Applying the same policy to a complete
+Codex evaluation and its MCP worker remains pending; the probe is not a model
+baseline result.
+
 ```sh
 PYTHONPATH=aci-evolution python3 -m aci_evolution prepare-task \
   --public-task /tmp/aci-testcomp-dynamiq/public/case_0042 \
