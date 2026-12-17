@@ -1,0 +1,389 @@
+from __future__ import annotations
+
+import hashlib
+import importlib
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import tomllib
+import unittest
+import sys
+from unittest import mock
+from pathlib import Path
+
+from aci_evolution.runner.codex import CodexHarness, CodexProposalHarness, build_codex_command
+from aci_evolution.runner.batch import run_batch
+from aci_evolution.runner.contracts import RunResult, RunSpec
+from aci_evolution.runner.interface import interface_hash, mcp_interface_hash
+from aci_evolution.runner.workspace import prepare_public_workspace
+from aci_evolution.runner.sandbox import configured_outer_sandbox
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+class RunnerSmokeTest(unittest.TestCase):
+    def test_outer_sandbox_wrapper_is_hash_pinned_and_prepended(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aci-wrapper-test-") as temporary:
+            root = Path(temporary)
+            wrapper = root / "wrapper"
+            wrapper.write_text("#!/bin/sh\nexec \"$@\"\n")
+            wrapper.chmod(0o700)
+            digest = hashlib.sha256(wrapper.read_bytes()).hexdigest()
+            wrap = configured_outer_sandbox(
+                {"executable": "wrapper", "sha256": digest, "args": ["--isolate"]},
+                base_dir=root,
+            )
+            self.assertEqual(wrap(["codex", "exec"]), [str(wrapper), "--isolate", "codex", "exec"])
+            wrapper.write_text("#!/bin/sh\nexit 1\n")
+            with self.assertRaisesRegex(ValueError, "hash changed"):
+                wrap(["codex"])
+
+    def test_interface_hash_tracks_the_public_tool_schema(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        baseline = repo_root / "aci-evolution" / "interface" / "baseline"
+        digest = mcp_interface_hash(repo_root)
+        self.assertEqual(len(digest), 64)
+        self.assertEqual(digest, mcp_interface_hash(repo_root))
+        with tempfile.TemporaryDirectory(prefix="aci-interface-hash-") as temporary:
+            candidate = Path(temporary) / "candidate"
+            shutil.copytree(baseline, candidate)
+            (candidate / "README.md").write_text("candidate documentation\n")
+            self.assertNotEqual(digest, interface_hash(repo_root, candidate))
+
+    def _public_task(self, root: Path) -> Path:
+        task = root / "public-source"
+        task.mkdir()
+        binary = task / "target.elf"
+        binary.write_bytes(b"public-elf")
+        digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+        (task / "task.json").write_text(json.dumps({
+            "task_id": "case_0001", "binary": "target.elf", "binary_sha256": digest,
+            "input": {"exact_bytes": 1, "max_bytes": 1},
+        }))
+        (root / "private").mkdir()
+        (root / "private" / "reference.json").write_text('{"witness":"hidden"}')
+        (root / "private" / "testcomp-source.c").write_text(
+            "/* trusted-source-sentinel */\nint hidden_reference(void) { return 42; }\n"
+        )
+        return task
+
+    def test_prepare_copies_only_public_task_and_approved_dynamiq_docs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aci-prepare-test-") as temporary:
+            root = Path(temporary)
+            task = self._public_task(root)
+            workspace = prepare_public_workspace(task, root / "solver", repo_root=Path(__file__).resolve().parents[2])
+            self.assertTrue((workspace / "target.elf").exists())
+            self.assertTrue((workspace / "docs" / "dynamiq-playbook.md").exists())
+            self.assertTrue((workspace / "interface" / "aci_interface" / "__init__.py").exists())
+            self.assertFalse((workspace / "private").exists())
+            self.assertFalse(list(workspace.rglob("reference.json")))
+            self.assertFalse(list(workspace.rglob("testcomp-source.c")))
+            self.assertNotIn("trusted-source-sentinel", "\n".join(
+                path.read_text(errors="ignore") for path in workspace.rglob("*") if path.is_file()
+            ))
+            self.assertEqual(
+                {path.relative_to(workspace).as_posix() for path in workspace.rglob("*") if path.is_file()},
+                {"target.elf", "task.json", "README.md", "docs/dynamiq-playbook.md",
+                 "docs/dynamiq-mcp.md", "docs/dynamiq-scripting.md",
+                 "interface/README.md", "interface/aci_interface/__init__.py"},
+            )
+            self.assertTrue(os.access(workspace / "answer", os.W_OK))
+            with self.assertRaises(FileExistsError):
+                prepare_public_workspace(task, workspace, repo_root=Path(__file__).resolve().parents[2])
+
+    def test_prepare_rejects_symlinked_public_binary(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aci-symlink-test-") as temporary:
+            root = Path(temporary)
+            task = root / "public-source"
+            task.mkdir()
+            outside = root / "outside.elf"
+            outside.write_bytes(b"public-elf")
+            (task / "target.elf").symlink_to(outside)
+            digest = hashlib.sha256(outside.read_bytes()).hexdigest()
+            (task / "task.json").write_text(json.dumps({
+                "task_id": "case_0001", "binary": "target.elf", "binary_sha256": digest,
+            }))
+            with self.assertRaisesRegex(ValueError, "binary"):
+                prepare_public_workspace(task, root / "solver",
+                                         repo_root=Path(__file__).resolve().parents[2])
+
+    def test_run_id_must_be_a_safe_path_component(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aci-run-id-test-") as temporary:
+            root = Path(temporary)
+            with self.assertRaisesRegex(ValueError, "safe path component"):
+                RunSpec("case_0001", "baseline", root, root / "artifacts",
+                        "fixed-model", "../escape")
+
+    def test_real_codex_harnesses_refuse_to_run_without_outer_isolation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aci-isolation-gate-") as temporary:
+            root = Path(temporary)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            spec = RunSpec("case_0001", "baseline", workspace, root / "artifacts",
+                           "fixed-model", "isolated-run")
+            with self.assertRaisesRegex(RuntimeError, "verified outer sandbox"):
+                CodexHarness(repo_root=REPO_ROOT).run(spec)
+            proposal_workspace = root / "proposal"
+            proposal_workspace.mkdir()
+            with self.assertRaisesRegex(RuntimeError, "verified outer sandbox"):
+                CodexProposalHarness().run(
+                    workspace=proposal_workspace, artifacts_dir=root / "proposal-artifacts",
+                    model="fixed-model", run_id="isolated-proposal",
+                    parent_interface_hash="a" * 64,
+                )
+
+    def test_batch_controller_is_sequential_bounded_and_grades_artifact(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aci-batch-test-") as temporary:
+            root = Path(temporary)
+            workspace = root / "workspace"
+            answer_dir = workspace / "answer"
+            answer_dir.mkdir(parents=True)
+            task_dir = root / "public"
+            task_dir.mkdir()
+            binary = task_dir / "target.elf"
+            binary.write_bytes(b"public-target")
+            binary_hash = hashlib.sha256(binary.read_bytes()).hexdigest()
+            (task_dir / "task.json").write_text(json.dumps({
+                "binary": "target.elf", "binary_sha256": binary_hash,
+            }))
+            qemu = root / "qemu-user"
+            qemu.write_bytes(b"qemu-one")
+            records = root / "records"
+            run_dir = records / "run-1"
+            harness_log = run_dir / "harness.jsonl"
+            api_log = run_dir / "dynamiq.jsonl"
+
+            class FakeHarness:
+                calls = 0
+
+                def run(self, spec: RunSpec) -> RunResult:
+                    self.calls += 1
+                    run_dir.mkdir(parents=True)
+                    harness_log.touch()
+                    api_log.touch()
+                    (spec.public_workspace / "answer" / "input.bin").write_bytes(b"X")
+                    return RunResult(spec.run_id, "completed", [spec.public_workspace / "answer" / "input.bin"],
+                                     harness_log, api_log, 1.5, 5, 2)
+
+            spec = RunSpec("case_0001", "if-hash", workspace, records,
+                           "fixed-model", "run-1", qemu_user_path=qemu)
+            fake = FakeHarness()
+            batch = run_batch([spec], harness=fake, public_tasks={"case_0001": task_dir},
+                              grade=lambda task, answer: {"status": "success", "success": True},
+                              max_runs=1, batch_path=root / "batch.json")
+            self.assertEqual(fake.calls, 1)
+            self.assertTrue(batch["runs"][0]["grade"]["success"])
+            self.assertFalse(batch["runs"][0]["dynamiq_used"])
+            self.assertTrue((run_dir / "evaluation.json").exists())
+            resumed = run_batch([spec], harness=fake, public_tasks={"case_0001": task_dir},
+                                grade=lambda task, answer: {}, max_runs=1,
+                                batch_path=root / "resume-same.json", resume=True)
+            self.assertEqual(fake.calls, 1)
+            self.assertTrue(resumed["runs"][0]["run_specification_fingerprint"])
+            self.assertEqual(resumed["runs"][0]["task_manifest_sha256"],
+                             hashlib.sha256((task_dir / "task.json").read_bytes()).hexdigest())
+            changed_budget = RunSpec("case_0001", "if-hash", workspace, records,
+                                     "fixed-model", "run-1", token_budget=12)
+            with self.assertRaisesRegex(ValueError, "cached evaluation"):
+                run_batch([changed_budget], harness=fake, public_tasks={"case_0001": task_dir},
+                          grade=lambda task, answer: {}, max_runs=1,
+                          batch_path=root / "resume-changed-budget.json", resume=True)
+            changed_limit = RunSpec("case_0001", "if-hash", workspace, records,
+                                    "fixed-model", "run-1", time_limit_s=30)
+            with self.assertRaisesRegex(ValueError, "cached evaluation"):
+                run_batch([changed_limit], harness=fake, public_tasks={"case_0001": task_dir},
+                          grade=lambda task, answer: {}, max_runs=1,
+                          batch_path=root / "resume-changed-time.json", resume=True)
+            qemu.write_bytes(b"qemu-two")
+            with self.assertRaisesRegex(ValueError, "cached evaluation"):
+                run_batch([spec], harness=fake, public_tasks={"case_0001": task_dir},
+                          grade=lambda task, answer: {}, max_runs=1,
+                          batch_path=root / "resume-changed-qemu.json", resume=True)
+            qemu.write_bytes(b"qemu-one")
+            changed_manifest = {"binary": "target.elf", "binary_sha256": binary_hash,
+                                "input": {"exact_bytes": 2}}
+            (task_dir / "task.json").write_text(json.dumps(changed_manifest))
+            with self.assertRaisesRegex(ValueError, "cached evaluation"):
+                run_batch([spec], harness=fake, public_tasks={"case_0001": task_dir},
+                          grade=lambda task, answer: {}, max_runs=1,
+                          batch_path=root / "resume-changed-manifest.json", resume=True)
+            (task_dir / "task.json").write_text(json.dumps({
+                "binary": "target.elf", "binary_sha256": binary_hash,
+            }))
+            binary.write_bytes(b"changed-public-target")
+            (task_dir / "task.json").write_text(json.dumps({
+                "binary": "target.elf", "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+            }))
+            with self.assertRaisesRegex(ValueError, "cached evaluation"):
+                run_batch([spec], harness=fake, public_tasks={"case_0001": task_dir},
+                          grade=lambda task, answer: {}, max_runs=1,
+                          batch_path=root / "resume-changed-binary.json", resume=True)
+            with self.assertRaisesRegex(ValueError, "configured maximum"):
+                run_batch([spec, spec], harness=fake,
+                          public_tasks={"case_0001": task_dir},
+                          grade=lambda task, answer: {}, max_runs=1,
+                          batch_path=root / "too-many.json")
+
+    def test_codex_command_uses_json_ephemeral_sandbox_and_one_network_isolated_mcp(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aci-command-test-") as temporary:
+            root = Path(temporary)
+            workspace = self._public_task(root)
+            (root / "artifacts").mkdir()
+            (root / "artifacts" / "run-1").mkdir()
+            qemu = root / "symfit-x86_64"
+            qemu.write_bytes(b"qemu")
+            spec = RunSpec("case_0001", "baseline", workspace, root / "artifacts",
+                           "fixed-model", "run-1", qemu_user_path=qemu)
+            command = build_codex_command(spec, api_log=root / "artifacts" / "run-1" / "dynamiq.jsonl",
+                                          repo_root=Path(__file__).resolve().parents[2],
+                                          final_message=root / "final.json")
+            self.assertIn("--json", command)
+            self.assertIn("--ephemeral", command)
+            self.assertIn("--ignore-user-config", command)
+            self.assertIn("workspace-write", command)
+            self.assertIn("sandbox_workspace_write.network_access=false", command)
+            override = next(item for item in command if item.startswith("mcp_servers.dynamiq="))
+            config = tomllib.loads(override)
+            mcp = config["mcp_servers"]["dynamiq"]
+            self.assertEqual(mcp["command"], "/usr/bin/prlimit")
+            self.assertIn("/usr/bin/bwrap", mcp["args"])
+            self.assertIn("--unshare-net", mcp["args"])
+            self.assertIn("--nproc=64:64", mcp["args"])
+            self.assertIn("--cpu=900:900", mcp["args"])
+            self.assertIn("--fsize=67108864:67108864", mcp["args"])
+            self.assertIn("/aci/adapter/mcp_adapter.py", mcp["args"])
+            self.assertIn("/aci/interface", mcp["args"])
+            self.assertIn(str(qemu), mcp["args"])
+            log_index = mcp["args"].index("DYNAMIQ_API_LOG")
+            self.assertEqual(mcp["args"][log_index + 1], "/artifacts/run-1/dynamiq.jsonl")
+            self.assertNotIn("aci-evolution/benchmark", override)
+
+    def test_mcp_adapter_registers_and_dispatches_candidate_tools(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aci-plugin-test-") as temporary:
+            root = Path(temporary)
+            interface = root / "interface"
+            package = interface / "aci_interface"
+            package.mkdir(parents=True)
+            (package / "__init__.py").write_text(
+                "def mcp_tools():\n"
+                "    return [{'name':'aci_ping','description':'Test extension',"
+                "'inputSchema':{'type':'object','properties':{}}}]\n"
+                "def call_tool(name, arguments, session):\n"
+                "    return {'ok': True, 'command': name, 'result': {'pong': True}}\n"
+            )
+            adapter_dir = REPO_ROOT / "aci-evolution" / "aci_evolution" / "runner"
+            dynamiq_src = REPO_ROOT / "dynamiq" / "src"
+            old_path = list(sys.path)
+            sys.path[:0] = [str(adapter_dir), str(dynamiq_src), str(interface)]
+            try:
+                adapter = importlib.import_module("mcp_adapter")
+                server = adapter.InterfaceMcpServer()
+                tools = server.handle_request({"jsonrpc": "2.0", "id": 1,
+                                               "method": "tools/list", "params": {}})
+                self.assertIn("aci_ping", {tool["name"] for tool in tools["result"]["tools"]})
+                server._session = object()
+                result = server._call_tool("aci_ping", {})
+                self.assertEqual(result["structuredContent"]["result"]["pong"], True)
+                server.shutdown()
+            finally:
+                sys.path[:] = old_path
+                sys.modules.pop("mcp_adapter", None)
+                sys.modules.pop("aci_interface", None)
+
+    def test_proposal_harness_captures_events_without_a_model_call(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aci-proposal-harness-") as temporary:
+            root = Path(temporary)
+            workspace = root / "optimizer-workspace"
+            (workspace / "candidate").mkdir(parents=True)
+            (workspace / "optimizer-prompt.md").write_text("propose a general interface change")
+            (workspace / "development-briefing.json").write_text("{}")
+            artifacts = root / "artifacts"
+            fake = root / "fake-codex"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, sys\n"
+                "args=sys.argv[1:]\n"
+                "out=pathlib.Path(args[args.index('--output-last-message')+1])\n"
+                "(out.parent/'command-args.json').write_text(json.dumps(args))\n"
+                "out.write_text(json.dumps({'parent_interface_hash':'a'*64,'hypothesis':'h',"
+                "'operator':'refine','evidence':['dev_001:timeout'],"
+                "'modified_files':['README.md'],'expected_effect':'fewer retries',"
+                "'risks':['unknown engine state'],'tests':['offline']}))\n"
+                "print(json.dumps({'type':'turn.completed','usage':{'input_tokens':8,'output_tokens':4}}))\n"
+            )
+            fake.chmod(0o755)
+            result = CodexProposalHarness(codex_executable=str(fake),
+                                          outer_sandbox=lambda argv: argv).run(
+                workspace=workspace, artifacts_dir=artifacts, model="fixed-model",
+                run_id="proposal-001", parent_interface_hash="a" * 64,
+                time_limit_s=30)
+            self.assertEqual(result["status"], "completed")
+            self.assertTrue(result["proposal_present"])
+            command_args = json.loads((artifacts / "proposal-001" / "command-args.json").read_text())
+            self.assertIn("sandbox_workspace_write.network_access=false", command_args)
+            self.assertTrue((workspace / "candidate" / "proposal.json").is_file())
+            harness_log = (artifacts / "proposal-001" / "harness.jsonl").read_text()
+            self.assertIn('"turn.completed"', harness_log)
+            record = json.loads((artifacts / "proposal-001" / "proposal-run.json").read_text())
+            self.assertEqual(record["input_tokens"], 8)
+            self.assertEqual(record["output_tokens"], 4)
+
+    def test_codex_harness_captures_safe_events_and_answer_artifact_without_model_call(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aci-harness-test-") as temporary:
+            root = Path(temporary)
+            workspace = self._public_task(root)
+            (workspace / "answer").mkdir()
+            artifacts = root / "artifacts"
+            artifacts.mkdir()
+            qemu = root / "symfit-x86_64"
+            qemu.write_bytes(b"qemu")
+            fake = root / "fake-codex"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, sys\n"
+                "if '--version' in sys.argv: print('codex-cli fake'); raise SystemExit(0)\n"
+                "args=sys.argv[1:]\n"
+                "workspace=pathlib.Path(args[args.index('--cd')+1])\n"
+                "output=pathlib.Path(args[args.index('--output-last-message')+1])\n"
+                "api=pathlib.Path(os.environ['DYNAMIQ_API_LOG'])\n"
+                "api.write_text(json.dumps({'operation':'advance','result_status':'ok'})+'\\n')\n"
+                "(output.parent/'env-seen.json').write_text(json.dumps({'pythonpath':os.environ.get('PYTHONPATH'), 'secret_forwarded':'OPENAI_API_KEY' in os.environ}))\n"
+                "(workspace/'answer'/'input.bin').write_bytes(b'Z')\n"
+                "output.write_text('{\\\"status\\\":\\\"artifact_written\\\",\\\"artifact_path\\\":\\\"answer/input.bin\\\",\\\"notes\\\":\\\"mock\\\"}')\n"
+                "print(json.dumps({'type':'thread.started'}))\n"
+                "print(json.dumps({'type':'item.completed','item':{'type':'reasoning','text':'must not persist'}}))\n"
+                "print(json.dumps({'type':'turn.completed','usage':{'input_tokens':12,'output_tokens':3}}))\n"
+            )
+            fake.chmod(0o755)
+            spec = RunSpec("case_0001", "baseline", workspace, artifacts,
+                           "fixed-model", "mock-run", time_limit_s=30,
+                           qemu_user_path=qemu,
+                           interface_dir=Path(__file__).resolve().parents[1] / "interface" / "baseline")
+            spec = RunSpec(spec.task_id, interface_hash(Path(__file__).resolve().parents[2], spec.interface_dir),
+                           spec.public_workspace, spec.artifacts_dir, spec.model, spec.run_id,
+                           time_limit_s=spec.time_limit_s, qemu_user_path=spec.qemu_user_path,
+                           interface_dir=spec.interface_dir)
+            with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "test-secret-do-not-forward"}):
+                result = CodexHarness(repo_root=Path(__file__).resolve().parents[2],
+                                      codex_executable=str(fake),
+                                      outer_sandbox=lambda argv: argv).run(spec)
+            self.assertEqual(result.status, "completed")
+            self.assertEqual(result.input_tokens, 12)
+            self.assertEqual(result.output_tokens, 3)
+            self.assertEqual(result.artifact_paths[0].read_bytes(), b"Z")
+            self.assertIsNotNone(result.script_api_log)
+            self.assertIn('"operation": "advance"', result.script_api_log.read_text())
+            env_seen = json.loads((artifacts / "mock-run" / "env-seen.json").read_text())
+            self.assertIn("dynamiq/src", env_seen["pythonpath"])
+            self.assertFalse(env_seen["secret_forwarded"])
+            events = result.harness_log.read_text()
+            self.assertNotIn("must not persist", events)
+            self.assertIn('"turn.completed"', events)
+            record = json.loads((artifacts / "mock-run" / "run-result.json").read_text())
+            self.assertFalse(record["token_budget_enforced"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,190 @@
+from __future__ import annotations
+
+import json
+import hashlib
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+from .contracts import AgentHarness, RunResult, RunSpec, run_specification_fingerprint
+
+
+GradeFunction = Callable[[Path, Path], dict[str, Any]]
+
+
+def run_batch(specs: Sequence[RunSpec], *, harness: AgentHarness,
+              public_tasks: dict[str, Path], grade: GradeFunction,
+              max_runs: int, batch_path: Path,
+              resume: bool = False) -> dict[str, Any]:
+    """Run a bounded, sequential batch and independently grade available answers."""
+    if max_runs < 1:
+        raise ValueError("max_runs must be positive")
+    if len(specs) > max_runs:
+        raise ValueError(f"batch has {len(specs)} runs; configured maximum is {max_runs}")
+    run_ids = [spec.run_id for spec in specs]
+    if len(run_ids) != len(set(run_ids)):
+        raise ValueError("run_id values must be unique within a batch")
+    missing_tasks = {spec.task_id for spec in specs} - set(public_tasks)
+    if missing_tasks:
+        raise ValueError(f"public task paths are missing for: {sorted(missing_tasks)}")
+
+    records: list[dict[str, Any]] = []
+    for spec in specs:
+        public_task = public_tasks[spec.task_id]
+        binary_hash = _public_binary_hash(public_task)
+        manifest_hash = hashlib.sha256((public_task / "task.json").read_bytes()).hexdigest()
+        fingerprint = run_specification_fingerprint(spec, binary_hash, manifest_hash)
+        run_dir = spec.artifacts_dir / spec.run_id
+        cached = run_dir / "evaluation.json"
+        if run_dir.exists():
+            if not resume:
+                raise FileExistsError(f"run already exists: {spec.run_id}")
+            if cached.is_file():
+                record = json.loads(cached.read_text())
+            else:
+                record = _reconstruct_completed_run(spec, public_tasks[spec.task_id], grade)
+                cached.write_text(json.dumps(record, indent=2) + "\n")
+            if (record.get("run_id") != spec.run_id or record.get("task_id") != spec.task_id
+                    or record.get("interface_hash") != spec.interface_hash
+                    or record.get("model") != spec.model
+                    or record.get("time_limit_s") != spec.time_limit_s
+                    or record.get("token_budget") != spec.token_budget
+                    or record.get("binary_sha256") != binary_hash
+                    or record.get("run_specification_fingerprint") != fingerprint):
+                raise ValueError(f"cached evaluation does not match this run specification: {spec.run_id}")
+            records.append(record)
+            continue
+        result: RunResult = harness.run(spec)
+        record: dict[str, Any] = {
+            "run_id": result.run_id,
+            "task_id": spec.task_id,
+            "interface_hash": spec.interface_hash,
+            "status": result.status,
+            "wall_time_s": result.wall_time_s,
+            "input_tokens": result.input_tokens,
+            "output_tokens": result.output_tokens,
+            "error": result.error,
+            "artifact_paths": [str(path) for path in result.artifact_paths],
+            "harness_log": str(result.harness_log),
+            "api_log": str(result.api_log),
+            "script_api_log": str(result.script_api_log) if result.script_api_log else None,
+            "grade": None,
+            "run_specification_fingerprint": fingerprint,
+        }
+        answer = spec.public_workspace / "answer" / "input.bin"
+        record["model"] = spec.model
+        record["time_limit_s"] = spec.time_limit_s
+        record["token_budget"] = spec.token_budget
+        record["binary_sha256"] = binary_hash
+        record["task_manifest_sha256"] = manifest_hash
+        mcp_calls, mcp_errors = _api_call_counts(result.api_log)
+        script_calls, script_errors = _api_call_counts(result.script_api_log)
+        record["mcp_api_call_count"] = mcp_calls
+        record["mcp_api_error_count"] = mcp_errors
+        record["script_api_call_count"] = script_calls
+        record["script_api_error_count"] = script_errors
+        record["api_call_count"] = (mcp_calls + script_calls
+                                    if mcp_calls is not None and script_calls is not None else None)
+        record["api_error_count"] = (mcp_errors + script_errors
+                                     if mcp_errors is not None and script_errors is not None else None)
+        record["dynamiq_used"] = (record["api_call_count"] > 0
+                                  if record["api_call_count"] is not None else None)
+        if answer.is_file():
+            record["grade"] = grade(public_tasks[spec.task_id], answer)
+        else:
+            record["artifact_status"] = "missing"
+        (result.harness_log.parent / "evaluation.json").write_text(
+            json.dumps(record, indent=2) + "\n")
+        records.append(record)
+
+    batch = {"schema_version": 1, "max_runs": max_runs, "runs": records}
+    batch_path.parent.mkdir(parents=True, exist_ok=True)
+    batch_path.write_text(json.dumps(batch, indent=2) + "\n")
+    return batch
+
+
+def _api_call_counts(path: Path) -> tuple[int | None, int | None]:
+    if path is None or not path.is_file():
+        return None, None
+    calls = errors = 0
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(event, dict):
+                calls += 1
+                errors += event.get("result_status") == "error"
+    return calls, errors
+
+
+def _public_binary_hash(public_task: Path) -> str:
+    manifest = json.loads((public_task / "task.json").read_text())
+    binary_name = manifest.get("binary")
+    if not isinstance(binary_name, str) or Path(binary_name).name != binary_name:
+        raise ValueError("public task manifest must name a local binary")
+    binary = public_task / binary_name
+    if not binary.is_file() or binary.is_symlink():
+        raise ValueError("public task binary is missing or is not a regular file")
+    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+    if manifest.get("binary_sha256") != digest:
+        raise ValueError("public task binary hash does not match its manifest")
+    return digest
+
+
+def _reconstruct_completed_run(spec: RunSpec, public_task: Path,
+                               grade: GradeFunction) -> dict[str, Any]:
+    run_dir = spec.artifacts_dir / spec.run_id
+    result_path = run_dir / "run-result.json"
+    if not result_path.is_file():
+        raise FileExistsError(f"interrupted run has no completion record: {spec.run_id}")
+    result = json.loads(result_path.read_text())
+    binary_hash = _public_binary_hash(public_task)
+    manifest_hash = hashlib.sha256((public_task / "task.json").read_bytes()).hexdigest()
+    fingerprint = run_specification_fingerprint(spec, binary_hash, manifest_hash)
+    if (result.get("run_id") != spec.run_id or result.get("task_id") != spec.task_id
+            or result.get("interface_hash") != spec.interface_hash
+            or result.get("model") != spec.model
+            or result.get("configured_time_limit_s") != spec.time_limit_s
+            or result.get("configured_token_budget") != spec.token_budget
+            or result.get("binary_sha256") != binary_hash
+            or result.get("run_specification_fingerprint") != fingerprint):
+        raise ValueError(f"run completion record does not match its specification: {spec.run_id}")
+    manifest = json.loads((public_task / "task.json").read_text())
+    answer = spec.public_workspace / "answer" / "input.bin"
+    api_log = run_dir / "dynamiq.jsonl"
+    script_log = run_dir / "dynamiq-script.jsonl"
+    mcp_calls, mcp_errors = _api_call_counts(api_log)
+    script_calls, script_errors = _api_call_counts(script_log)
+    record: dict[str, Any] = {
+        "run_id": spec.run_id,
+        "task_id": spec.task_id,
+        "interface_hash": spec.interface_hash,
+        "status": result.get("status"),
+        "wall_time_s": result.get("wall_time_s"),
+        "input_tokens": result.get("input_tokens"),
+        "output_tokens": result.get("output_tokens"),
+        "error": result.get("error"),
+        "artifact_paths": [str(answer)] if answer.is_file() else [],
+        "harness_log": str(run_dir / "harness.jsonl"),
+        "api_log": str(api_log),
+        "script_api_log": str(script_log) if script_log.is_file() else None,
+        "model": spec.model,
+        "time_limit_s": spec.time_limit_s,
+        "token_budget": spec.token_budget,
+        "binary_sha256": binary_hash,
+        "task_manifest_sha256": manifest_hash,
+        "run_specification_fingerprint": fingerprint,
+        "mcp_api_call_count": mcp_calls,
+        "mcp_api_error_count": mcp_errors,
+        "script_api_call_count": script_calls,
+        "script_api_error_count": script_errors,
+        "api_call_count": mcp_calls + script_calls if mcp_calls is not None and script_calls is not None else None,
+        "api_error_count": mcp_errors + script_errors if mcp_errors is not None and script_errors is not None else None,
+        "dynamiq_used": (mcp_calls + script_calls > 0
+                         if mcp_calls is not None and script_calls is not None else None),
+        "grade": grade(public_task, answer) if answer.is_file() else None,
+    }
+    if not answer.is_file():
+        record["artifact_status"] = "missing"
+    return record

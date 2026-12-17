@@ -43,6 +43,15 @@ class AnalysisSession:
     breakpoints: list[int] = field(default_factory=list)
     watchpoints: list[dict[str, Any]] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        # Opt-in instrumentation is installed once at the shared backend boundary.
+        # MCP and ScriptSession both construct AnalysisSession, so both API paths
+        # emit the same primitive events without extra engine calls.
+        if os.environ.get("DYNAMIQ_API_LOG"):
+            from .instrumentation.recording import from_environment
+
+            self.backend = from_environment(self.backend)
+
     def start(
         self,
         target: str,

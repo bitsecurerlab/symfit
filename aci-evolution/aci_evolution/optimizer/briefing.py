@@ -1,0 +1,110 @@
+from __future__ import annotations
+
+import json
+from collections import Counter
+from pathlib import Path
+from typing import Any, Sequence
+
+
+MAX_INPUT_LOG_BYTES = 32 * 1024 * 1024
+MAX_BRIEFING_BYTES = 32 * 1024
+
+
+def summarize_trajectories(run_dirs: Sequence[Path], output_path: Path) -> dict[str, Any]:
+    """Build a bounded, answer-free development briefing from selected run records."""
+    operation_counts: Counter[str] = Counter()
+    error_counts: Counter[str] = Counter()
+    pairs: Counter[tuple[str, str]] = Counter()
+    cases: list[dict[str, Any]] = []
+    examples: list[dict[str, Any]] = []
+
+    for ordinal, run_dir in enumerate(run_dirs, start=1):
+        run_result = _read_json(run_dir / "run-result.json")
+        evaluation = _read_json(run_dir / "evaluation.json", required=False) or {}
+        mcp_events = _read_api_log(run_dir / "dynamiq.jsonl")
+        script_log = evaluation.get("script_api_log")
+        script_events = _read_api_log(Path(script_log)) if isinstance(script_log, str) else []
+        events = mcp_events + script_events
+        logs_observed = (run_dir / "dynamiq.jsonl").is_file() or (
+            isinstance(script_log, str) and Path(script_log).is_file())
+        operations = [event["operation"] for event in events if event.get("operation")]
+        operation_counts.update(operations)
+        pairs.update(zip(operations, operations[1:]))
+        errors = [event for event in events if event.get("result_status") == "error"]
+        error_counts.update(str(event.get("error_type") or "unknown") for event in errors)
+        cases.append({
+            "case": f"dev_{ordinal:03d}",
+            "run_status": run_result.get("status", "missing"),
+            "grade_status": (evaluation.get("grade") or {}).get("status", "not_graded"),
+            "dynamiq_used": bool(events) if logs_observed else None,
+            "mcp_primitive_calls": len(mcp_events),
+            "script_primitive_calls": len(script_events),
+            "primitive_calls": len(events),
+            "error_calls": len(errors),
+            "wall_time_s": run_result.get("wall_time_s"),
+            "input_tokens": run_result.get("input_tokens"),
+            "output_tokens": run_result.get("output_tokens"),
+        })
+        for event in errors[:2]:
+            examples.append({
+                "case": f"dev_{ordinal:03d}",
+                "operation": event.get("operation"),
+                "error_type": event.get("error_type"),
+                "state_before": event.get("state_before"),
+                "state_after": event.get("state_after"),
+                "elapsed_ms": event.get("elapsed_ms"),
+            })
+
+    briefing = {
+        "schema_version": 1,
+        "cases": cases,
+        "operation_counts": dict(sorted(operation_counts.items())),
+        "error_counts": dict(sorted(error_counts.items())),
+        "frequent_operation_pairs": [
+            {"operations": list(pair), "count": count}
+            for pair, count in sorted(pairs.items(), key=lambda item: (-item[1], item[0]))[:20]
+        ],
+        "error_examples": examples[:20],
+        "data_policy": "No answer bytes, binary contents, task source, private task IDs, or raw tool arguments included.",
+    }
+    encoded = json.dumps(briefing, indent=2, sort_keys=True) + "\n"
+    if len(encoded.encode("utf-8")) > MAX_BRIEFING_BYTES:
+        briefing["error_examples"] = examples[:5]
+        briefing["cases"] = cases[:200]
+        briefing["truncated"] = True
+        encoded = json.dumps(briefing, indent=2, sort_keys=True) + "\n"
+    if len(encoded.encode("utf-8")) > MAX_BRIEFING_BYTES:
+        raise ValueError("trajectory briefing exceeds its size limit")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(encoded)
+    return briefing
+
+
+def _read_json(path: Path, *, required: bool = True) -> dict[str, Any] | None:
+    if not path.is_file():
+        if required:
+            raise FileNotFoundError(path)
+        return None
+    if path.stat().st_size > MAX_INPUT_LOG_BYTES:
+        raise ValueError(f"run record exceeds input size limit: {path.name}")
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict):
+        raise ValueError(f"run record must be a JSON object: {path.name}")
+    return data
+
+
+def _read_api_log(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    if path.stat().st_size > MAX_INPUT_LOG_BYTES:
+        raise ValueError(f"API log exceeds input size limit: {path.name}")
+    events: list[dict[str, Any]] = []
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(event, dict):
+                events.append(event)
+    return events

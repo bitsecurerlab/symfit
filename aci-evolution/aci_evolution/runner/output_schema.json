@@ -1,0 +1,10 @@
+{
+  "type": "object",
+  "properties": {
+    "status": {"type": "string", "enum": ["artifact_written", "unsolved"]},
+    "artifact_path": {"type": ["string", "null"]},
+    "notes": {"type": "string"}
+  },
+  "required": ["status", "artifact_path", "notes"],
+  "additionalProperties": false
+}

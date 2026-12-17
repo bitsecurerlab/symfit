@@ -1,0 +1,56 @@
+{
+  "type": "object",
+  "properties": {
+    "schema_version": {"const": 1},
+    "model": {"type": "string", "minLength": 1},
+    "codex": {"type": "string"},
+    "outer_sandbox": {
+      "type": "object",
+      "properties": {
+        "executable": {"type": "string", "minLength": 1},
+        "sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+        "args": {"type": "array", "items": {"type": "string"}}
+      },
+      "required": ["executable", "sha256"],
+      "additionalProperties": false
+    },
+    "qemu_user_path": {"type": "string", "minLength": 1},
+    "artifacts_dir": {"type": "string", "minLength": 1},
+    "baseline_interface": {"type": "string"},
+    "max_generations": {"type": "integer", "minimum": 1, "maximum": 3},
+    "max_invocations": {"type": "integer", "minimum": 1},
+    "final_max_invocations": {"type": "integer", "minimum": 1},
+    "time_limit_s": {"type": "integer", "minimum": 1},
+    "token_budget": {"type": ["integer", "null"], "minimum": 1},
+    "repeats": {"type": "integer", "minimum": 1},
+    "final_repeats": {"type": "integer", "minimum": 1},
+    "splits": {
+      "type": "object",
+      "properties": {
+        "evolution": {"$ref": "#/$defs/tasks"},
+        "development_validation": {"$ref": "#/$defs/tasks"},
+        "final_holdout": {"$ref": "#/$defs/tasks"}
+      },
+      "required": ["evolution", "development_validation", "final_holdout"],
+      "additionalProperties": false
+    }
+  },
+  "required": ["schema_version", "model", "qemu_user_path", "artifacts_dir", "max_generations", "max_invocations", "splits"],
+  "additionalProperties": false,
+  "$defs": {
+    "tasks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "properties": {
+          "task_id": {"type": "string", "minLength": 1},
+          "family": {"type": "string", "minLength": 1},
+          "public_task": {"type": "string", "minLength": 1}
+        },
+        "required": ["task_id", "family", "public_task"],
+        "additionalProperties": false
+      }
+    }
+  }
+}

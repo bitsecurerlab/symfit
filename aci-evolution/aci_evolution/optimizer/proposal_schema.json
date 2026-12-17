@@ -1,0 +1,15 @@
+{
+  "type": "object",
+  "properties": {
+    "parent_interface_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "hypothesis": {"type": "string", "minLength": 1},
+    "operator": {"type": "string", "enum": ["compose", "abstract", "refine", "extract", "consolidate"]},
+    "evidence": {"type": "array", "items": {"type": "string"}},
+    "modified_files": {"type": "array", "items": {"type": "string"}},
+    "expected_effect": {"type": "string", "minLength": 1},
+    "risks": {"type": "array", "items": {"type": "string"}},
+    "tests": {"type": "array", "items": {"type": "string"}}
+  },
+  "required": ["parent_interface_hash", "hypothesis", "operator", "evidence", "modified_files", "expected_effect", "risks", "tests"],
+  "additionalProperties": false
+}

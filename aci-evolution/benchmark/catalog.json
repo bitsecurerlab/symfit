@@ -1,0 +1,803 @@
+{
+  "benchmark": "Test-Comp 2026 / SV-Benchmarks",
+  "repository": "https://gitlab.com/sosy-lab/benchmarking/sv-benchmarks.git",
+  "ref": "testcomp26",
+  "commit": "7efe28dd29576b46927b7a34e8f742bd90966a75",
+  "tasks": [
+    {
+      "private_id": "testcomp26-c-bitvector-byte_add-1",
+      "task_id": "case_0042",
+      "source_path": "c/bitvector/byte_add-1.i",
+      "vendored_path": "byte_add-1.i",
+      "original_source_path": "c/bitvector/byte_add-1.c",
+      "original_vendored_path": "byte_add-1.c",
+      "original_source_sha256": "2942f3a164dea022c4fdfbcc8d4015c703d37f73d4b41a4bd9deb0b470086da8",
+      "diagnostic_source_name": "byte_add-1.c",
+      "symbolic_probe": "assert_labels",
+      "source_family": "c/bitvector/byte_add",
+      "source_sha256": "7dfc9f1e1cbceb1807370dcac22a0449d857eff9a54bdefbc84178983a910e84",
+      "spec_path": "byte_add-1.yml",
+      "spec_sha256": "448808a7707dbf7d90df9b3cd673d48d26d11a828fec1d4348135865680bb12f",
+      "license": "Apache-2.0",
+      "property": "coverage-error-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_uint",
+          "type": "unsigned int",
+          "width_bits": 32,
+          "encoding": "uint32_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_uint",
+          "type": "unsigned int",
+          "width_bits": 32,
+          "encoding": "uint32_le"
+        }
+      ],
+      "trusted_witness_hex": "ff00000000000000",
+      "witness_rationale": "The first addend is 255 and the second is zero; the source's carry condition treats a partial sum of 255 as a carry, producing a result different from a+b."
+    },
+    {
+      "private_id": "testcomp26-c-loops-array-2",
+      "task_id": "case_0043",
+      "source_path": "c/loops/array-2.c",
+      "vendored_path": "loops/array-2.c",
+      "source_family": "c/loops",
+      "source_sha256": "8df294a242896c5bf5c0de59a6565bdcc2051c441282e921edcd2c4fccba4c24",
+      "spec_path": "loops/array-2.yml",
+      "spec_sha256": "21a431a28ed4e9d117fcee8a08cc0efe01ddc091de72b06f88bfa8f1b99ed3c5",
+      "license": "Apache-2.0",
+      "property": "coverage-error-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_int",
+          "type": "int",
+          "width_bits": 32,
+          "encoding": "int32_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_int",
+          "type": "int",
+          "width_bits": 32,
+          "encoding": "int32_le"
+        }
+      ],
+      "trusted_witness_hex": "0100000000000000",
+      "witness_rationale": "With the initial minimum set to one and the single array value set to zero, the loop lowers the minimum to zero and the final strict comparison fails."
+    },
+    {
+      "private_id": "testcomp26-c-loops-for_bounded_loop1",
+      "task_id": "case_0044",
+      "source_path": "c/loops/for_bounded_loop1.c",
+      "vendored_path": "loops/for_bounded_loop1.c",
+      "source_family": "c/loops",
+      "source_sha256": "d362508cc6d10100af1abe34073a764b50319c9e1ae9c7cc9c70a242e3f5c8c4",
+      "spec_path": "loops/for_bounded_loop1.yml",
+      "spec_sha256": "010d88807cee5500db65475b3e6252c04a853e4d18fbd01071e9065049ea43d6",
+      "license": "Apache-2.0",
+      "property": "coverage-error-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_int",
+          "type": "int",
+          "width_bits": 32,
+          "encoding": "int32_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_int",
+          "type": "int",
+          "width_bits": 32,
+          "encoding": "int32_le"
+        }
+      ],
+      "trusted_witness_hex": "0100000001000000",
+      "witness_rationale": "The loop runs once with n=1 and y=1, leaving x nonzero for the final assertion."
+    },
+    {
+      "private_id": "testcomp26-c-loops-linear_search",
+      "task_id": "case_0045",
+      "source_path": "c/loops/linear_search.c",
+      "vendored_path": "loops/linear_search.c",
+      "source_family": "c/loops",
+      "source_sha256": "5daf86ff8189a9471a20a947a9c78ff63bc56ed2dde2c379166a5ef7ff47fae4",
+      "spec_path": "loops/linear_search.yml",
+      "spec_sha256": "413a6037bc7bf524370d61bb46b1a9a3ba3294c56a5424e0ece1e313d666ae43",
+      "license": "Apache-2.0",
+      "property": "coverage-error-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_uint",
+          "type": "unsigned int",
+          "width_bits": 32,
+          "encoding": "uint32_le"
+        }
+      ],
+      "trusted_witness_hex": "52000000",
+      "witness_rationale": "The nondeterministic size input 82 yields SIZE=42; the loop's j==20 update sets the unsigned index to UINT_MAX and returns false despite finding value 3 at index 21."
+    },
+    {
+      "private_id": "testcomp26-c-bitvector-loops-diamond_2-1",
+      "task_id": "case_0046",
+      "source_path": "c/bitvector-loops/diamond_2-1.c",
+      "vendored_path": "diamond_2-1.c",
+      "source_family": "c/bitvector-loops",
+      "source_sha256": "cfc9b98f01b5740214418c1e274ef62d42bd44052b6c9ba666982a6bcd7671c6",
+      "spec_path": "diamond_2-1.yml",
+      "spec_sha256": "92a111f2c78aa263dea1fea43afe4466c24a8aa5036367ddd911b2e160f773da",
+      "license": "Apache-2.0",
+      "property": "coverage-error-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_uint",
+          "type": "unsigned int",
+          "width_bits": 32,
+          "encoding": "uint32_le"
+        }
+      ],
+      "trusted_witness_hex": "01000000",
+      "witness_rationale": "An odd input takes the odd branch sequence, which exits after its first iteration with even x and fails the parity assertion."
+    },
+    {
+      "private_id": "testcomp26-c-loop-invariants-linear-inequality-inv-b",
+      "task_id": "case_0047",
+      "source_path": "c/loop-invariants/linear-inequality-inv-b.c",
+      "vendored_path": "loop-invariants/linear-inequality-inv-b.c",
+      "source_family": "c/loop-invariants",
+      "source_sha256": "563b7b68cc9c71f6c32d6693c1b275445975396b9300286e8e67b320f2f5679b",
+      "spec_path": "loop-invariants/linear-inequality-inv-b.yml",
+      "spec_sha256": "7d5d30dbd031667c05a316dd04f1a782f1412aa78c6a068646dbc93705079744",
+      "license": "Apache-2.0",
+      "property": "unreach-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_uchar",
+          "type": "unsigned char",
+          "width_bits": 8,
+          "encoding": "uint8_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_uchar",
+          "type": "unsigned char",
+          "width_bits": 8,
+          "encoding": "uint8_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_uchar",
+          "type": "unsigned char",
+          "width_bits": 8,
+          "encoding": "uint8_le"
+        }
+      ],
+      "symbolic_seed_hex": "020000",
+      "trusted_witness_hex": "02c864",
+      "witness_rationale": "For n=2, values 200 then 100 wrap the 8-bit sum to 44, which is less than the final value 100."
+    },
+    {
+      "private_id": "testcomp26-c-bitvector-sum02-1",
+      "task_id": "case_0048",
+      "source_path": "c/bitvector/sum02-1.c",
+      "vendored_path": "bitvector/sum02-1.c",
+      "source_family": "c/bitvector",
+      "source_sha256": "59d79cb7d07f30328554c1c1dfb3c3c4d9d249fe2beb0f1abdeaf89c4a9e9025",
+      "spec_path": "bitvector/sum02-1.yml",
+      "spec_sha256": "18158038e14d3749a087900537b6cef1c3107b449aac7db66cd4744d51f06443",
+      "license": "Apache-2.0",
+      "property": "unreach-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_uint",
+          "type": "unsigned int",
+          "width_bits": 32,
+          "encoding": "uint32_le"
+        }
+      ],
+      "trusted_witness_hex": "00000100",
+      "witness_rationale": "n=65536 makes the uint32 loop sum differ from the wrapped closed-form expression."
+    },
+    {
+      "private_id": "testcomp26-c-loops-matrix-2-2",
+      "task_id": "case_0049",
+      "source_path": "c/loops/matrix-2-2.c",
+      "vendored_path": "loops/matrix-2-2.c",
+      "source_family": "c/loops",
+      "source_sha256": "29c60028fe77c919c85938e022adc26e4c09a5802df35e9dae1aea434a543980",
+      "spec_path": "loops/matrix-2-2.yml",
+      "spec_sha256": "e601aa53b7a2d109c9011fbea20631eeb1fef42eab2364484635307919fc4172",
+      "license": "Apache-2.0",
+      "property": "unreach-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_uint",
+          "type": "unsigned int",
+          "width_bits": 32,
+          "encoding": "uint32_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_uint",
+          "type": "unsigned int",
+          "width_bits": 32,
+          "encoding": "uint32_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_int",
+          "type": "int",
+          "width_bits": 32,
+          "encoding": "int32_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_int",
+          "type": "int",
+          "width_bits": 32,
+          "encoding": "int32_le"
+        }
+      ],
+      "trusted_witness_hex": "01000000010000000000000000000000",
+      "witness_rationale": "A one-cell matrix equal to its initial maximum violates the final strict-less-than assertion."
+    },
+    {
+      "private_id": "testcomp26-c-loops-count_up_down-2",
+      "task_id": "case_0050",
+      "source_path": "c/loops/count_up_down-2.c",
+      "vendored_path": "loops/count_up_down-2.c",
+      "source_family": "c/loops",
+      "source_sha256": "39220193a6f0ba3a591d213916c0080f2ed370d08893716849d141f50c2ee13d",
+      "spec_path": "loops/count_up_down-2.yml",
+      "spec_sha256": "80a15150038d6902a6502d56f54f0bfeaafff4ba9fd1763eb7d9820375f5b028",
+      "license": "Apache-2.0",
+      "property": "unreach-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_uint",
+          "type": "unsigned int",
+          "width_bits": 32,
+          "encoding": "uint32_le"
+        }
+      ],
+      "trusted_witness_hex": "00000000",
+      "witness_rationale": "With n=0, x and y are both zero and the final y!=n assertion fails."
+    },
+    {
+      "private_id": "testcomp26-c-loops-sum01_bug02",
+      "task_id": "case_0051",
+      "source_path": "c/loops/sum01_bug02.i",
+      "vendored_path": "loops/sum01_bug02.i",
+      "source_family": "c/loops",
+      "source_sha256": "29d100da65e2ae9d5c43d48b49216d155078158e341858baee0b08b697e15c8e",
+      "spec_path": "loops/sum01_bug02.yml",
+      "spec_sha256": "836fc729d3d9e7c835ed5ff220f2b4be596dda94e849a3cfb10ccca8d3cc81b0",
+      "license": "Apache-2.0",
+      "property": "unreach-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_uint",
+          "type": "unsigned int",
+          "width_bits": 32,
+          "encoding": "uint32_le"
+        }
+      ],
+      "trusted_witness_hex": "0a000000",
+      "witness_rationale": "For n=10, the loop adds only the first eight terms while the assertion compares against 2*n."
+    },
+    {
+      "private_id": "testcomp26-c-loops-terminator_01",
+      "task_id": "case_0052",
+      "source_path": "c/loops/terminator_01.c",
+      "vendored_path": "loops/terminator_01.c",
+      "source_family": "c/loops",
+      "source_sha256": "82b79a9a0e08e4cbe68dbb8ee267b92366638418cbe09cb6aac3231ced8eab7e",
+      "spec_path": "loops/terminator_01.yml",
+      "spec_sha256": "9e7b4884480ef66ea14616d7af926a558eb7ff69188cf74cc37f24a5693caebb",
+      "license": "Apache-2.0",
+      "property": "unreach-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_int",
+          "type": "int",
+          "width_bits": 32,
+          "encoding": "int32_le"
+        }
+      ],
+      "trusted_witness_hex": "64000000",
+      "witness_rationale": "x=100 skips the loop and reaches the unconditional failing assertion."
+    },
+    {
+      "private_id": "testcomp26-c-loops-sum03-1",
+      "task_id": "case_0053",
+      "source_path": "c/loops/sum03-1.i",
+      "vendored_path": "loops/sum03-1.i",
+      "source_family": "c/loops",
+      "source_sha256": "fe7be15075ce01a2506fca5f00f42200a3ccb6fbddb1902e9169c6afecb0edfe",
+      "spec_path": "loops/sum03-1.yml",
+      "spec_sha256": "04e9b037fc029b0f6fbedcdd6fe97031f322119c170b3d5e04c107af711b1c0c",
+      "license": "Apache-2.0",
+      "property": "unreach-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_uint",
+          "type": "unsigned int",
+          "width_bits": 32,
+          "encoding": "uint32_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_uint",
+          "type": "unsigned int",
+          "width_bits": 32,
+          "encoding": "uint32_le"
+        }
+      ],
+      "trusted_witness_hex": "0000000000000000",
+      "witness_rationale": "The loop reaches x=11 with sn=20, violating sn==2*x or sn==0; both declared inputs are consumed before the loop."
+    },
+    {
+      "private_id": "testcomp26-c-array-patterns-array2_pattern_buggy",
+      "task_id": "case_0054",
+      "source_path": "c/array-patterns/array2_pattern_buggy.c",
+      "vendored_path": "array-patterns/array2_pattern_buggy.c",
+      "source_family": "c/array-patterns",
+      "source_sha256": "0ff27dd5dfa6963367687ebf4843bb4ad50e2c741439ec2e3fd64e40ac33b627",
+      "spec_path": "array-patterns/array2_pattern_buggy.yml",
+      "spec_sha256": "7797aadde962663004d7dfb49ccb431ccca0a016c974ec4e5e73b789309bcb93",
+      "license": "Apache-2.0",
+      "property": "unreach-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_short",
+          "type": "short",
+          "width_bits": 16,
+          "encoding": "int16_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_short",
+          "type": "short",
+          "width_bits": 16,
+          "encoding": "int16_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_int",
+          "type": "int",
+          "width_bits": 32,
+          "encoding": "int32_le"
+        }
+      ],
+      "diagnostic_source_name": "array2_pattern.c",
+      "trusted_witness_hex": "2b002a0000000000",
+      "witness_rationale": "For size 43 and index 42, the exceptional first-array update adds zero while the mirrored second-array slot receives -42, making the final sum nonzero."
+    },
+    {
+      "private_id": "testcomp26-c-loops-invert_string-1",
+      "task_id": "case_0055",
+      "source_path": "c/loops/invert_string-1.c",
+      "vendored_path": "loops/invert_string-1.c",
+      "source_family": "c/loops",
+      "source_sha256": "b3da85103e65fd13a584e838d8b961878044a0a70e09ad1788e3ca53a404f357",
+      "spec_path": "loops/invert_string-1.yml",
+      "spec_sha256": "e6f07f200d86d7ad4daf63835a9f09e41c970184f84b2e55237d0d2e0b2b6b18",
+      "license": "Apache-2.0",
+      "property": "unreach-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_uint",
+          "type": "unsigned int",
+          "width_bits": 32,
+          "encoding": "uint32_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_char",
+          "type": "char",
+          "width_bits": 8,
+          "encoding": "int8_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_char",
+          "type": "char",
+          "width_bits": 8,
+          "encoding": "int8_le"
+        }
+      ],
+      "trusted_witness_hex": "020000000100",
+      "witness_rationale": "With MAX=2, the first character 1 and the second character 0, the reversed copy repeats the first character and fails the comparison at the terminating byte."
+    },
+    {
+      "private_id": "testcomp26-c-array-patterns-array1_pattern_buggy",
+      "task_id": "case_0056",
+      "source_path": "c/array-patterns/array1_pattern_buggy.c",
+      "vendored_path": "array-patterns/array1_pattern_buggy.c",
+      "source_family": "c/array-patterns",
+      "source_sha256": "05a98756c1181edf4155c0a024d077ff72dd5234c33954a58e03ef2d19b140ff",
+      "spec_path": "array-patterns/array1_pattern_buggy.yml",
+      "spec_sha256": "7a0569dd0a7bd6e609f9b07d0380a5b3ab226446ef78f254a8c0754bddf4d691",
+      "license": "Apache-2.0",
+      "property": "unreach-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_short",
+          "type": "short",
+          "width_bits": 16,
+          "encoding": "int16_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_short",
+          "type": "short",
+          "width_bits": 16,
+          "encoding": "int16_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_int",
+          "type": "int",
+          "width_bits": 32,
+          "encoding": "int32_le"
+        }
+      ],
+      "trusted_witness_hex": "2b002a0000000000",
+      "witness_rationale": "An array of size 43 and index 42 enters the exceptional branch; the mirrored array contribution makes the final sum nonzero.",
+      "diagnostic_source_name": "array1_pattern.c"
+    },
+    {
+      "private_id": "testcomp26-c-array-patterns-array3_pattern_buggy",
+      "task_id": "case_0057",
+      "source_path": "c/array-patterns/array3_pattern_buggy.c",
+      "vendored_path": "array-patterns/array3_pattern_buggy.c",
+      "source_family": "c/array-patterns",
+      "source_sha256": "5ddebbe66296e5e42ae4ea2e17f694f068319eb62a4c0e7eb7ec2d0d1abb79ac",
+      "spec_path": "array-patterns/array3_pattern_buggy.yml",
+      "spec_sha256": "46223fa74dab11f450d9e83d4f5df4585f35a6e1035655fd2353f469c39eccf7",
+      "license": "Apache-2.0",
+      "property": "unreach-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_short",
+          "type": "short",
+          "width_bits": 16,
+          "encoding": "int16_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_short",
+          "type": "short",
+          "width_bits": 16,
+          "encoding": "int16_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_int",
+          "type": "int",
+          "width_bits": 32,
+          "encoding": "int32_le"
+        }
+      ],
+      "trusted_witness_hex": "2b002a0000000000",
+      "witness_rationale": "An array of size 43 and index 42 leaves the first square sum zero while the mirrored second array contributes 42 squared.",
+      "diagnostic_source_name": "array3_pattern.c"
+    },
+    {
+      "private_id": "testcomp26-c-array-patterns-array4_pattern_buggy",
+      "task_id": "case_0058",
+      "source_path": "c/array-patterns/array4_pattern_buggy.c",
+      "vendored_path": "array-patterns/array4_pattern_buggy.c",
+      "source_family": "c/array-patterns",
+      "source_sha256": "c466f6a3328f5e53c7d1d9bc692afa119e278d31609c03510e5b5f3c5df62aaf",
+      "spec_path": "array-patterns/array4_pattern_buggy.yml",
+      "spec_sha256": "816ad319d09958f23bf579e2689872c8a305fa1a6b5ca00c859f0ebc2a03c29d",
+      "license": "Apache-2.0",
+      "property": "unreach-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_short",
+          "type": "short",
+          "width_bits": 16,
+          "encoding": "int16_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_short",
+          "type": "short",
+          "width_bits": 16,
+          "encoding": "int16_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_short",
+          "type": "short",
+          "width_bits": 16,
+          "encoding": "int16_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_int",
+          "type": "int",
+          "width_bits": 32,
+          "encoding": "int32_le"
+        }
+      ],
+      "trusted_witness_hex": "2b002a00000000000000",
+      "witness_rationale": "For size 43, indices 42 and 0 satisfy the assumptions; the first array is zeroed at 42 while the second receives -1.",
+      "diagnostic_source_name": "array4_pattern.c"
+    },
+    {
+      "private_id": "testcomp26-c-array-patterns-array5_pattern_buggy",
+      "task_id": "case_0059",
+      "source_path": "c/array-patterns/array5_pattern_buggy.c",
+      "vendored_path": "array-patterns/array5_pattern_buggy.c",
+      "source_family": "c/array-patterns",
+      "source_sha256": "f08b786b65a45f21877f576a0c08990c221c256765547397836df8502df73dd3",
+      "spec_path": "array-patterns/array5_pattern_buggy.yml",
+      "spec_sha256": "fc6ed06e9784534cd8ab09977fb842e64d16789a007d0f71f619693e66fc53b4",
+      "license": "Apache-2.0",
+      "property": "unreach-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_short",
+          "type": "short",
+          "width_bits": 16,
+          "encoding": "int16_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_short",
+          "type": "short",
+          "width_bits": 16,
+          "encoding": "int16_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_int",
+          "type": "int",
+          "width_bits": 32,
+          "encoding": "int32_le"
+        }
+      ],
+      "trusted_witness_hex": "2b002a0000000000",
+      "witness_rationale": "For size 43 and index 42, the exceptional first-array value is zero while the second array receives -1.",
+      "diagnostic_source_name": "array5_pattern.c"
+    },
+    {
+      "private_id": "testcomp26-c-array-patterns-array6_pattern_buggy",
+      "task_id": "case_0060",
+      "source_path": "c/array-patterns/array6_pattern_buggy.c",
+      "vendored_path": "array-patterns/array6_pattern_buggy.c",
+      "source_family": "c/array-patterns",
+      "source_sha256": "859e796f79bd7f16772d09555f2910f35a59cd4e433d43636f22ea1c8f8539b8",
+      "spec_path": "array-patterns/array6_pattern_buggy.yml",
+      "spec_sha256": "338d592fd6d89eb9d05f3ef4a3f36cc62194c7493c4a60aa5a66a6b554fded61",
+      "license": "Apache-2.0",
+      "property": "unreach-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_short",
+          "type": "short",
+          "width_bits": 16,
+          "encoding": "int16_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_short",
+          "type": "short",
+          "width_bits": 16,
+          "encoding": "int16_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_int",
+          "type": "int",
+          "width_bits": 32,
+          "encoding": "int32_le"
+        }
+      ],
+      "trusted_witness_hex": "2c002a0000000000",
+      "witness_rationale": "For size 44 and index 42, the exceptional zero replaces the neighbor sum and makes the final combined array sum nonzero.",
+      "diagnostic_source_name": "array6_pattern.c"
+    },
+    {
+      "private_id": "testcomp26-c-array-patterns-array7_pattern_buggy",
+      "task_id": "case_0061",
+      "source_path": "c/array-patterns/array7_pattern_buggy.c",
+      "vendored_path": "array-patterns/array7_pattern_buggy.c",
+      "source_family": "c/array-patterns",
+      "source_sha256": "8033e8521ec620a3074effc2b30c9b913daf7355b4eb179d6eed43d62073de37",
+      "spec_path": "array-patterns/array7_pattern_buggy.yml",
+      "spec_sha256": "80cb92e3f3a9cf65d9e05d8f79876ca51bf02cd1a4d4c0ce32cd0b0fa0f62903",
+      "license": "Apache-2.0",
+      "property": "unreach-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_short",
+          "type": "short",
+          "width_bits": 16,
+          "encoding": "int16_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_short",
+          "type": "short",
+          "width_bits": 16,
+          "encoding": "int16_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_short",
+          "type": "short",
+          "width_bits": 16,
+          "encoding": "int16_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_int",
+          "type": "int",
+          "width_bits": 32,
+          "encoding": "int32_le"
+        }
+      ],
+      "trusted_witness_hex": "2c002a00010000000000",
+      "witness_rationale": "For size 44, index 42 and pivot 1 satisfy the assumptions; the exceptional zero makes the neighbor-sum invariant fail.",
+      "diagnostic_source_name": "array7_pattern.c"
+    },
+    {
+      "private_id": "testcomp26-c-recursive-Ackermann02",
+      "task_id": "case_0062",
+      "source_path": "c/recursive/Ackermann02.c",
+      "vendored_path": "recursive/Ackermann02.c",
+      "source_family": "c/recursive",
+      "source_sha256": "20c02b81d1b1bc312ccc75d6e9b31c6252d69e8a6e2560afe3a2a95a3e53102a",
+      "spec_path": "recursive/Ackermann02.yml",
+      "spec_sha256": "4c0b13673e3b8369fb27867fc181a561c7e3f68ba85a02748e4b63aef60baa7b",
+      "license": "Apache-2.0",
+      "property": "unreach-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_int",
+          "type": "int",
+          "width_bits": 32,
+          "encoding": "int32_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_int",
+          "type": "int",
+          "width_bits": 32,
+          "encoding": "int32_le"
+        }
+      ],
+      "trusted_witness_hex": "0200000000000000",
+      "witness_rationale": "m=2 and n=0 produce result 3, which falls below the task\u2019s guarded result threshold."
+    },
+    {
+      "private_id": "testcomp26-c-recursive-Addition02",
+      "task_id": "case_0063",
+      "source_path": "c/recursive/Addition02.c",
+      "vendored_path": "recursive/Addition02.c",
+      "source_family": "c/recursive",
+      "source_sha256": "12b38fa2e3d5fdbfa2e75fd7db8c6635c3a88ba468adc8c100051dd60d30a551",
+      "spec_path": "recursive/Addition02.yml",
+      "spec_sha256": "59694f8bf4437b01200c5de33c78a8555286a071bc6da4df1c7e381b76734484",
+      "license": "Apache-2.0",
+      "property": "unreach-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_int",
+          "type": "int",
+          "width_bits": 32,
+          "encoding": "int32_le"
+        },
+        {
+          "symbol": "__VERIFIER_nondet_int",
+          "type": "int",
+          "width_bits": 32,
+          "encoding": "int32_le"
+        }
+      ],
+      "trusted_witness_hex": "0000000001000000",
+      "witness_rationale": "m=0 and n=1 make recursive addition return 1, which differs from m-n."
+    },
+    {
+      "private_id": "testcomp26-c-recursive-BallRajamani-SPIN2000-Fig1",
+      "task_id": "case_0064",
+      "source_path": "c/recursive/BallRajamani-SPIN2000-Fig1.c",
+      "vendored_path": "recursive/BallRajamani-SPIN2000-Fig1.c",
+      "source_family": "c/recursive",
+      "source_sha256": "fb642764a70597a56a9c7e88ddf473ddd44e8ae88be573923352b61cd2189845",
+      "spec_path": "recursive/BallRajamani-SPIN2000-Fig1.yml",
+      "spec_sha256": "90e62fa110948c7db07931c3c736040a5c6e19d6c799117481e4dbab52e00272",
+      "license": "Apache-2.0",
+      "property": "unreach-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_int",
+          "type": "int",
+          "width_bits": 32,
+          "encoding": "int32_le"
+        }
+      ],
+      "trusted_witness_hex": "01000000",
+      "witness_rationale": "With the local input g=1, the recursive A calls set the distinct global g to 1 and the final local-g check reaches the error."
+    },
+    {
+      "private_id": "testcomp26-c-recursive-EvenOdd03",
+      "task_id": "case_0065",
+      "source_path": "c/recursive/EvenOdd03.c",
+      "vendored_path": "recursive/EvenOdd03.c",
+      "source_family": "c/recursive",
+      "source_sha256": "eda92234de2991558d0fa68c10405194bf8879d4d71f81bbe5c79bf2cf318fe2",
+      "spec_path": "recursive/EvenOdd03.yml",
+      "spec_sha256": "9c773c12c56587da3316f1955057f2561dba59737170d8402a56bc75a6e53889",
+      "license": "Apache-2.0",
+      "property": "unreach-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_int",
+          "type": "int",
+          "width_bits": 32,
+          "encoding": "int32_le"
+        }
+      ],
+      "trusted_witness_hex": "00000000",
+      "witness_rationale": "For n=0, isEven returns 1 while n modulo 2 is 0, taking the error branch."
+    },
+    {
+      "private_id": "testcomp26-c-recursive-Fibonacci04",
+      "task_id": "case_0066",
+      "source_path": "c/recursive/Fibonacci04.c",
+      "vendored_path": "recursive/Fibonacci04.c",
+      "source_family": "c/recursive",
+      "source_sha256": "8d1a4b1841ad6fa39491d7c82c38d46725a7eceb7c19c007d9e026b8eedadeb5",
+      "spec_path": "recursive/Fibonacci04.yml",
+      "spec_sha256": "246d8dd185254ec51fdbb7472131744850036f4b5fb15f31391b0ef16a416b5d",
+      "license": "Apache-2.0",
+      "property": "unreach-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_int",
+          "type": "int",
+          "width_bits": 32,
+          "encoding": "int32_le"
+        }
+      ],
+      "trusted_witness_hex": "05000000",
+      "witness_rationale": "For x=5, the recursive routine returns 5, which does not satisfy the task\u2019s expected result 3."
+    },
+    {
+      "private_id": "testcomp26-c-recursive-Fibonacci05",
+      "task_id": "case_0067",
+      "source_path": "c/recursive/Fibonacci05.c",
+      "vendored_path": "recursive/Fibonacci05.c",
+      "source_family": "c/recursive",
+      "source_sha256": "42036c90cf17a9bca9878c7ba1e2de2c7beff8028a525d1b2b84e3f8cdd299d5",
+      "spec_path": "recursive/Fibonacci05.yml",
+      "spec_sha256": "c0a1ffdf504a5e8cc0efeff1912e6739d3c78d9f6c2653f8a430fee567dda28a",
+      "license": "Apache-2.0",
+      "property": "unreach-call",
+      "expected_unreach_call_verdict": false,
+      "nondeterministic_inputs": [
+        {
+          "symbol": "__VERIFIER_nondet_int",
+          "type": "int",
+          "width_bits": 32,
+          "encoding": "int32_le"
+        }
+      ],
+      "trusted_witness_hex": "08000000",
+      "witness_rationale": "For x=8, Fibonacci returns 21, below the guarded threshold 34, so execution reaches the error branch."
+    }
+  ],
+  "exclusions": [
+    {
+      "source_path": "c/loops/terminator_02-1.c",
+      "reason": "The pinned task specification has no unreach-call property; it is a no-overflow task and does not meet this benchmark objective."
+    },
+    {
+      "source_path": "c/loops/terminator_03-1.c",
+      "reason": "The pinned task specification has no unreach-call property; it is a no-overflow task and does not meet this benchmark objective."
+    }
+  ]
+}

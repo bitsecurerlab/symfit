@@ -1,0 +1,152 @@
+{
+  "schema_version": 1,
+  "model": "REPLACE_WITH_CODEX_MODEL_ID",
+  "qemu_user_path": "../../build/symfit/x86_64-linux-user/symfit-x86_64",
+  "artifacts_dir": "/tmp/aci-evolution-pilot-artifacts",
+  "baseline_interface": "../interface/baseline",
+  "max_generations": 1,
+  "max_invocations": 50,
+  "final_max_invocations": 14,
+  "time_limit_s": 900,
+  "token_budget": null,
+  "repeats": 1,
+  "final_repeats": 1,
+  "splits": {
+    "evolution": [
+      {
+        "task_id": "case_0042",
+        "family": "c/bitvector/byte_add",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0042"
+      },
+      {
+        "task_id": "case_0043",
+        "family": "c/loops",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0043"
+      },
+      {
+        "task_id": "case_0044",
+        "family": "c/loops",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0044"
+      },
+      {
+        "task_id": "case_0045",
+        "family": "c/loops",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0045"
+      },
+      {
+        "task_id": "case_0046",
+        "family": "c/bitvector-loops",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0046"
+      },
+      {
+        "task_id": "case_0048",
+        "family": "c/bitvector",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0048"
+      },
+      {
+        "task_id": "case_0049",
+        "family": "c/loops",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0049"
+      },
+      {
+        "task_id": "case_0050",
+        "family": "c/loops",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0050"
+      },
+      {
+        "task_id": "case_0051",
+        "family": "c/loops",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0051"
+      },
+      {
+        "task_id": "case_0052",
+        "family": "c/loops",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0052"
+      },
+      {
+        "task_id": "case_0053",
+        "family": "c/loops",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0053"
+      },
+      {
+        "task_id": "case_0055",
+        "family": "c/loops",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0055"
+      }
+    ],
+    "development_validation": [
+      {
+        "task_id": "case_0047",
+        "family": "c/loop-invariants",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0047"
+      },
+      {
+        "task_id": "case_0062",
+        "family": "c/recursive",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0062"
+      },
+      {
+        "task_id": "case_0063",
+        "family": "c/recursive",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0063"
+      },
+      {
+        "task_id": "case_0064",
+        "family": "c/recursive",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0064"
+      },
+      {
+        "task_id": "case_0065",
+        "family": "c/recursive",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0065"
+      },
+      {
+        "task_id": "case_0066",
+        "family": "c/recursive",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0066"
+      },
+      {
+        "task_id": "case_0067",
+        "family": "c/recursive",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0067"
+      }
+    ],
+    "final_holdout": [
+      {
+        "task_id": "case_0054",
+        "family": "c/array-patterns",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0054"
+      },
+      {
+        "task_id": "case_0056",
+        "family": "c/array-patterns",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0056"
+      },
+      {
+        "task_id": "case_0057",
+        "family": "c/array-patterns",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0057"
+      },
+      {
+        "task_id": "case_0058",
+        "family": "c/array-patterns",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0058"
+      },
+      {
+        "task_id": "case_0059",
+        "family": "c/array-patterns",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0059"
+      },
+      {
+        "task_id": "case_0060",
+        "family": "c/array-patterns",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0060"
+      },
+      {
+        "task_id": "case_0061",
+        "family": "c/array-patterns",
+        "public_task": "/tmp/aci-testcomp-26-demo/public/case_0061"
+      }
+    ]
+  }
+}
