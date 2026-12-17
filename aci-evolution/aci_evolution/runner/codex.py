@@ -111,12 +111,12 @@ def _mcp_bwrap_args(spec: RunSpec, repo_root: Path, api_log: Path) -> list[str]:
         "--setenv", "DYNAMIQ_RUN_ID", spec.run_id,
         "--setenv", "DYNAMIQ_TASK_ID", spec.task_id,
         "--setenv", "DYNAMIQ_INTERFACE_HASH", spec.interface_hash,
-        "python3", "-m", "mcp_adapter",
+        "/usr/bin/prlimit", "--nproc=64:64", "--", "python3", "-m", "mcp_adapter",
     ]
     return [
         f"--cpu={spec.time_limit_s}:{spec.time_limit_s}",
         f"--as={8 * 1024 * 1024 * 1024}:{8 * 1024 * 1024 * 1024}",
-        "--nproc=64:64", f"--fsize={64 * 1024 * 1024}:{64 * 1024 * 1024}",
+        f"--fsize={64 * 1024 * 1024}:{64 * 1024 * 1024}",
         "--nofile=256:256", "--", "/usr/bin/bwrap", *bwrap_args,
     ]
 

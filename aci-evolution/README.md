@@ -156,8 +156,13 @@ its root from explicit system-directory mounts and exposes only the current run
 artifact directory, with read-only task and interface mounts. A diagnostic probe
 omitting only `RLIMIT_NPROC` initialized MCP and listed 38 tools, while confirming
 that benchmark files and other runs were hidden and the target was read-only.
-The production process limit remains enabled pending a suitable per-run process
-budget; that diagnostic success does not yet establish a production-ready run.
+The process limit is now applied inside the user namespace, after bubblewrap
+setup. The full MCP launch succeeds with all limits present, and a bounded fork
+probe confirms that the 64-process limit is enforced. Starting the instrumented
+QEMU then exposed a separate incompatibility: its sanitizer requests a sparse
+48 GiB mapping, which the current 8 GiB virtual-address-space limit rejects.
+MCP start returns an error and records it. A compatible memory limit remains
+necessary before a production model run.
 
 ```sh
 PYTHONPATH=aci-evolution python3 -m aci_evolution prepare-task \

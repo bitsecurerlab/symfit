@@ -251,6 +251,8 @@ class RunnerSmokeTest(unittest.TestCase):
             self.assertIn("/usr/bin/bwrap", mcp["args"])
             self.assertIn("--unshare-net", mcp["args"])
             self.assertIn("--nproc=64:64", mcp["args"])
+            self.assertGreater(mcp["args"].index("--nproc=64:64"),
+                               mcp["args"].index("/usr/bin/bwrap"))
             self.assertIn("--cpu=900:900", mcp["args"])
             self.assertIn("--fsize=67108864:67108864", mcp["args"])
             self.assertIn("/aci/adapter/mcp_adapter.py", mcp["args"])
