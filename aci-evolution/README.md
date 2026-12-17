@@ -102,10 +102,36 @@ interface versions. If agents solve tasks without Dynamiq, report those runs
 separately and use a predeclared Dynamiq-centric condition for claims about
 interface effects.
 
-Both Codex harnesses require a hash-pinned outer wrapper. Supply an
+Both Codex harnesses require a configured `outer_sandbox`. Supply an
 `outer_sandbox` object in batch/evolution JSON configuration, or pass a JSON
 object with that key's contents to `codex-baseline` and `propose-candidate` via
-`--outer-sandbox-config`:
+`--outer-sandbox-config`. Two modes are supported:
+
+1. Built-in `bubblewrap` outer isolation (recommended on Linux hosts with user
+   namespaces and a systemd user manager):
+
+```json
+{"kind":"bubblewrap","controller_home":"/path/to/dedicated-0700-codex-home"}
+```
+
+This mode requires `--codex` (or config `codex`) to point to the absolute native
+Codex ELF binary. It wraps Codex in a `systemd-run --user --scope` cgroup
+(`MemoryMax=8G`, `MemorySwapMax=0`, `TasksMax=128`, `RuntimeMaxSec=<time_limit>`)
+and an outer `bwrap` namespace mounting only system binaries/libraries, the
+native Codex ELF, read-only controller files, the dedicated `0700` controller
+home (mapped to `/home/aci-controller`), the task/optimizer workspace (with
+protected files mounted read-only), and the current run directory. Inside Codex,
+a named `aci` permissions profile denies `:root` and allows shell tools to write
+only to the workspace (excluding protected files) and `/tmp/aci-tool-tmp`,
+blocking access to `/home/aci-controller` credentials, `run_dir` logs, private
+benchmark files, and host networking. The Dynamiq MCP server runs in a nested
+network-off `bwrap --unshare-net` worker with `default_tools_approval_mode = "approve"`
+so unattended runs can invoke Dynamiq MCP tools while local shell commands stay
+network-isolated (note: Codex's Linux network-off seccomp blocks `bind(AF_UNIX)`,
+so under `bubblewrap` isolation dynamic analysis runs through the Dynamiq MCP
+server rather than direct `ScriptSession` subprocesses).
+
+2. A hash-pinned external argv wrapper:
 
 ```json
 {"executable":"/trusted/bin/aci-agent-sandbox","sha256":"<64-hex-sha256>","args":[]}
@@ -117,38 +143,35 @@ required runtime files, keep private benchmark sources and witnesses
 inaccessible, and block network access from the agent's shell/tool environment
 while allowing the Codex model transport. Its configured SHA-256 is checked
 when loading the configuration and immediately before each run. Both harnesses
-disable workspace networking, hosted web search, app connectors, and browser
-tools. Pinning verifies wrapper
-identity; operators must validate its isolation behavior on the target host.
-The MCP worker remains separately isolated.
+disable workspace networking, hosted web search, app connectors, browser tools,
+multi-agent delegation, and goals. Pinning verifies wrapper identity; operators
+must validate its isolation behavior on the target host. The MCP worker remains
+separately isolated.
 
-No wrapper is configured for this development host. Host-permission probes on
-2026-12-17 successfully ran both bubblewrap with user/network/PID namespaces and
-Codex's network-disabled sandbox. Earlier failures occurred inside the enclosing
-development session's sandbox. A synthetic probe confirmed that the Codex
-workspace profile blocked a host loopback connection but could still see a file
-outside its workspace. Therefore an outer filesystem boundary remains required;
-the built-in workspace profile alone does not protect benchmark sources.
-Baseline, proposal, evolution, and final holdout calls remain gated until that
-boundary is configured and verified. These probes made no model calls and used
-no benchmark sources or credentials.
-
-A stricter named Codex permissions profile was also exercised on this host:
-deny the filesystem root, allow the minimal runtime and explicit system/Codex
-runtime directories, and allow writes only in a synthetic workspace. The
-repeatable probe passed public-file reading, workspace writing, denial of a
-private sibling file, denial of a symlink escape, and blocking of a host
-loopback listener. Run it with host permissions when the enclosing development
-sandbox prevents namespace creation:
+Host-permission probes on 2026-12-17 verified both the command sandbox and the
+complete `BubblewrapSandbox` stack (`CodexHarness` + nested MCP worker running
+symbolic stdin and `advance` on `symfit-x86_64`, `CodexProposalHarness`, and
+isolated candidate runtime validation) against a local synthetic Responses
+provider with zero real model calls. Run the repeatable probes with host
+permissions when an enclosing development sandbox prevents namespace creation:
 
 ```sh
 python3 aci-evolution/aci_evolution/runner/probe_isolation.py \
-  --codex /path/to/codex --codex-runtime /path/to/installed/codex/package
+  --mode command --codex /path/to/codex --codex-runtime /path/to/installed/codex/package
+
+python3 aci-evolution/aci_evolution/runner/probe_isolation.py \
+  --mode full --codex /path/to/native/codex-elf \
+  --qemu-user build/symfit/x86_64-linux-user/symfit-x86_64
 ```
 
-This verifies the command sandbox only. Applying the same policy to a complete
-Codex evaluation and its MCP worker remains pending; the probe is not a model
-baseline result.
+The `--mode full` probe confirmed: public-file reading, workspace writing,
+denial of private sibling files, runtime symlink escapes, `/home/aci-controller`
+credentials, `run_dir` artifact tampering, protected-file writes, and host
+loopback networking; live MCP `start`/`write_stdin`/`advance`/`close` with zero
+errors; unredacted token counts in `harness.jsonl` and `run-result.json`; and
+optimizer candidate proposal + isolated runtime validation (38 tools,
+network-isolated). These probes make no real model calls and use no benchmark
+sources or real credentials.
 
 The MCP worker requires a local systemd user manager reachable at
 `/run/user/<uid>/bus`, with the cgroup v2 memory and PID controllers available.
@@ -272,9 +295,9 @@ candidate, the Dynamiq session replay reached its target, and independent GDB
 replay confirmed reachability of the public target. This is an orchestrated
 `ScriptSession` smoke, not a model-agent run. Candidate runtime validation and
 the MCP worker require bubblewrap namespaces. On hosts where namespace creation
-is denied, they fail closed. Host-level namespace probes now pass on the current
-development host, as described above; outer filesystem isolation remains pending. No real
-Codex/model call or final holdout evaluation has been run. The checked-in
+is denied, they fail closed. Host-level namespace and full-harness `BubblewrapSandbox` synthetic probes now
+pass on the current development host, as described above. No real Codex/model
+call or final holdout evaluation has been run yet. The checked-in
 benchmark has 26 validated tasks in seven families. Several witnesses are simple
 enough that static inspection may solve them without Dynamiq. No model baseline
 has been run, so task difficulty and actual Dynamiq dependence remain

@@ -183,6 +183,27 @@ class EvolutionControllerTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "family must match pinned source family"):
                 load_config(path, benchmark_catalog=REPO_ROOT / "aci-evolution" / "benchmark" / "catalog.json")
 
+    def test_config_accepts_bubblewrap_outer_sandbox_and_reasoning_effort(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aci-bwrap-config-") as temporary:
+            root = Path(temporary)
+            home = root / "controller-home"
+            home.mkdir(mode=0o700)
+            path = root / "config.json"
+            path.write_text(json.dumps({
+                "schema_version": 1, "max_generations": 1, "max_invocations": 1,
+                "model": "fixed", "reasoning_effort": "medium",
+                "qemu_user_path": "qemu", "artifacts_dir": "artifacts",
+                "outer_sandbox": {"kind": "bubblewrap", "controller_home": "controller-home"},
+                "splits": {
+                    "evolution": [{"task_id": "a", "family": "f1", "public_task": "a"}],
+                    "development_validation": [{"task_id": "b", "family": "f2", "public_task": "b"}],
+                    "final_holdout": [{"task_id": "c", "family": "f3", "public_task": "c"}],
+                },
+            }))
+            config, _ = load_config(path)
+            self.assertEqual(config["reasoning_effort"], "medium")
+            self.assertEqual(config["outer_sandbox"]["kind"], "bubblewrap")
+
 
 if __name__ == "__main__":
     unittest.main()

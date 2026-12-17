@@ -18,7 +18,7 @@ from aci_evolution.runner.batch import run_batch
 from aci_evolution.runner.contracts import RunResult, RunSpec
 from aci_evolution.runner.interface import interface_hash, mcp_interface_hash
 from aci_evolution.runner.workspace import prepare_public_workspace
-from aci_evolution.runner.sandbox import configured_outer_sandbox
+from aci_evolution.runner.sandbox import BubblewrapSandbox, configured_outer_sandbox
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -39,6 +39,63 @@ class RunnerSmokeTest(unittest.TestCase):
             wrapper.write_text("#!/bin/sh\nexit 1\n")
             with self.assertRaisesRegex(ValueError, "hash changed"):
                 wrap(["codex"])
+
+    def test_bubblewrap_outer_sandbox_validates_controller_home_and_wraps_native_codex(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aci-bwrap-cfg-") as temporary:
+            root = Path(temporary)
+            home = root / "controller-home"
+            home.mkdir(mode=0o755)
+            with self.assertRaisesRegex(ValueError, "mode 0700"):
+                configured_outer_sandbox({"kind": "bubblewrap", "controller_home": "controller-home"}, base_dir=root)
+            home.chmod(0o700)
+            symlink_home = root / "home-link"
+            symlink_home.symlink_to(home)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                configured_outer_sandbox({"kind": "bubblewrap", "controller_home": "home-link"}, base_dir=root)
+            with self.assertRaisesRegex(ValueError, "unsupported bubblewrap"):
+                configured_outer_sandbox(
+                    {"kind": "bubblewrap", "controller_home": "controller-home", "extra": 1},
+                    base_dir=root,
+                )
+            sandbox = configured_outer_sandbox({"kind": "bubblewrap", "controller_home": "controller-home"}, base_dir=root)
+            self.assertIsInstance(sandbox, BubblewrapSandbox)
+            assert isinstance(sandbox, BubblewrapSandbox)
+
+            workspace = root / "workspace"
+            workspace.mkdir()
+            protected = workspace / "task.json"
+            protected.write_text("{}")
+            run_dir = root / "run"
+            run_dir.mkdir()
+            schema = root / "schema.json"
+            schema.write_text("{}")
+            tool = root / "tool"
+            tool.write_bytes(b"tool")
+            script_codex = root / "codex.js"
+            script_codex.write_text("#!/usr/bin/env node\n")
+            with self.assertRaisesRegex(ValueError, "native Codex ELF"):
+                sandbox.wrap([str(script_codex), "exec"], workspace=workspace, run_dir=run_dir,
+                             controller_files=(schema,), time_limit_s=30)
+            with self.assertRaisesRegex(ValueError, "absolute"):
+                sandbox.wrap(["codex", "exec"], workspace=workspace, run_dir=run_dir,
+                             controller_files=(schema,), time_limit_s=30)
+
+            elf_codex = root / "codex-elf"
+            elf_codex.write_bytes(b"\x7fELFmock")
+            wrapped = sandbox.wrap(
+                [str(elf_codex), "exec", "--json", "prompt"],
+                workspace=workspace, run_dir=run_dir, controller_files=(schema,),
+                tool_files=(tool,), protected=(protected,), time_limit_s=45,
+                tool_env={"PYTHONPATH": "/custom"},
+            )
+            self.assertIn("/usr/bin/systemd-run", wrapped)
+            self.assertIn("--property=RuntimeMaxSec=45s", wrapped)
+            self.assertIn("/usr/bin/bwrap", wrapped)
+            self.assertIn("--bind", wrapped)
+            self.assertIn("/home/aci-controller", wrapped)
+            self.assertIn('default_permissions="aci"', wrapped)
+            self.assertIn("PYTHONPATH", wrapped)
+            self.assertEqual(wrapped[-2:], ["--json", "prompt"])
 
     def test_interface_hash_tracks_the_public_tool_schema(self) -> None:
         repo_root = Path(__file__).resolve().parents[2]
@@ -176,7 +233,10 @@ class RunnerSmokeTest(unittest.TestCase):
                               max_runs=1, batch_path=root / "batch.json")
             self.assertEqual(fake.calls, 1)
             self.assertTrue(batch["runs"][0]["grade"]["success"])
-            self.assertFalse(batch["runs"][0]["dynamiq_used"])
+            self.assertIs(batch["runs"][0]["dynamiq_used"], False)
+            self.assertEqual(batch["runs"][0]["api_call_count"], 0)
+            self.assertEqual(batch["runs"][0]["mcp_api_call_count"], 0)
+            self.assertIsNone(batch["runs"][0]["script_api_call_count"])
             self.assertTrue((run_dir / "evaluation.json").exists())
             resumed = run_batch([spec], harness=fake, public_tasks={"case_0001": task_dir},
                                 grade=lambda task, answer: {}, max_runs=1,
@@ -227,6 +287,61 @@ class RunnerSmokeTest(unittest.TestCase):
                           grade=lambda task, answer: {}, max_runs=1,
                           batch_path=root / "too-many.json")
 
+    def test_batch_reports_dynamiq_used_across_mcp_script_and_missing_logs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aci-usage-test-") as temporary:
+            root = Path(temporary)
+            task_dir = self._public_task(root)
+            qemu = root / "qemu-user"
+            qemu.write_bytes(b"qemu-one")
+
+            def run_case(run_id: str, *, mcp_lines: list[dict] | None,
+                         script_lines: list[dict] | None) -> dict:
+                workspace = root / f"ws-{run_id}"
+                (workspace / "answer").mkdir(parents=True)
+                records = root / f"rec-{run_id}"
+                run_dir = records / run_id
+                harness_log = run_dir / "harness.jsonl"
+                api_log = run_dir / "dynamiq.jsonl"
+                script_log = run_dir / "dynamiq-script.jsonl"
+
+                class FakeHarness:
+                    def run(self, spec: RunSpec) -> RunResult:
+                        run_dir.mkdir(parents=True)
+                        harness_log.touch()
+                        if mcp_lines is not None:
+                            api_log.write_text("".join(json.dumps(item) + "\n" for item in mcp_lines))
+                        actual_script = None
+                        if script_lines is not None:
+                            script_log.write_text("".join(json.dumps(item) + "\n" for item in script_lines))
+                            actual_script = script_log
+                        return RunResult(spec.run_id, "completed", [], harness_log, api_log,
+                                         1.0, 5, 2, None, actual_script)
+
+                spec = RunSpec("case_0001", "if-hash", workspace, records,
+                               "fixed-model", run_id, qemu_user_path=qemu)
+                return run_batch([spec], harness=FakeHarness(),
+                                 public_tasks={"case_0001": task_dir},
+                                 grade=lambda task, answer: {"status": "wrong_input", "success": False},
+                                 max_runs=1, batch_path=records / "batch.json")["runs"][0]
+
+            missing = run_case("missing", mcp_lines=None, script_lines=None)
+            self.assertIsNone(missing["dynamiq_used"])
+            self.assertIsNone(missing["api_call_count"])
+
+            mcp_only = run_case("mcp-only", mcp_lines=[{"operation": "start", "result_status": "ok"}],
+                                script_lines=None)
+            self.assertIs(mcp_only["dynamiq_used"], True)
+            self.assertEqual(mcp_only["api_call_count"], 1)
+            self.assertEqual(mcp_only["mcp_api_call_count"], 1)
+            self.assertIsNone(mcp_only["script_api_call_count"])
+
+            both = run_case("both",
+                            mcp_lines=[{"operation": "start", "result_status": "ok"}],
+                            script_lines=[{"operation": "advance", "result_status": "error"}])
+            self.assertIs(both["dynamiq_used"], True)
+            self.assertEqual(both["api_call_count"], 2)
+            self.assertEqual(both["api_error_count"], 1)
+
     def test_codex_command_uses_json_ephemeral_sandbox_and_one_network_isolated_mcp(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aci-command-test-") as temporary:
             root = Path(temporary)
@@ -263,9 +378,24 @@ class RunnerSmokeTest(unittest.TestCase):
             self.assertIn("/aci/adapter/mcp_adapter.py", mcp["args"])
             self.assertIn("/aci/interface", mcp["args"])
             self.assertIn(str(qemu), mcp["args"])
+            self.assertEqual(mcp["default_tools_approval_mode"], "approve")
             log_index = mcp["args"].index("DYNAMIQ_API_LOG")
             self.assertEqual(mcp["args"][log_index + 1], "/artifacts/run-1/dynamiq.jsonl")
             self.assertNotIn("aci-evolution/benchmark", override)
+
+            bwrap_command = build_codex_command(
+                spec, api_log=root / "artifacts" / "run-1" / "dynamiq.jsonl",
+                repo_root=Path(__file__).resolve().parents[2],
+                final_message=root / "final.json", bubblewrap_sandbox=True,
+            )
+            self.assertNotIn("workspace-write", bwrap_command)
+            self.assertIn('approval_policy="never"', bwrap_command)
+            bwrap_override = next(item for item in bwrap_command if item.startswith("mcp_servers.dynamiq="))
+            bwrap_mcp = tomllib.loads(bwrap_override)["mcp_servers"]["dynamiq"]
+            self.assertEqual(bwrap_mcp["command"], "/usr/bin/prlimit")
+            self.assertNotIn("/usr/bin/systemd-run", bwrap_mcp["args"])
+            self.assertIn("/usr/bin/bwrap", bwrap_mcp["args"])
+            self.assertEqual(bwrap_mcp["default_tools_approval_mode"], "approve")
 
     def test_mcp_adapter_registers_and_dispatches_candidate_tools(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aci-plugin-test-") as temporary:
@@ -388,6 +518,8 @@ class RunnerSmokeTest(unittest.TestCase):
             events = result.harness_log.read_text()
             self.assertNotIn("must not persist", events)
             self.assertIn('"turn.completed"', events)
+            self.assertIn('"input_tokens":12', events)
+            self.assertIn('"output_tokens":3', events)
             record = json.loads((artifacts / "mock-run" / "run-result.json").read_text())
             self.assertFalse(record["token_budget_enforced"])
 

@@ -78,16 +78,15 @@ def run_batch(specs: Sequence[RunSpec], *, harness: AgentHarness,
         record["task_manifest_sha256"] = manifest_hash
         mcp_calls, mcp_errors = _api_call_counts(result.api_log)
         script_calls, script_errors = _api_call_counts(result.script_api_log)
+        total_calls, total_errors, dynamiq_used = _combine_api_counts(
+            mcp_calls, mcp_errors, script_calls, script_errors)
         record["mcp_api_call_count"] = mcp_calls
         record["mcp_api_error_count"] = mcp_errors
         record["script_api_call_count"] = script_calls
         record["script_api_error_count"] = script_errors
-        record["api_call_count"] = (mcp_calls + script_calls
-                                    if mcp_calls is not None and script_calls is not None else None)
-        record["api_error_count"] = (mcp_errors + script_errors
-                                     if mcp_errors is not None and script_errors is not None else None)
-        record["dynamiq_used"] = (record["api_call_count"] > 0
-                                  if record["api_call_count"] is not None else None)
+        record["api_call_count"] = total_calls
+        record["api_error_count"] = total_errors
+        record["dynamiq_used"] = dynamiq_used
         if answer.is_file():
             record["grade"] = grade(public_tasks[spec.task_id], answer)
         else:
@@ -102,7 +101,17 @@ def run_batch(specs: Sequence[RunSpec], *, harness: AgentHarness,
     return batch
 
 
-def _api_call_counts(path: Path) -> tuple[int | None, int | None]:
+def _combine_api_counts(mcp_calls: int | None, mcp_errors: int | None,
+                        script_calls: int | None,
+                        script_errors: int | None) -> tuple[int | None, int | None, bool | None]:
+    if mcp_calls is None and script_calls is None:
+        return None, None, None
+    total_calls = (mcp_calls or 0) + (script_calls or 0)
+    total_errors = (mcp_errors or 0) + (script_errors or 0)
+    return total_calls, total_errors, total_calls > 0
+
+
+def _api_call_counts(path: Path | None) -> tuple[int | None, int | None]:
     if path is None or not path.is_file():
         return None, None
     calls = errors = 0
@@ -156,6 +165,8 @@ def _reconstruct_completed_run(spec: RunSpec, public_task: Path,
     script_log = run_dir / "dynamiq-script.jsonl"
     mcp_calls, mcp_errors = _api_call_counts(api_log)
     script_calls, script_errors = _api_call_counts(script_log)
+    total_calls, total_errors, dynamiq_used = _combine_api_counts(
+        mcp_calls, mcp_errors, script_calls, script_errors)
     record: dict[str, Any] = {
         "run_id": spec.run_id,
         "task_id": spec.task_id,
@@ -179,10 +190,9 @@ def _reconstruct_completed_run(spec: RunSpec, public_task: Path,
         "mcp_api_error_count": mcp_errors,
         "script_api_call_count": script_calls,
         "script_api_error_count": script_errors,
-        "api_call_count": mcp_calls + script_calls if mcp_calls is not None and script_calls is not None else None,
-        "api_error_count": mcp_errors + script_errors if mcp_errors is not None and script_errors is not None else None,
-        "dynamiq_used": (mcp_calls + script_calls > 0
-                         if mcp_calls is not None and script_calls is not None else None),
+        "api_call_count": total_calls,
+        "api_error_count": total_errors,
+        "dynamiq_used": dynamiq_used,
         "grade": grade(public_task, answer) if answer.is_file() else None,
     }
     if not answer.is_file():

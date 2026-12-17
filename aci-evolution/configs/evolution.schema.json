@@ -5,14 +5,27 @@
     "model": {"type": "string", "minLength": 1},
     "codex": {"type": "string"},
     "outer_sandbox": {
-      "type": "object",
-      "properties": {
-        "executable": {"type": "string", "minLength": 1},
-        "sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
-        "args": {"type": "array", "items": {"type": "string"}}
-      },
-      "required": ["executable", "sha256"],
-      "additionalProperties": false
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "bubblewrap"},
+            "controller_home": {"type": "string", "minLength": 1}
+          },
+          "required": ["kind", "controller_home"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "executable": {"type": "string", "minLength": 1},
+            "sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+            "args": {"type": "array", "items": {"type": "string"}}
+          },
+          "required": ["executable", "sha256"],
+          "additionalProperties": false
+        }
+      ]
     },
     "qemu_user_path": {"type": "string", "minLength": 1},
     "artifacts_dir": {"type": "string", "minLength": 1},
@@ -22,6 +35,7 @@
     "final_max_invocations": {"type": "integer", "minimum": 1},
     "time_limit_s": {"type": "integer", "minimum": 1},
     "token_budget": {"type": ["integer", "null"], "minimum": 1},
+    "reasoning_effort": {"type": ["string", "null"], "minLength": 1},
     "repeats": {"type": "integer", "minimum": 1},
     "final_repeats": {"type": "integer", "minimum": 1},
     "splits": {

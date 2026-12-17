@@ -57,6 +57,9 @@ def load_config(path: Path, *, benchmark_catalog: Path | None = None) -> tuple[d
             or not isinstance(config["token_budget"], int)
             or config["token_budget"] < 1):
         raise ValueError("token_budget must be a positive integer when provided")
+    if config.get("reasoning_effort") is not None and (
+            not isinstance(config["reasoning_effort"], str) or not config["reasoning_effort"]):
+        raise ValueError("reasoning_effort must be a non-empty string when provided")
     family_owner: dict[str, str] = {}
     task_owner: dict[str, str] = {}
     for split in SPLITS:
@@ -146,6 +149,7 @@ def run_evolution(config_path: Path, *, repo_root: Path,
     repeats = int(config.get("repeats", 1))
     limit = int(config.get("time_limit_s", 900))
     token_budget = config.get("token_budget")
+    reasoning_effort = config.get("reasoning_effort")
 
     while state["generation"] <= config["max_generations"]:
         generation = state["generation"]
@@ -159,7 +163,8 @@ def run_evolution(config_path: Path, *, repo_root: Path,
             config["splits"]["evolution"], split="evolution", generation=generation,
             interface_dir=incumbent, interface_digest=incumbent_hash, repeats=repeats,
             gen_root=gen_root, artifacts=artifacts, repo_root=repo_root, base=base,
-            qemu=qemu, model=config["model"], time_limit_s=limit, token_budget=token_budget)
+            qemu=qemu, model=config["model"], time_limit_s=limit, token_budget=token_budget,
+            reasoning_effort=reasoning_effort)
         if not _reserve(state, state_path, f"g{generation}:evolution", len(evolution_specs),
                         int(config["max_invocations"])):
             state["status"] = "budget_exhausted"
@@ -227,12 +232,14 @@ def run_evolution(config_path: Path, *, repo_root: Path,
             validation_split, split="validation-incumbent", generation=generation,
             interface_dir=incumbent, interface_digest=incumbent_hash, repeats=repeats,
             gen_root=gen_root, artifacts=artifacts, repo_root=repo_root, base=base,
-            qemu=qemu, model=config["model"], time_limit_s=limit, token_budget=token_budget)
+            qemu=qemu, model=config["model"], time_limit_s=limit, token_budget=token_budget,
+            reasoning_effort=reasoning_effort)
         candidate_specs, candidate_public = _prepare_specs(
             validation_split, split="validation-candidate", generation=generation,
             interface_dir=candidate_runtime, interface_digest=candidate_hash, repeats=repeats,
             gen_root=gen_root, artifacts=artifacts, repo_root=repo_root, base=base,
-            qemu=qemu, model=config["model"], time_limit_s=limit, token_budget=token_budget)
+            qemu=qemu, model=config["model"], time_limit_s=limit, token_budget=token_budget,
+            reasoning_effort=reasoning_effort)
         if not _reserve(state, state_path, f"g{generation}:validation", len(incumbent_specs) + len(candidate_specs),
                         int(config["max_invocations"])):
             state["status"] = "budget_exhausted"
@@ -270,7 +277,8 @@ def _prepare_specs(tasks: list[dict[str, Any]], *, split: str, generation: int,
                    interface_dir: Path, interface_digest: str, repeats: int,
                    gen_root: Path, artifacts: Path, repo_root: Path, base: Path,
                    qemu: Path, model: str, time_limit_s: int,
-                   token_budget: int | None) -> tuple[list[RunSpec], dict[str, Path]]:
+                   token_budget: int | None,
+                   reasoning_effort: str | None = None) -> tuple[list[RunSpec], dict[str, Path]]:
     specs: list[RunSpec] = []
     public_tasks: dict[str, Path] = {}
     for task in tasks:
@@ -294,6 +302,7 @@ def _prepare_specs(tasks: list[dict[str, Any]], *, split: str, generation: int,
                 token_budget=token_budget,
                 qemu_user_path=qemu,
                 interface_dir=interface_dir,
+                reasoning_effort=reasoning_effort,
             ))
     return specs, public_tasks
 
@@ -425,6 +434,7 @@ def run_final_evaluation(config_path: Path, state_path: Path, *, repo_root: Path
         "model": config["model"],
         "time_limit_s": int(config.get("time_limit_s", 900)),
         "token_budget": config.get("token_budget"),
+        "reasoning_effort": config.get("reasoning_effort"),
     }
     baseline_hash = interface_hash(repo_root, baseline_dir)
     baseline_specs, baseline_public = _prepare_specs(

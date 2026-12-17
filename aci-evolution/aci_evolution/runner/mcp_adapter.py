@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import importlib
+import os
+from pathlib import Path
 from typing import Any
 
 from dynamiq.mcp_server import (
@@ -17,6 +19,7 @@ class InterfaceMcpServer(InteractiveAnalysisMcpServer):
 
     def __init__(self) -> None:
         super().__init__()
+        self._init_api_log()
         self._interface_module = importlib.import_module("aci_interface")
         self._extension_names: set[str] = set()
         for raw in self._interface_module.mcp_tools():
@@ -33,6 +36,16 @@ class InterfaceMcpServer(InteractiveAnalysisMcpServer):
                 raise TypeError(f"invalid tool definition for {name}")
             self._tools[name] = ToolSpec(name, description, schema)
             self._extension_names.add(name)
+
+    @staticmethod
+    def _init_api_log() -> None:
+        log_path = os.environ.get("DYNAMIQ_API_LOG")
+        if not log_path:
+            return
+        path = Path(log_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        os.close(fd)
 
     def _call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name not in self._extension_names:
