@@ -33,6 +33,12 @@ class BubblewrapSandbox:
         with codex.open("rb") as binary:
             if binary.read(4) != b"\x7fELF":
                 raise ValueError("bubblewrap isolation requires a native Codex ELF executable")
+        codex_helpers: list[Path] = []
+        code_mode_host = codex.with_name("codex-code-mode-host")
+        if code_mode_host.is_file() and not code_mode_host.is_symlink():
+            with code_mode_host.open("rb") as helper_bin:
+                if helper_bin.read(4) == b"\x7fELF":
+                    codex_helpers.append(code_mode_host.resolve(strict=True))
         workspace = workspace.resolve(strict=True)
         run_dir = run_dir.resolve(strict=True)
         worktmp = "/tmp/aci-tool-tmp"
@@ -56,7 +62,7 @@ class BubblewrapSandbox:
             "--unshare-user", "--unshare-pid", "--die-with-parent", "--proc", "/proc",
             "--dev", "/dev", "--tmpfs", "/tmp", "--dir", worktmp,
         ]
-        for path in (*system_paths, str(codex), *map(str, controller_files), *map(str, tool_files)):
+        for path in (*system_paths, str(codex), *map(str, codex_helpers), *map(str, controller_files), *map(str, tool_files)):
             args += ["--ro-bind", path, path]
         for path in ("/etc/resolv.conf", "/etc/ssl/certs"):
             args += ["--ro-bind-try", path, path]

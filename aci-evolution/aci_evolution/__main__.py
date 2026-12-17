@@ -524,6 +524,8 @@ def main(argv: list[str] | None = None) -> int:
     batch_parser = commands.add_parser("codex-batch")
     batch_parser.add_argument("--config", type=Path, required=True,
                               help="JSON file defining a bounded batch of prepared workspaces")
+    batch_parser.add_argument("--repo-root", type=Path, default=REPO_ROOT)
+    batch_parser.add_argument("--resume", action="store_true")
     summary_parser = commands.add_parser("summarize-trajectories")
     summary_parser.add_argument("--run-dir", type=Path, action="append", required=True)
     summary_parser.add_argument("--output", type=Path, required=True)
@@ -655,7 +657,7 @@ def main(argv: list[str] | None = None) -> int:
                                 outer_sandbox=configured_outer_sandbox(
                                     config.get("outer_sandbox"), base_dir=base)),
                             public_tasks=public_tasks, grade=grade, max_runs=max_runs,
-                            batch_path=batch_path)
+                            batch_path=batch_path, resume=args.resume)
         print(json.dumps({"batch_record": str(batch_path), "runs": summary["runs"]}, indent=2))
         return 0 if all(item["status"] == "completed" for item in summary["runs"]) else 1
     if args.command == "summarize-trajectories":

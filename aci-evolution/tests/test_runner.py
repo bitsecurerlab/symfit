@@ -82,6 +82,8 @@ class RunnerSmokeTest(unittest.TestCase):
 
             elf_codex = root / "codex-elf"
             elf_codex.write_bytes(b"\x7fELFmock")
+            code_mode_host = root / "codex-code-mode-host"
+            code_mode_host.write_bytes(b"\x7fELFhelper")
             wrapped = sandbox.wrap(
                 [str(elf_codex), "exec", "--json", "prompt"],
                 workspace=workspace, run_dir=run_dir, controller_files=(schema,),
@@ -93,6 +95,7 @@ class RunnerSmokeTest(unittest.TestCase):
             self.assertIn("/usr/bin/bwrap", wrapped)
             self.assertIn("--bind", wrapped)
             self.assertIn("/home/aci-controller", wrapped)
+            self.assertIn(str(code_mode_host), wrapped)
             self.assertIn('default_permissions="aci"', wrapped)
             self.assertIn("PYTHONPATH", wrapped)
             self.assertEqual(wrapped[-2:], ["--json", "prompt"])
