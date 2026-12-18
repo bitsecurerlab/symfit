@@ -134,9 +134,14 @@ class AnalysisSession:
             offset=offset,
             symbol=symbol,
         )
+        previous = list(self.breakpoints)
         if value not in self.breakpoints:
             self.breakpoints.append(value)
-        armed = self._sync_backend_breakpoints()
+        try:
+            armed = self._sync_backend_breakpoints()
+        except Exception:
+            self.breakpoints[:] = previous
+            raise
         result: dict[str, Any] = {
             "address": hex(value),
             "breakpoints": [hex(item) for item in self.breakpoints],
@@ -151,9 +156,14 @@ class AnalysisSession:
         if normalized == "":
             raise InvalidStateError("breakpoint address must be non-empty")
         value = self._parse_address(normalized)
+        previous = list(self.breakpoints)
         if value in self.breakpoints:
             self.breakpoints.remove(value)
-        armed = self._sync_backend_breakpoints()
+        try:
+            armed = self._sync_backend_breakpoints()
+        except Exception:
+            self.breakpoints[:] = previous
+            raise
         return self._response(
             "bp_del",
             {
@@ -164,8 +174,13 @@ class AnalysisSession:
         )
 
     def bp_clear(self) -> dict[str, Any]:
+        previous = list(self.breakpoints)
         self.breakpoints.clear()
-        armed = self._sync_backend_breakpoints()
+        try:
+            armed = self._sync_backend_breakpoints()
+        except Exception:
+            self.breakpoints[:] = previous
+            raise
         return self._response("bp_clear", {"breakpoints": [], "armed": armed})
 
     def bp_list(self) -> dict[str, Any]:

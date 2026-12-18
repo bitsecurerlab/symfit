@@ -16,15 +16,20 @@ def _limit_environment() -> None:
 def main() -> int:
     _limit_environment()
     from dynamiq.backends.qemu_user_instrumented import QemuUserInstrumentedBackend
-    from dynamiq.mcp_server import InteractiveAnalysisMcpServer, _arm_parent_death_signal, _install_shutdown_hooks, run_stdio
+    from dynamiq.mcp_server import (
+        InteractiveAnalysisMcpServer,
+        _install_shutdown_hooks,
+        _start_parent_watchdog,
+        run_stdio,
+    )
     from dynamiq.session import AnalysisSession, SessionConfig
 
     def new_session() -> AnalysisSession:
         return AnalysisSession(backend=QemuUserInstrumentedBackend(), config=SessionConfig())
 
-    _arm_parent_death_signal()
     server = InteractiveAnalysisMcpServer(session_factory=new_session)
     _install_shutdown_hooks(server)
+    _start_parent_watchdog(server)
     return run_stdio(server)
 
 

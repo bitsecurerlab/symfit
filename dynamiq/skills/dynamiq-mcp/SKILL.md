@@ -5,15 +5,13 @@ description: 'Use when driving the Dynamiq MCP server (`dynamiq`) for live binar
 
 # Dynamiq MCP Skill
 
-Use this skill when operating the `dynamiq` MCP tools for live binary analysis.
-
-For additional directions, please see <symfit main source directory>/dynamiq/skills/symfit-field-notes/SKILL.md
+Use this skill when operating the `dynamiq` MCP tools for live binary analysis and symbolic test-case generation.
 
 ## Core Rules
 
 1. Use session data, not guesses.
-- Resolve runtime addresses with `syms`.
-- Use `loaded_address` for `bp_add`.
+- For unstripped binaries, resolve runtime addresses with `syms` and use `loaded_address` for `bp_add`.
+- For stripped non-PIE binaries, `syms` may return no user symbols — pass the target address directly to `advance {"mode":"continue", "until_any_address":["0x..."]}` or `bp_add {"address":"0x..."}`.
 - Treat `regs`, `mem`, `maps`, `bt`, and `state` as the source of truth.
 
 2. Do not choose the runtime binary unless the user explicitly provides one.
@@ -45,9 +43,9 @@ Appropriate uses:
 
 Inappropriate uses (concrete tools are better):
 
-- Reading a register value at a known program counter value - just use get_registers
-- Checking what's in a specific memory region - just use read_memory
-- Confirming a function was called - a breakpoint is sufficient
+- Reading a register value at a known program counter value - just use `regs`
+- Checking what's in a specific memory region - just use `mem`
+- Confirming a function was called - a breakpoint or `until_any_address` is sufficient
 - Any question with a concrete, already-known answer
 
 Bear in mind that the concolic execution engine incorporated into Symfit is notably faster than classic symbolic execution tools such as Angr or Klee.
@@ -64,13 +62,19 @@ not assume this will result in unmanageably slow execution speed.
 6. Repeat until you hit the point you care about
 7. `close`
 
-## Limitations
+## Operational Gotchas (Linux-User & SymFit)
+
+- **Target path in `start`**: relative paths in the workspace (e.g. `./target.elf`) and workspace paths both work. Calling `start` while a session is already running automatically closes the previous session and starts fresh.
+- **Breakpoint step-off**: `advance {"mode":"continue"}` returns immediately if PC already sits on a breakpoint. Step off with `advance {"mode":"insn", "count":1}` or call `bp_clear` before continuing.
+- **Terminal pause on exit and fatal signals**: when the guest exits (`exit`/`exit_group`) or hits a fatal signal (`SIGABRT` from `abort()`/`assert()`, `SIGSEGV`, etc.), SymFit enters a terminal pause (`state.pending_termination == true`) rather than tearing down immediately. `regs`, `bt`, `recent_path_constraints`, `path_constraint_closure`, and `solve_path_constraint` all work during terminal pause until `close`.
+- **Value labels vs branch labels**: `path_constraint_closure` and `solve_path_constraint` require a *branch-condition* label from `recent_path_constraints` (not a value label from `regs`/`mem`, which uses `expr`).
+- **Don't stop at `constraints[0]`**: in `recent_path_constraints`, the newest constraint (`constraints[0]`) is often an unsatisfiable terminal check or loop tail while an earlier constraint (`constraints[1..]`) is `sat` and unlocks the target path. Walk the list and replay promising `sat` candidates in a fresh session.
 
 ## Common Tool Patterns
 
 ### Basic interactive loop
 
-1. `start {"target":"/abs/path/to/program"}`
+1. `start {"target":"./target.elf"}`
 2. `advance {"mode":"continue"}`
 3. `stdout`
 4. `stderr`
@@ -269,24 +273,26 @@ Typical flow:
 4. pick the first non-zero label
 5. `expr`
 
-## Path-Constraint Workflow
+## Path-Constraint & Concolic Reachability Workflow
 
-Use this after symbolic data has influenced control flow.
+Use this after symbolic data has influenced control flow (especially when generating a stdin witness to reach a target address).
 
 Tools:
 - `recent_path_constraints`
-- `path_constraints`
+- `path_constraint_closure`
 - `solve_path_constraint`
 
-Typical flow:
-1. send symbolic stdin or symbolize data explicitly
-2. `advance {"mode":"continue"}` until the program reaches a branch, failure, success path, or terminal pending-exit
-3. call `recent_path_constraints {"limit": 5}`
-4. pick the newest label from `constraints[0].label`
-5. call `path_constraints {"label":"<newest>"}` to get the nested constraint closure for that root label
-6. call `solve_path_constraint {"label":"<label>", "negate":true}` when you want byte assignments for the opposite branch
+Typical concolic reachability loop:
+1. `start {"target":"./target.elf"}`
+2. `send_bytes {"data_hex":"<N-byte seed>", "symbolic": true}` (match exact required stdin byte length, e.g. all zeros)
+3. `advance {"mode":"continue", "until_any_address":["<target_pc>"], "timeout": 10}`
+4. Check `result.matched`: if `true`, the current seed already reaches `<target_pc>`!
+5. Otherwise (program reached terminal pause on exit or signal like `SIGABRT`), call `recent_path_constraints {"limit": 32}`
+6. Inspect the returned `constraints` list. Optionally call `path_constraint_closure {"label":"<label>"}` to inspect the nested constraint chain for a branch label.
+7. Call `solve_path_constraint {"label":"<label>", "negate":true}` to get byte `assignments` (`offset` + `value`) for the opposite branch. If `constraints[0]` returns `unsat`, try earlier labels (`constraints[1]`, `constraints[2]`, ...).
+8. Patch the returned byte `assignments` into your seed bytes, start a fresh session (`start` + `send_bytes` with `symbolic: true`), and run `advance {"mode":"continue", "until_any_address":["<target_pc>"]}` again to verify reachability or discover deeper constraints along the newly unlocked path.
 
-Note: `path_constraints` returns `root` (the label you asked about) and
+Note: `path_constraint_closure` returns `root` (the label you asked about) and
 `constraints` (the nested closure). `constraints` excludes the root label
 itself — don't assume the root is included when walking the chain.
 
@@ -298,23 +304,17 @@ Read the results like this:
 `solve_path_constraint` returns solver candidates: `status`, concrete byte
 `assignments`, and optional diagnostic assumptions from the concolic engine.
 Treat the output as a candidate, not proof of reachability. For a target PC,
-rerun with the returned assignments and verify the PC is actually reached.
+rerun with the returned assignments and verify `matched: true` via `advance` with `until_any_address`.
 
-Symfit constraints are presented in the form of SMT logic formulas. When presented
-with a situation where grep or any other means are necessary to identify constraint
-outputs, it's worth having examples of what the output will look like. The output of
-get_expr can be expected to look like this:
+SymFit constraints are presented in the form of SMT logic formulas. When inspecting
+`expr` output, expect expressions like:
 
-(0xff <= concat(((((0x80 + concat(input(3), input(2)))) >> 8) & 0xffffff), (-128 + input(0))))
+`(0xff <= concat(((((0x80 + concat(input(3), input(2)))) >> 8) & 0xffffff), (-128 + input(0))))`
 
-Similarly, other fields within the path constraint object, such as the associated program
-counter value, the instruction (conveyed as extended LLVM; includes instructions such as
-Mul and ICmp), and other details such as whether or not the conditional branch being
-evaluated has been taken may be present. Cumulatively, the output can be expected to look
-like this:
+Similarly, path constraint objects include `pc`, `op` (such as `ICmp`), `taken`, and `expression`:
 
-PC 0x42153529b8  ICmp  taken=True
-  (((int32_t) 0) <= ((int32_t) concat(((((0x80 + concat(input(3), input(2)))) >> 8) & 0xffffff), ((((-128 + input(0))) >> 7) & 0x1))))
+`PC 0x42153529b8  ICmp  taken=True`
+`  (((int32_t) 0) <= ((int32_t) concat(((((0x80 + concat(input(3), input(2)))) >> 8) & 0xffffff), ((((-128 + input(0))) >> 7) & 0x1))))`
 
 For complex harnesses such as FFmpeg, do not expect the MCP solver tool to
 perform the rerun by itself. Use the scripting helper `solve_for` with a replay
@@ -335,19 +335,18 @@ Good times to query path constraints:
 
 ## End-to-End Symbolic Example
 
-Goal: send symbolic stdin, inspect a symbolic branch, then inspect its expression.
+Goal: send symbolic stdin, reach or inspect a symbolic branch, solve for the opposite direction, and verify.
 
-1. `start`
-2. `send_bytes {"data":"AAAA", "symbolic": true}`
-3. `advance {"mode":"continue"}`
-4. `stdout`
-5. `state`
-6. `recent_path_constraints {"limit": 5}`
-7. take `constraints[0].label`
-8. `path_constraints {"label":"<that label>"}`
-9. `solve_path_constraint {"label":"<that label>", "negate":true}`
-10. if needed, use `regs` or `mem` to find a specific symbolic label
-11. `expr {"label":"0x..."}`
+1. `start {"target":"./target.elf"}`
+2. `send_bytes {"data_hex":"00000000", "symbolic": true}`
+3. `advance {"mode":"continue", "until_any_address":["0x4011d6"], "timeout": 10}`
+4. `state`
+5. `recent_path_constraints {"limit": 16}`
+6. walk `constraints` to pick a branch label (e.g. `constraints[0].label` or earlier if `unsat`)
+7. `path_constraint_closure {"label":"<that label>"}`
+8. `solve_path_constraint {"label":"<that label>", "negate":true}`
+9. patch returned `assignments` into the seed bytes, call `start` again, and replay with `send_bytes` + `advance {"mode":"continue", "until_any_address":["0x4011d6"]}`
+10. if needed, use `regs` or `mem` to find a specific symbolic value label and inspect with `expr {"label":"0x..."}`
 
 ## Tool Guide
 
@@ -372,7 +371,7 @@ Goal: send symbolic stdin, inspect a symbolic branch, then inspect its expressio
 - `symbolize_mem` / `symbolize_reg`: explicit symbolic injection
 - `expr`: symbolic expression for one label
 - `recent_path_constraints`: newest observed path conditions
-- `path_constraints`: nested constraint closure for one label (excludes the root label itself)
+- `path_constraint_closure`: nested constraint closure for one branch label (excludes the root label itself)
 - `solve_path_constraint`: solve a path-condition label for its current or opposite direction
 - `trace_start` / `trace_stop` / `trace_status` / `trace_get`: trace capture workflow
 
@@ -388,13 +387,13 @@ If the session looks stale or inconsistent:
 
 ## Notes
 
-- Prefer absolute paths in `start`.
-- Do not reuse addresses from earlier sessions.
+- Relative workspace paths (e.g. `./target.elf`) and workspace paths both work in `start`.
+- Do not reuse addresses from earlier sessions when ASLR/PIE is enabled.
 - For stack inspection, get `rsp` from `regs` first.
 - For stdin-driven symbolic analysis, prefer `send_line` / `send_bytes` / `send_file` with `symbolic: true` over manual post-read buffer symbolization.
 - Query path constraints only after the symbolic bytes have actually affected control flow.
 - `mem` reads are capped at 256 bytes per call (backed by `read_memory`); chunk larger reads across multiple calls.
-- Likewise, `symbolize_memory` is capped at 256 bytes per call; please bear in mind that similar restrictions will apply to function calls.
+- Likewise, `symbolize_mem` is capped at 256 bytes per call.
 - Currently, there is a maximum of 1024 read and 1024 write watchpoints that may be set at any given time. At this time, watchpoints cannot be cleared on an individual basis. A call to clear watchpoints will result in all being lost.
 - Beware that Dynamiq will need RPC calls to be functioning correctly to communicate with the Symfit backend. If sandboxing is being employed, this may prevent API calls from functioning properly. It may help to review an environmental constraints should this issue arise.
 - `send_line` / `send_bytes` are layered on top of the lower-level `queue_stdin_chunk` RPC method, which only records chunk metadata (size, symbolic flag) and reserves a symbolic stream offset — it does not itself push bytes into the target's stdin. You shouldn't need to call it directly; it's noted here so blocked-on-read states make sense when inspecting `state.pending_stdin_bytes` / `state.pending_symbolic_stdin_bytes`.

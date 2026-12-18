@@ -94,7 +94,12 @@ def _mcp_bwrap_args(spec: RunSpec, repo_root: Path, api_log: Path) -> list[str]:
     artifacts = spec.artifacts_dir.resolve(strict=True)
     api_log_rel = api_log.resolve().relative_to(artifacts)
     bwrap_args = [
-        "--die-with-parent", "--unshare-user", "--unshare-net", "--unshare-pid", "--new-session",
+        # Do not pass --die-with-parent here: Codex spawns MCP servers on
+        # ephemeral Tokio worker threads, and Linux PR_SET_PDEATHSIG fires when
+        # the spawning thread exits rather than when the Codex process exits.
+        # Stdin EOF triggers clean shutdown and the outer PID namespace / cgroup
+        # reaps all descendants when the run ends.
+        "--unshare-user", "--unshare-net", "--unshare-pid", "--new-session",
         "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin",
         "--ro-bind", "/lib", "/lib", "--ro-bind", "/lib64", "/lib64",
         "--tmpfs", "/home", "--tmpfs", "/root", "--size", str(64 * 1024 * 1024),
@@ -111,6 +116,7 @@ def _mcp_bwrap_args(spec: RunSpec, repo_root: Path, api_log: Path) -> list[str]:
         "--ro-bind", str(adapter_src), "/aci/adapter/mcp_adapter.py",
         "--ro-bind", str(interface_dir), "/aci/interface",
         "--bind", str(workspace), "/workspace",
+        *(["--symlink", "/workspace", str(workspace)] if str(workspace) != "/workspace" else []),
         "--dir", f"/artifacts/{spec.run_id}",
         "--bind", str(api_log.parent.resolve(strict=True)), f"/artifacts/{spec.run_id}",
         "--ro-bind", str(workspace / "target.elf"), "/workspace/target.elf",

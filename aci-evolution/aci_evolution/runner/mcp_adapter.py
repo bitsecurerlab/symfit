@@ -8,8 +8,8 @@ from typing import Any
 from dynamiq.mcp_server import (
     InteractiveAnalysisMcpServer,
     ToolSpec,
-    _arm_parent_death_signal,
     _install_shutdown_hooks,
+    _start_parent_watchdog,
     run_stdio,
 )
 
@@ -63,9 +63,9 @@ class InterfaceMcpServer(InteractiveAnalysisMcpServer):
 
 
 def main() -> int:
-    _arm_parent_death_signal()
     server = InterfaceMcpServer()
     _install_shutdown_hooks(server)
+    _start_parent_watchdog(server)
     return run_stdio(server)
 
 

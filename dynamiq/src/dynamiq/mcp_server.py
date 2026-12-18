@@ -7,6 +7,7 @@ import json
 import os
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 from collections.abc import Callable
@@ -26,6 +27,8 @@ SERVER_VERSION = "0.1.0"
 MCP_LOCKED_QEMU_PATH_ENV = "DYNAMIQ_MCP_QEMU_USER_PATH"
 MCP_MAX_ADVANCE_TIMEOUT_ENV = "DYNAMIQ_MCP_MAX_ADVANCE_TIMEOUT"
 DEFAULT_MCP_MAX_ADVANCE_TIMEOUT = 20.0
+MCP_RPC_TIMEOUT_ENV = "DYNAMIQ_MCP_RPC_TIMEOUT"
+DEFAULT_MCP_RPC_TIMEOUT = 30.0
 
 
 def _teardown_log(message: str) -> None:
@@ -76,6 +79,7 @@ class InteractiveAnalysisMcpServer:
         self._stdout_cursor = 0
         self._stderr_cursor = 0
         self._max_advance_timeout = self._read_max_advance_timeout()
+        self._rpc_timeout = self._read_rpc_timeout()
         self._tools: dict[str, ToolSpec] = {tool.name: tool for tool in self._build_tools()}
 
     def handle_request(self, request: JSON) -> JSON | None:
@@ -162,7 +166,7 @@ class InteractiveAnalysisMcpServer:
         try:
             if name == "start":
                 session = self._ensure_session()
-                qemu_config: JSON = {"launch": True}
+                qemu_config: JSON = {"launch": True, "instrumentation_rpc_timeout": self._rpc_timeout}
                 locked_qemu_path = os.getenv(MCP_LOCKED_QEMU_PATH_ENV)
                 if isinstance(locked_qemu_path, str) and locked_qemu_path.strip():
                     qemu_config["qemu_user_path"] = locked_qemu_path.strip()
@@ -212,7 +216,7 @@ class InteractiveAnalysisMcpServer:
                 return self._tool_ok(result)
 
             if name == "start_system":
-                qemu_config = {"launch": True, "mode": "system"}
+                qemu_config = {"launch": True, "mode": "system", "instrumentation_rpc_timeout": self._rpc_timeout}
                 session = self._ensure_session(qemu_config=qemu_config)
                 arch = self._parse_optional_string(arguments, "arch", default=None)
                 if isinstance(arch, str) and arch.strip():
@@ -273,6 +277,50 @@ class InteractiveAnalysisMcpServer:
                 requested_timeout = self._parse_positive_float(arguments, "timeout", default=5.0)
                 timeout = min(requested_timeout, self._max_advance_timeout)
                 mode = self._parse_nonempty_string(arguments, "mode")
+                until_any = self._parse_optional_string_list(arguments, "until_any_address", default=None)
+                if until_any is not None:
+                    if mode != "continue":
+                        return self._tool_error("until_any_address is only supported with mode='continue'")
+                    if not until_any or len(until_any) > 64:
+                        return self._tool_error("until_any_address must contain between 1 and 64 addresses")
+                    try:
+                        result = self._ensure_session().break_at_addresses(addresses=until_any, timeout=timeout)
+                        self._annotate_timeout_cap(result, requested_timeout=requested_timeout, effective_timeout=timeout)
+                        return self._tool_ok(result)
+                    except InvalidStateError as exc:
+                        if "process stopped before hitting any requested breakpoint" not in str(exc):
+                            raise
+                        session = self._ensure_session()
+                        state = session.state.to_dict() if hasattr(session, "state") else {}
+                        stop_reason = (
+                            "termination_pending" if state.get("pending_termination")
+                            else state.get("stop_reason") or state.get("session_status") or "stopped"
+                        )
+                        result = {
+                            "ok": True,
+                            "command": "advance",
+                            "state": state,
+                            "result": {
+                                "matched": False,
+                                "matched_pc": None,
+                                "pc": state.get("pc"),
+                                "requested_addresses": until_any,
+                                "stop_reason": stop_reason,
+                                "message": str(exc),
+                            },
+                        }
+                        self._annotate_timeout_cap(result, requested_timeout=requested_timeout, effective_timeout=timeout)
+                        return self._tool_ok(result)
+                    except SessionTimeoutError as exc:
+                        payload = self._tool_timeout(command="advance", timeout=timeout, message=str(exc))
+                        structured = payload.get("structuredContent")
+                        if isinstance(structured, dict):
+                            self._annotate_timeout_cap(
+                                structured,
+                                requested_timeout=requested_timeout,
+                                effective_timeout=timeout,
+                            )
+                        return payload
                 count = arguments.get("count")
                 if count is not None:
                     count = self._parse_int(arguments, "count", required=True, minimum=1)
@@ -803,6 +851,17 @@ class InteractiveAnalysisMcpServer:
         return value if value > 0 else DEFAULT_MCP_MAX_ADVANCE_TIMEOUT
 
     @staticmethod
+    def _read_rpc_timeout() -> float:
+        raw = os.getenv(MCP_RPC_TIMEOUT_ENV)
+        if raw is None or raw.strip() == "":
+            return DEFAULT_MCP_RPC_TIMEOUT
+        try:
+            value = float(raw)
+        except ValueError:
+            return DEFAULT_MCP_RPC_TIMEOUT
+        return value if value > 0 else DEFAULT_MCP_RPC_TIMEOUT
+
+    @staticmethod
     def _annotate_timeout_cap(payload: JSON, *, requested_timeout: float, effective_timeout: float) -> None:
         if requested_timeout <= effective_timeout:
             return
@@ -1027,7 +1086,14 @@ class InteractiveAnalysisMcpServer:
                             "exclusiveMinimum": 0,
                             "default": 5.0,
                             "description": "Requested execution window in seconds; MCP calls may cap long values into pollable slices.",
-                        }
+                        },
+                        "until_any_address": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "minItems": 1,
+                            "maxItems": 64,
+                            "description": "Optional list of 1-64 hex addresses to stop at (mode='continue' only). Returns matched, matched_pc, and last_insn_pc.",
+                        },
                     },
                     "required": ["mode"],
                     "additionalProperties": False,
@@ -1666,13 +1732,31 @@ def _arm_parent_death_signal() -> None:
         return
 
 
+def _start_parent_watchdog(server: InteractiveAnalysisMcpServer, *, poll_interval_s: float = 1.0) -> threading.Thread:
+    """Monitor parent PID instead of PR_SET_PDEATHSIG (which fires on spawning-thread exit)."""
+    initial_ppid = os.getppid()
+
+    def _watch() -> None:
+        while True:
+            time.sleep(poll_interval_s)
+            if os.getppid() != initial_ppid:
+                try:
+                    server.shutdown()
+                finally:
+                    os._exit(0)
+
+    thread = threading.Thread(target=_watch, name="dynamiq-parent-watchdog", daemon=True)
+    thread.start()
+    return thread
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Interactive Dynamic Analysis MCP server (stdio)")
     parser.add_argument("--transport", choices=["stdio"], default="stdio")
     parser.parse_args()
-    _arm_parent_death_signal()
     server = InteractiveAnalysisMcpServer()
     _install_shutdown_hooks(server)
+    _start_parent_watchdog(server)
     return run_stdio(server)
 
 

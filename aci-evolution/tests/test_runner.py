@@ -372,6 +372,8 @@ class RunnerSmokeTest(unittest.TestCase):
             self.assertIn("--property=RuntimeMaxSec=900s", mcp["args"])
             self.assertFalse(any(arg.startswith("--as=") for arg in mcp["args"]))
             self.assertIn("/usr/bin/bwrap", mcp["args"])
+            self.assertNotIn("--die-with-parent", mcp["args"])
+            self.assertIn("--symlink", mcp["args"])
             self.assertIn("--unshare-net", mcp["args"])
             self.assertIn("--nproc=64:64", mcp["args"])
             self.assertGreater(mcp["args"].index("--nproc=64:64"),
@@ -426,6 +428,41 @@ class RunnerSmokeTest(unittest.TestCase):
                 server._session = object()
                 result = server._call_tool("aci_ping", {})
                 self.assertEqual(result["structuredContent"]["result"]["pong"], True)
+
+                class FakeBreakSession:
+                    def __init__(self) -> None:
+                        self.seen = None
+                        self.started_qemu_config = None
+
+                    def start(self, target, args=None, cwd=None, qemu_config=None):
+                        self.started_qemu_config = dict(qemu_config or {})
+                        return {"ok": True, "command": "start", "result": {"target": target}}
+
+                    def break_at_addresses(self, addresses, timeout=5.0):
+                        self.seen = (list(addresses), timeout)
+                        return {"ok": True, "command": "break_at_addresses", "result": {"matched": True, "matched_pc": addresses[0]}}
+
+                fake_session = FakeBreakSession()
+                server._session = fake_session
+                started = server._call_tool("start", {"target": "./target.elf"})
+                self.assertFalse(started["isError"])
+                self.assertGreaterEqual(fake_session.started_qemu_config["instrumentation_rpc_timeout"], 30.0)
+                adv = server._call_tool("advance", {"mode": "continue", "until_any_address": ["0x4011d6"], "timeout": 3.0})
+                self.assertFalse(adv["isError"])
+                self.assertEqual(fake_session.seen, (["0x4011d6"], 3.0))
+                bad_adv = server._call_tool("advance", {"mode": "insn", "until_any_address": ["0x4011d6"]})
+                self.assertTrue(bad_adv["isError"])
+
+                from dynamiq.session import AnalysisSession
+
+                class FailingBpBackend:
+                    def set_breakpoints(self, addresses):
+                        raise RuntimeError("unsupported")
+
+                session = AnalysisSession(backend=FailingBpBackend())
+                with self.assertRaises(RuntimeError):
+                    session.bp_add("0x401000")
+                self.assertEqual(session.breakpoints, [])
                 server.shutdown()
             finally:
                 sys.path[:] = old_path
