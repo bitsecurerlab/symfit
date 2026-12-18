@@ -1567,26 +1567,15 @@ static QDict *ia_handle_solve_path_constraint(int64_t id, QDict *params)
     negate = qdict_get_try_bool(params, "negate", true);
     desired_taken = negate ? !root_taken : root_taken;
 
-    solved = dfsan_solve_path_constraint(label, desired_taken, NULL, 0,
-                                         &assignment_count, NULL, 0,
-                                         &assumption_count, error,
-                                         sizeof(error));
-    if (solved < 0) {
-        return ia_make_error_response(id,
-                                      solved == -2 ? "solver_unknown" : "solver_error",
-                                      error[0] ? error : "path constraint solve failed");
-    }
+    const size_t initial_assignment_cap = 256;
+    const size_t initial_assumption_cap = 64;
+    assignments = g_new0(dfsan_solve_assignment, initial_assignment_cap);
+    assumptions = g_new0(dfsan_solve_assumption, initial_assumption_cap);
 
-    if (assignment_count > 0) {
-        assignments = g_new0(dfsan_solve_assignment, assignment_count);
-    }
-    if (assumption_count > 0) {
-        assumptions = g_new0(dfsan_solve_assumption, assumption_count);
-    }
-
-    solved = dfsan_solve_path_constraint(label, desired_taken, assignments,
-                                         assignment_count, &assignment_count,
-                                         assumptions, assumption_count,
+    solved = dfsan_solve_path_constraint(label, desired_taken,
+                                         assignments, initial_assignment_cap,
+                                         &assignment_count,
+                                         assumptions, initial_assumption_cap,
                                          &assumption_count, error,
                                          sizeof(error));
     if (solved < 0) {
@@ -1595,6 +1584,33 @@ static QDict *ia_handle_solve_path_constraint(int64_t id, QDict *params)
         return ia_make_error_response(id,
                                       solved == -2 ? "solver_unknown" : "solver_error",
                                       error[0] ? error : "path constraint solve failed");
+    }
+
+    if (assignment_count > initial_assignment_cap ||
+        assumption_count > initial_assumption_cap) {
+        size_t retry_assignment_cap = assignment_count;
+        size_t retry_assumption_cap = assumption_count;
+        g_free(assignments);
+        g_free(assumptions);
+        assignments = retry_assignment_cap > 0
+            ? g_new0(dfsan_solve_assignment, retry_assignment_cap)
+            : NULL;
+        assumptions = retry_assumption_cap > 0
+            ? g_new0(dfsan_solve_assumption, retry_assumption_cap)
+            : NULL;
+        solved = dfsan_solve_path_constraint(label, desired_taken,
+                                             assignments, retry_assignment_cap,
+                                             &assignment_count,
+                                             assumptions, retry_assumption_cap,
+                                             &assumption_count, error,
+                                             sizeof(error));
+        if (solved < 0) {
+            g_free(assignments);
+            g_free(assumptions);
+            return ia_make_error_response(id,
+                                          solved == -2 ? "solver_unknown" : "solver_error",
+                                          error[0] ? error : "path constraint solve failed");
+        }
     }
 
     result = qdict_new();

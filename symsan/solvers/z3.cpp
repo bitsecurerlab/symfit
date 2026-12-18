@@ -1752,6 +1752,12 @@ dfsan_solve_path_constraint(dfsan_label label, u8 desired_taken,
       if (assumption_count != nullptr) {
         *assumption_count = solve_assumptions.size();
       }
+      if (assumptions != nullptr && assumption_capacity != 0) {
+        uptr n = std::min<uptr>(assumption_capacity, solve_assumptions.size());
+        for (uptr i = 0; i < n; i++) {
+          assumptions[i] = solve_assumptions[i];
+        }
+      }
       return 0;
     }
     if (result != z3::sat) {
