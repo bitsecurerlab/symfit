@@ -36,10 +36,11 @@ Live agent runs exposed real bugs in SymFit and Dynamiq that we tracked down and
 - **Symbolic tracking & crash handling**: Fixed missing x86_64 flag taint propagation and ensured fatal crashes pause cleanly so constraints can still be inspected.
 - **Reliable extension plumbing**: Fixed tool result formatting, session wrapping, parallel task execution, and automatic safeguards that reject broken or bypassed tool interfaces.
 - **Eliminated duplicate Z3 solves in SymFit**: Found and fixed a bug in SymFit's RPC handler (`linux-user/ia-rpc.c` and `symsan/solvers/z3.cpp`) that was invoking Z3 **twice** on every path-constraint solve (even on UNSAT queries) and skipping assumption copying on UNSAT. Pre-allocating a result buffer eliminated ~50% of redundant solver work across the board.
+- **Small-value Z3 model refinement**: Added bounded `push()`/`pop()` small-model refinement in `symsan/solvers/z3.cpp` (`try_minimize_small_model`, opt-out via `SYMFIT_DISABLE_SMALL_MODEL=1`) so when Z3 solves variable-length or struct-size constraints (e.g., `0 < len < 200` or `malloc(size)`), it prefers compact counts (`1`–`4`) rather than arbitrary large integers (`136`, `160`, `8192`, `0x8000000000000000`).
 
 ### 2. Built the End-to-End Automated Evolution Loop
 - Integrated the Antigravity CLI agent harness with isolated sandboxes, parallel evaluation across tasks, hierarchical tool-call logging, and strict anti-leak reporting.
-- Verified the entire evolution framework with 38 automated unit tests (plus 74 Dynamiq MCP/workflow tests).
+- Verified the entire evolution framework with 38 automated unit tests (plus 75 Dynamiq MCP/workflow tests).
 
 ### 3. Proved That Better Interfaces Dramatically Unlock Symbolic Execution
 - **Proving the ceiling**: Before letting evolution run on its own, we tested a clean single-call concolic search tool on the unseen validation set. Solve rate jumped from **2/4 to 4/4 (100%)**, total time dropped by **70%**, tool calls dropped by **89%**, tokens dropped by **52%**, and the agent used **zero** static disassembly (`objdump`).
@@ -62,13 +63,15 @@ Live agent runs exposed real bugs in SymFit and Dynamiq that we tracked down and
   - **Deterministic direct-SymFit benchmark (all 12 real-world binaries, zero-seed blind)**: Solve rate jumped from **6/12 → 8/12** (turning both `coreutils/relpath_match` and 155-function `aws_array_list_push_back` from misses into passes, solving `aws_array_list_push_back` in **1.38s**!), with **2.5×–4.5× speedups** on every Coreutils binary and **zero regressions**.
   - **One-Shot Untouched Final Holdout (`coreutils/getlimits` ×2 + 252-function `aws_array_eq_c_str` / `aws_byte_buf_cat`, neutral prompts, schema-free)**: Gen 5 solved **4/4** with **4/4 voluntary Dynamiq use** (vs. Baseline's 2/4), finishing **31.8% faster** overall (**351.6s vs. 515.7s**, faster on every single task) and using **42–44% fewer tokens** on the 250-function AWS binaries. On `aws_byte_buf_cat`, Gen 5 filtered 24 library + 4 tautology + 16 duplicate-label constraints and solved the entire 250-function binary in **0.80 seconds (4/4 SAT, 0 UNSAT)**.
 
-### 5. Promoted into Dynamiq
+### 5. Promoted into Dynamiq & 12/12 Real-World Zero-Seed Milestone
 - Archived verified evolved bundles in `aci-evolution/interface/evolved-gen4/` and `aci-evolution/interface/evolved-gen5/`.
 - Promoted Generation 5's `concolic_search` and `probe_stdin` directly into Dynamiq's core MCP server (`dynamiq/src/dynamiq/workflows/concolic.py` and `mcp_server.py`, with `DYNAMIQ_MCP_PRIMITIVES_ONLY=1` opt-out for pure-primitive experiments) and updated `SKILL.md` and `LLM_PLAYBOOK.md` with balanced workflow guidance.
+- Combined **SymFit's Z3 small-model refinement** with a **dual-queue Exploit + Shallow-Explore scheduler** (interleaving shallow deferred continuations, lifting shorter branches that discover genuinely new CFG edges, prioritizing unseen opposite branch outcomes, and soft-deprioritizing never-SAT PCs).
+  - **Result**: Deterministic zero-seed blind solving across all **12 real-world `-O2` stripped binaries** jumped from **6/12 (Gen 4) → 8/12 (Gen 5) → 12/12 (100%!)** using default budgets — solving all **6/6 GNU Coreutils v9.5** units (`0.60s–5.21s`), all **4/4 155–252-function Amazon AWS C** harnesses (`0.62s–13.4s`, turning `aws_array_list_copy` from a 302s timeout into a fast blind solve), and both **2/2 6,100-instruction `eca-rers2012/Problem02`** state machines (`12.2s` and `14.1s`)!
 
 ---
 
 ## What's Next
 
-1. **Small-value / length-minimization solving** for variable-length loop benchmarks (like `coreutils/seq_cmp_antisymmetry` and `busybox`) where Z3 picks large valid lengths (`136`–`8192`) instead of minimal lengths (`1`–`4`).
-2. **State-aware / target-directed concolic search** for deep interactive state machines (`eca-rers2012`) where blind frontier exploration still needs guidance across multi-step global state transitions.
+1. **Test on even larger real-world programs** (e.g., BusyBox applets, cryptographic/checksum-mixed parsers, pointer-heavy kernel drivers) and keep tightening SymFit/Dynamiq on real failure modes.
+2. **Explore lightweight static CFG distance hints** (optional target-directed weighting when a caller passes disassembly/CFG hints) for even deeper multi-step state machines.

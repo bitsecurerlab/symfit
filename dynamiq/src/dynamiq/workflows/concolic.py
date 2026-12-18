@@ -14,8 +14,8 @@ _MAX_INPUT_LENGTH = 4096
 _DEFAULT_FILL_BYTE = 0
 _DEFAULT_MAX_ITERATIONS = 96
 _MAX_ITERATIONS_CAP = 240
-_DEFAULT_MAX_SOLVES = 192
-_MAX_SOLVES_CAP = 480
+_DEFAULT_MAX_SOLVES = 360
+_MAX_SOLVES_CAP = 640
 _DEFAULT_MAX_FLIPS_PER_RUN = 3
 _MAX_FLIPS_PER_RUN_CAP = 8
 _DEFAULT_CONSTRAINT_LIMIT = 128
@@ -974,6 +974,9 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
 
     t0 = time.monotonic()
     frontier: list[tuple[int, int, _FrontierItem]] = []
+    # Secondary BFS/shallow-exploration queue for deferred continuations so a
+    # deep non-target loop cannot permanently starve shallower earlier branches.
+    explore_frontier: list[tuple[int, int, int, _FrontierItem]] = []
     seq = 0
     heapq.heappush(frontier, (0, seq, _FrontierItem(data=seed_bytes, depth=0)))
     seen_inputs: set[bytes] = {seed_bytes}
@@ -987,6 +990,10 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
     pc_unsat_counts: dict[str, int] = {}
 
     iterations = 0
+    stagnant_iters = 0
+    last_grew_best = False
+    last_merged_progress = False
+    explore_pops = 0
     solves = 0
     sat_solves = 0
     unsat_solves = 0
@@ -1011,7 +1018,7 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
     stop_reason = "frontier_exhausted"
     post_solve_replays_left: int | None = None
 
-    while frontier:
+    while frontier or explore_frontier:
         elapsed = time.monotonic() - t0
         if elapsed >= time_budget_s:
             stop_reason = "time_budget"
@@ -1025,7 +1032,23 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
             stop_reason = "max_iterations"
             break
 
-        _, _, item = heapq.heappop(frontier)
+        # Interleave shallow continuations when stagnant or periodically on
+        # non-advancing steps so deep non-target loops cannot starve earlier branches.
+        use_explore = False
+        if not frontier:
+            use_explore = True
+        elif explore_frontier and not last_merged_progress and (
+            stagnant_iters >= 2
+            or (iterations >= 4 and iterations % 4 == 0 and not last_grew_best)
+        ):
+            use_explore = True
+
+        if use_explore:
+            _, _, _, item = heapq.heappop(explore_frontier)
+            explore_pops += 1
+            stagnant_iters = 0
+        else:
+            _, _, item = heapq.heappop(frontier)
         iterations += 1
 
         _start_target(session, target, target_args, cwd)
@@ -1074,6 +1097,7 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                         "filtered_duplicate_labels": filtered_duplicate_labels,
                         "lib_fallback_runs": lib_fallback_runs,
                         "unsat_pc_skips": unsat_pc_skips,
+                        "explore_pops": explore_pops,
                         "max_constraint_depth": max_constraint_depth,
                         "elapsed_s": round(time.monotonic() - t0, 3),
                     },
@@ -1191,6 +1215,15 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
 
         grew_depth = depth_here > max_constraint_depth
         grew_unique_edges = unique_edges_here > best_unique_edges
+        last_grew_best = (
+            grew_unique_edges
+            or (grew_depth and new_edges > 0)
+            or (is_saturated and new_edges > 0)
+        )
+        if new_edges > 0 or grew_unique_edges:
+            stagnant_iters = 0
+        else:
+            stagnant_iters += 1
         is_better_best = False
         if unique_edges_here > best_unique_edges:
             is_better_best = True
@@ -1218,6 +1251,10 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
             + min(new_edges, 20) * 100
             + (200 if new_ckeys > 0 else 0)
         )
+        # When a shorter branch uncovers brand-new CFG edges, let its immediate
+        # forward children compete with deeper already-explored subtrees.
+        if new_edges > 0 and unique_edges_here < best_unique_edges:
+            novelty_bonus += (best_unique_edges - unique_edges_here) * 1000
         if new_edges == 0 and new_ckeys == 0:
             stagnation_penalty = 1200
         elif new_edges == 0:
@@ -1256,13 +1293,20 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                     pass1.append(idx)
                 else:
                     pass2.append(idx)
-            pass1.sort(key=lambda i: (pc_flip_counts.get(pc_norms[i], 0), i))
+            pass1.sort(
+                key=lambda i: (
+                    1 if (pc_unsat_counts.get(pc_norms[i], 0) > 0 and pc_sat_counts.get(pc_norms[i], 0) == 0) else 0,
+                    1 if (pc_norms[i], not takens[i]) in seen_edges else 0,
+                    pc_flip_counts.get(pc_norms[i], 0),
+                    i,
+                )
+            )
             ordered_indices = pass1 + pass2
 
         flips_this_run = 0
         has_more_constraints = False
         next_start_idx = depth_here
-        run_flips: list[tuple[dict[int, int], tuple[str, bool, str]]] = []
+        run_flips: list[tuple[dict[int, int], tuple[str, bool, str], bool]] = []
         for order_pos, idx in enumerate(ordered_indices):
             if flips_this_run >= run_flip_budget:
                 has_more_constraints = True
@@ -1336,13 +1380,25 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
             seq += 1
             flipped_lock = (ckey[0], not ckey[1], ckey[2])
             child_locked = item.locked_keys | {flipped_lock}
-            run_flips.append((_changed_offsets(item.data, candidate), flipped_lock))
+            opp_unseen = (pc_norm, not takens[idx]) not in seen_edges
+            run_flips.append((_changed_offsets(item.data, candidate), flipped_lock, opp_unseen))
             diversity_penalty = min(pc_flip_counts[pc_norm] - 1, 20) * 120
+            opposite_unseen_bonus = 1500 if opp_unseen else 0
+            # When an explore continuation opens a shallower branch, lift its
+            # children above the current deep plateau so they actually execute.
+            explore_boost = (
+                max(0, (best_unique_edges - unique_edges_here) * 1000 + stagnation_penalty + 2500)
+                if use_explore
+                else 0
+            )
             # Prioritize unique-edge progress, newly discovered edges/constraints,
-            # deeper forward flip chains, and less-explored PCs to avoid loop traps.
+            # unseen opposite branch directions, deeper forward flip chains, and
+            # less-explored PCs to avoid loop traps.
             priority = -(
                 trace_progress_score
                 + novelty_bonus
+                + opposite_unseen_bonus
+                + explore_boost
                 + (item.depth + 1) * 20
                 - idx * 15
                 - diversity_penalty
@@ -1451,11 +1507,11 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
         ):
             seq += 1
             continuations_queued += 1
-            cont_priority = 10000 - unique_edges_here * 10 + item.continuation_count * 50
             heapq.heappush(
-                frontier,
+                explore_frontier,
                 (
-                    cont_priority,
+                    item.depth,
+                    item.continuation_count,
                     seq,
                     _FrontierItem(
                         data=item.data,
@@ -1472,12 +1528,15 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
             merged_patches: dict[int, int] = {}
             merged_locks: set[tuple[str, bool, str]] = set()
             merged_count = 0
-            for diff, lock_key in run_flips:
+            merged_has_unseen = False
+            for diff, lock_key, opp_unseen in run_flips:
                 if not diff or any(off in merged_patches for off in diff):
                     continue
                 merged_patches.update(diff)
                 merged_locks.add(lock_key)
                 merged_count += 1
+                if opp_unseen:
+                    merged_has_unseen = True
             if merged_count >= 2:
                 combined = _apply_offset_map(item.data, merged_patches)
                 if combined not in seen_inputs:
@@ -1486,10 +1545,18 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                     merged_pushed = True
                     seq += 1
                     # On plateau/continuation runs (where run_flip_budget > 1), prioritize
-                    # disjoint merged flips to advance multiple independent checks at once.
+                    # disjoint merged flips ahead of individual flips from the same run,
+                    # without preempting genuinely unseen-edge branches elsewhere.
+                    merged_explore_boost = (
+                        max(0, (best_unique_edges - unique_edges_here) * 1000 + stagnation_penalty + 2500)
+                        if use_explore
+                        else 0
+                    )
                     merged_priority = -(
                         trace_progress_score
                         + novelty_bonus
+                        + (1500 if merged_has_unseen else 0)
+                        + merged_explore_boost
                         + (item.depth + merged_count) * 20
                         + 5
                     )
@@ -1506,6 +1573,7 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                         ),
                     )
 
+        last_merged_progress = merged_pushed and new_ckeys > 0 and unique_edges_here <= 2
         if solves >= max_solves:
             stop_reason = "max_solves"
             if post_solve_replays_left is None:
@@ -1545,7 +1613,8 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
             "filtered_duplicate_labels": filtered_duplicate_labels,
             "lib_fallback_runs": lib_fallback_runs,
             "unsat_pc_skips": unsat_pc_skips,
-            "remaining_frontier": len(frontier),
+            "remaining_frontier": len(frontier) + len(explore_frontier),
+            "explore_pops": explore_pops,
             "max_constraint_depth": max_constraint_depth,
             "elapsed_s": round(time.monotonic() - t0, 3),
         },

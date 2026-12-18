@@ -639,6 +639,100 @@ class AciInterfaceTests(unittest.TestCase):
         self.assertLessEqual(res["stats"]["unsat_solves"], 6)
         self.assertGreater(res["stats"]["unsat_pc_skips"], 0)
 
+    def test_dual_queue_explore_and_new_edge_lift_reaches_shallow_state_branch(self) -> None:
+        class _StateMachineSession:
+            """Deep decoy subtree at b[0]==1 (many distinct PCs), real target at (3, 5, 1)."""
+
+            def __init__(self) -> None:
+                self._stdin = b""
+                self._constraints: list[dict] = []
+                self._solve_map: dict[str, dict] = {}
+
+            def start(self, target: str, args=None, cwd=None) -> dict:
+                return {"ok": True, "command": "start", "result": {}, "state": {"status": "paused"}}
+
+            def close(self) -> dict:
+                return {"ok": True, "command": "close", "result": {}, "state": {"status": "closed"}}
+
+            def write_stdin(self, data: bytes | str, symbolic: bool = False) -> dict:
+                self._stdin = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+                return {"ok": True, "command": "write_stdin", "result": {}, "state": {"status": "paused"}}
+
+            def break_at_addresses(self, addresses: list[str], timeout: float = 5.0) -> dict:
+                b0 = self._stdin[0] if len(self._stdin) > 0 else 0
+                b1 = self._stdin[1] if len(self._stdin) > 1 else 0
+                b2 = self._stdin[2] if len(self._stdin) > 2 else 0
+                trace: list[dict] = []
+                self._solve_map = {}
+
+                if b0 == 0:
+                    trace.append({"label": "g0", "pc": "0x401100", "taken": True, "expression": "b0 == 0"})
+                    self._solve_map["g0"] = {"status": "sat", "assignments": [{"offset": 0, "value": 1}]}
+                elif b0 == 1:
+                    trace.append({"label": "g0", "pc": "0x401100", "taken": False, "expression": "b0 == 0"})
+                    self._solve_map["g0"] = {"status": "sat", "assignments": [{"offset": 0, "value": 0}]}
+                    trace.append({"label": "s0_1", "pc": "0x401200", "taken": True, "expression": "b0 == 1"})
+                    self._solve_map["s0_1"] = {"status": "sat", "assignments": [{"offset": 0, "value": 3}]}
+                    # Deep multi-PC decoy chain under b0 == 1 (deeper than target branch).
+                    for i in range(1, 6):
+                        lbl = f"decoy_{i}"
+                        val = self._stdin[i] if i < len(self._stdin) else 0
+                        trace.append({"label": lbl, "pc": hex(0x402000 + i * 8), "taken": val == 0, "expression": f"b[{i}] == 0"})
+                        self._solve_map[lbl] = {"status": "sat", "assignments": [{"offset": i, "value": 1 if val == 0 else 0}]}
+                elif b0 == 3:
+                    trace.append({"label": "g0", "pc": "0x401100", "taken": False, "expression": "b0 == 0"})
+                    self._solve_map["g0"] = {"status": "sat", "assignments": [{"offset": 0, "value": 0}]}
+                    trace.append({"label": "s0_3", "pc": "0x401208", "taken": True, "expression": "b0 == 3"})
+                    self._solve_map["s0_3"] = {"status": "sat", "assignments": [{"offset": 0, "value": 2}]}
+                    trace.append({"label": "s1_5", "pc": "0x401300", "taken": b1 == 5, "expression": "b1 == 5"})
+                    self._solve_map["s1_5"] = {"status": "sat", "assignments": [{"offset": 1, "value": 5 if b1 != 5 else 0}]}
+                    if b1 == 5:
+                        trace.append({"label": "s2_1", "pc": "0x401400", "taken": b2 == 1, "expression": "b2 == 1"})
+                        self._solve_map["s2_1"] = {"status": "sat", "assignments": [{"offset": 2, "value": 1 if b2 != 1 else 0}]}
+                        if b2 == 1:
+                            self._constraints = list(reversed(trace))
+                            return {
+                                "ok": True,
+                                "command": "break_at_addresses",
+                                "result": {"matched": True, "matched_address": "0x401999"},
+                                "state": {"status": "paused", "pc": "0x401999"},
+                            }
+
+                self._constraints = list(reversed(trace))
+                return {
+                    "ok": True,
+                    "command": "break_at_addresses",
+                    "result": {"matched": True, "matched_address": "0x401eee"},
+                    "state": {"status": "paused", "pc": "0x401eee"},
+                }
+
+            def recent_path_constraints(self, limit: int = 16) -> dict:
+                return {"ok": True, "command": "recent_path_constraints", "result": {"constraints": self._constraints[:limit]}, "state": {"status": "paused"}}
+
+            def solve_path_constraint(self, label: str, negate: bool = True) -> dict:
+                res = self._solve_map.get(label, {"status": "unsat", "assignments": []})
+                return {"ok": True, "command": "solve_path_constraint", "result": res, "state": {"status": "paused"}}
+
+            def get_state(self) -> dict:
+                return {"ok": True, "command": "get_state", "result": {"status": "paused"}, "state": {"status": "paused"}}
+
+        session = _StateMachineSession()
+        res = call_tool(
+            "concolic_search",
+            {
+                "target": "/bin/mock_sm",
+                "target_addresses": ["0x401999"],
+                "avoid_addresses": ["0x401eee"],
+                "input_length": 12,
+                "max_iterations": 25,
+                "max_solves": 40,
+            },
+            session,
+        )
+        self.assertTrue(res["reached"])
+        self.assertEqual(bytes.fromhex(res["input_hex"])[:3], bytes([3, 5, 1]))
+        self.assertGreater(res["stats"]["explore_pops"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

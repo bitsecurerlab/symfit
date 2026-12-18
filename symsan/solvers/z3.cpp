@@ -1677,6 +1677,256 @@ static void append_model_assignments(z3::model &model,
             });
 }
 
+static void try_minimize_small_model(
+    z3::model &model, std::vector<dfsan_solve_assignment> &assignments) {
+  static const char *disable_env = std::getenv("SYMFIT_DISABLE_SMALL_MODEL");
+  if (disable_env != nullptr && disable_env[0] != '\0' &&
+      disable_env[0] != '0') {
+    return;
+  }
+  if (assignments.empty() || assignments.size() > 64) {
+    return;
+  }
+
+  // Build offset -> Z3 8-bit constant map from the already-found SAT model.
+  std::unordered_map<uint64_t, z3::expr> vars;
+  unsigned num_constants = model.num_consts();
+  for (unsigned i = 0; i < num_constants; i++) {
+    z3::func_decl decl = model.get_const_decl(i);
+    if (decl.arity() != 0 || !decl.range().is_bv() ||
+        decl.range().bv_size() != 8) {
+      continue;
+    }
+    z3::symbol name = decl.name();
+    uint64_t offset = 0;
+    if (name.kind() == Z3_INT_SYMBOL) {
+      offset = static_cast<uint64_t>(name.to_int());
+    } else {
+      std::string text = name.str();
+      static const std::string prefix = "symfit_input_";
+      if (text.compare(0, prefix.size(), prefix) != 0 ||
+          text.size() == prefix.size()) {
+        continue;
+      }
+      char *end = nullptr;
+      unsigned long long parsed =
+          std::strtoull(text.c_str() + prefix.size(), &end, 10);
+      if (end == nullptr || *end != '\0') {
+        continue;
+      }
+      offset = static_cast<uint64_t>(parsed);
+    }
+    vars.emplace(offset, decl());
+  }
+  if (vars.empty()) {
+    return;
+  }
+
+  // Fast exit: if all assigned bytes are already small (< 16) and there are
+  // no non-zero upper bytes in multi-byte scalars, avoid any extra Z3 work.
+  bool needs_refine = false;
+  for (size_t i = 0; i < assignments.size(); i++) {
+    if (assignments[i].value >= 16) {
+      needs_refine = true;
+      break;
+    }
+    if (i > 0 && assignments[i].offset == assignments[i - 1].offset + 1 &&
+        assignments[i].value != 0) {
+      needs_refine = true;
+      break;
+    }
+  }
+  if (!needs_refine) {
+    return;
+  }
+
+  auto refresh_from_solver = [&]() {
+    model = __z3_solver.get_model();
+    assignments.clear();
+    append_model_assignments(model, assignments);
+  };
+
+  unsigned pushes = 0;
+  try {
+    __z3_solver.set("timeout", 50U);
+
+    // Step 1: Zero out upper bytes of contiguous multi-byte little-endian
+    // scalars (e.g. size_t / uint64_t / int32_t length/count fields) so Z3
+    // prefers compact counts instead of 0x2000 or 0x8000000000000000.
+    bool zeroed_upper = false;
+    for (uint64_t stride : {8ULL, 4ULL}) {
+      std::vector<z3::expr> upper_zero;
+      size_t idx = 0;
+      while (idx < assignments.size()) {
+        size_t end = idx + 1;
+        while (end < assignments.size() &&
+               assignments[end].offset == assignments[end - 1].offset + 1) {
+          end++;
+        }
+        size_t run_len = end - idx;
+        if (run_len >= 2 && (stride == 4ULL || run_len >= 8)) {
+          uint64_t run_start = assignments[idx].offset;
+          for (size_t j = idx; j < end; j++) {
+            if ((assignments[j].offset - run_start) % stride != 0 &&
+                assignments[j].value != 0) {
+              auto it = vars.find(assignments[j].offset);
+              if (it != vars.end()) {
+                upper_zero.push_back(it->second ==
+                                     __z3_context.bv_val(0, 8));
+              }
+            }
+          }
+        }
+        idx = end;
+      }
+      if (!upper_zero.empty()) {
+        __z3_solver.push();
+        for (const auto &c : upper_zero) {
+          __z3_solver.add(c);
+        }
+        if (__z3_solver.check() == z3::sat) {
+          pushes++;
+          refresh_from_solver();
+          zeroed_upper = true;
+          break;
+        }
+        __z3_solver.pop();
+      }
+    }
+    // Step 1b: If all-at-once upper-byte zeroing was UNSAT (e.g., one field
+    // genuinely requires a non-zero upper byte while other fields don't),
+    // try zeroing upper bytes per 4-byte / 8-byte aligned word independently.
+    if (!zeroed_upper) {
+      __z3_solver.set("timeout", 30U);
+      std::vector<uint64_t> chunks;
+      for (const auto &a : assignments) {
+        if (a.value != 0 && (a.offset % 4 != 0)) {
+          uint64_t chunk = a.offset / 4;
+          if (chunks.empty() || chunks.back() != chunk) {
+            chunks.push_back(chunk);
+          }
+        }
+      }
+      size_t tried = 0;
+      for (uint64_t chunk : chunks) {
+        if (tried >= 8) {
+          break;
+        }
+        tried++;
+        std::vector<z3::expr> word_zero;
+        for (const auto &a : assignments) {
+          if (a.offset / 4 == chunk && (a.offset % 4 != 0) && a.value != 0) {
+            auto it = vars.find(a.offset);
+            if (it != vars.end()) {
+              word_zero.push_back(it->second == __z3_context.bv_val(0, 8));
+            }
+          }
+        }
+        if (word_zero.empty()) {
+          continue;
+        }
+        __z3_solver.push();
+        for (const auto &c : word_zero) {
+          __z3_solver.add(c);
+        }
+        if (__z3_solver.check() == z3::sat) {
+          pushes++;
+          refresh_from_solver();
+        } else {
+          __z3_solver.pop();
+        }
+      }
+      // Also zero the upper 32-bit half of 8-byte words when feasible.
+      std::vector<uint64_t> qwords;
+      for (const auto &a : assignments) {
+        if (a.value != 0 && (a.offset % 8 >= 4)) {
+          uint64_t qw = a.offset / 8;
+          if (qwords.empty() || qwords.back() != qw) {
+            qwords.push_back(qw);
+          }
+        }
+      }
+      tried = 0;
+      for (uint64_t qw : qwords) {
+        if (tried >= 8) {
+          break;
+        }
+        tried++;
+        std::vector<z3::expr> hi_zero;
+        for (const auto &a : assignments) {
+          if (a.offset / 8 == qw && (a.offset % 8 >= 4) && a.value != 0) {
+            auto it = vars.find(a.offset);
+            if (it != vars.end()) {
+              hi_zero.push_back(it->second == __z3_context.bv_val(0, 8));
+            }
+          }
+        }
+        if (hi_zero.empty()) {
+          continue;
+        }
+        __z3_solver.push();
+        for (const auto &c : hi_zero) {
+          __z3_solver.add(c);
+        }
+        if (__z3_solver.check() == z3::sat) {
+          pushes++;
+          refresh_from_solver();
+        } else {
+          __z3_solver.pop();
+        }
+      }
+      __z3_solver.set("timeout", 50U);
+    }
+
+    // Step 2: Shrink remaining oversized bytes (>= 16) toward small values
+    // (<= 4, then <= 15). Falls back to per-byte shrinking for up to 6 bytes
+    // so an ASCII constraint on one byte doesn't block shrinking a length byte.
+    std::vector<uint64_t> large_offsets;
+    for (const auto &a : assignments) {
+      if (a.value >= 16 && vars.find(a.offset) != vars.end()) {
+        large_offsets.push_back(a.offset);
+      }
+    }
+    if (!large_offsets.empty()) {
+      bool shrank_all = false;
+      for (uint32_t bound : {4U, 15U}) {
+        __z3_solver.push();
+        for (uint64_t off : large_offsets) {
+          __z3_solver.add(
+              z3::ule(vars.at(off), __z3_context.bv_val(bound, 8)));
+        }
+        if (__z3_solver.check() == z3::sat) {
+          pushes++;
+          refresh_from_solver();
+          shrank_all = true;
+          break;
+        }
+        __z3_solver.pop();
+      }
+      if (!shrank_all && large_offsets.size() <= 6) {
+        __z3_solver.set("timeout", 30U);
+        for (uint64_t off : large_offsets) {
+          __z3_solver.push();
+          __z3_solver.add(z3::ule(vars.at(off), __z3_context.bv_val(4U, 8)));
+          if (__z3_solver.check() == z3::sat) {
+            pushes++;
+            refresh_from_solver();
+          } else {
+            __z3_solver.pop();
+          }
+        }
+      }
+    }
+  } catch (z3::exception const &) {
+    // Best-effort refinement: keep the latest valid SAT assignments.
+  }
+  while (pushes > 0) {
+    __z3_solver.pop();
+    pushes--;
+  }
+  __z3_solver.set("timeout", 5000U);
+}
+
 extern "C" SANITIZER_INTERFACE_ATTRIBUTE int
 dfsan_solve_path_constraint(dfsan_label label, u8 desired_taken,
                             dfsan_solve_assignment *assignments,
@@ -1767,6 +2017,7 @@ dfsan_solve_path_constraint(dfsan_label label, u8 desired_taken,
 
     z3::model model = __z3_solver.get_model();
     append_model_assignments(model, solved_assignments);
+    try_minimize_small_model(model, solved_assignments);
 
     if (assignment_count != nullptr) {
       *assignment_count = solved_assignments.size();
