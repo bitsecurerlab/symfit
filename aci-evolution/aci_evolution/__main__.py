@@ -35,6 +35,7 @@ TESTCOMP_EXT_ADAPTER = ROOT.parent / "benchmark" / "adapter_nondet_ext.c"
 TESTCOMP_CATALOG = ROOT.parent / "benchmark" / "catalog.json"
 HARD_TESTCOMP_CATALOG = ROOT.parent / "benchmark" / "hard_catalog.json"
 REALWORLD_HARD_CATALOG = ROOT.parent / "benchmark" / "realworld_hard_catalog.json"
+REALWORLD_HARD_V3_CATALOG = ROOT.parent / "benchmark" / "realworld_hard_v3_catalog.json"
 TASK_ID = "case_0001"
 TESTCOMP_TASK_ID = "case_0042"
 MAGIC = 0x51A7C0DE
@@ -278,12 +279,13 @@ def build_testcomp_task(work_dir: Path, task_info: dict[str, object], *,
     _run(["gcc", *build_flags, str(adapted_source), str(adapter_path),
           *extra_link, "-o", str(private_elf)])
     symbols = _run(["nm", "-n", str(private_elf)])
-    target_names = ("reach_error", "aci_target_hit", "aci_target_miss") if task_info.get("symbolic_probe") == "assert_labels" else ("reach_error",)
+    target_symbol = str(task_info.get("target_symbol", "reach_error"))
+    target_names = (target_symbol, "aci_target_hit", "aci_target_miss") if task_info.get("symbolic_probe") == "assert_labels" else (target_symbol,)
     addresses = _target_addresses(symbols, target_names)
     shutil.copy2(private_elf, public_elf)
     _run(["strip", "--strip-all", str(public_elf)])
     manifest = _make_public_task(public_dir, task_id=task_id,
-                                 address=addresses["reach_error"],
+                                 address=addresses[target_symbol],
                                  input_encoding=None if schema_free else "typed_little_endian_sequence",
                                  input_bytes=input_bytes,
                                  input_fields=public_input_fields,
@@ -547,7 +549,7 @@ def main(argv: list[str] | None = None) -> int:
     hard_parser.add_argument("--work-dir", type=Path, required=True)
     hard_parser.add_argument("--task-id", help="build a single task_id from the selected catalog")
     hard_parser.add_argument("--catalog", default="hard",
-                             help="catalog preset ('hard' or 'realworld') or path to catalog JSON")
+                             help="catalog preset ('hard', 'realworld', or 'realworld-v3') or path to catalog JSON")
     live_parser = commands.add_parser("dynamiq-smoke")
     live_parser.add_argument("--work-dir", type=Path, required=True)
     live_parser.add_argument("--qemu-user", help="instrumented symfit QEMU user binary")
@@ -641,6 +643,8 @@ def main(argv: list[str] | None = None) -> int:
             cat_path = HARD_TESTCOMP_CATALOG
         elif args.catalog == "realworld":
             cat_path = REALWORLD_HARD_CATALOG
+        elif args.catalog == "realworld-v3":
+            cat_path = REALWORLD_HARD_V3_CATALOG
         else:
             cat_path = Path(args.catalog)
         catalog = json.loads(cat_path.read_text())
