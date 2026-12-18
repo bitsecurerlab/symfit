@@ -1,4 +1,4 @@
-"""Unit tests for the built-in Dynamiq concolic_search and probe_stdin workflows."""
+"""Unit tests for the Dynamiq ACI concolic search and probe extensions."""
 
 from __future__ import annotations
 
@@ -201,7 +201,7 @@ class _MockNonShortCircuitSession:
         return {"ok": True, "command": "get_state", "result": {"status": "paused"}, "state": {"status": "paused"}}
 
 
-class ConcolicWorkflowTests(unittest.TestCase):
+class AciInterfaceTests(unittest.TestCase):
     def test_mcp_tools_schema(self) -> None:
         tools = mcp_tools()
         names = [t["name"] for t in tools]
@@ -323,6 +323,321 @@ class ConcolicWorkflowTests(unittest.TestCase):
         self.assertTrue(probe_res["matched"])
         self.assertEqual(probe_res["matched_address"], "0x401999")
         self.assertEqual(bytes.fromhex(probe_res["input_hex"]), expected)
+        self.assertEqual(probe_res["app_constraint_count"], len(expected))
+        self.assertEqual(probe_res["library_constraint_count"], 0)
+
+    def test_filters_shared_library_tautology_and_duplicate_label_constraints(self) -> None:
+        class _PollutedSession(_MockSequentialSession):
+            def break_at_addresses(self, addresses: list[str], timeout: float = 5.0) -> dict:
+                resp = super().break_at_addresses(addresses, timeout=timeout)
+                polluted: list[dict] = []
+                # Inject shared-library (libc/malloc), tautology, and duplicate-label noise.
+                polluted.append(
+                    {
+                        "label": "lib_malloc_1",
+                        "pc": "0x7ffff7a12340",
+                        "taken": True,
+                        "expression": "stdin[0] != 0x00",
+                    }
+                )
+                polluted.append(
+                    {
+                        "label": "taut_1",
+                        "pc": "0x401050",
+                        "taken": True,
+                        "expression": "(= #x00 #x00)",
+                    }
+                )
+                polluted.append(
+                    {
+                        "label": "taut_2",
+                        "pc": "0x401054",
+                        "taken": True,
+                        "expression": "stdin[0] == stdin[0]",
+                    }
+                )
+                for c in self._constraints:
+                    polluted.append(c)
+                    # Duplicate label within the same trace.
+                    polluted.append(dict(c))
+                self._constraints = polluted
+                return resp
+
+        expected = b"ABCD"
+        session = _PollutedSession(expected, pre_guards=0)
+        probe_res = call_tool(
+            "probe_stdin",
+            {
+                "target": "/bin/mock_polluted",
+                "addresses": ["0x401999", "0x401eee"],
+                "input_length": 4,
+            },
+            session,
+        )
+        self.assertEqual(probe_res["app_constraint_count"], 1)
+        self.assertEqual(probe_res["library_constraint_count"], 1)
+        self.assertEqual(probe_res["filtered_tautology_constraints"], 2)
+        self.assertEqual(probe_res["filtered_duplicate_labels"], 1)
+
+        res = call_tool(
+            "concolic_search",
+            {
+                "target": "/bin/mock_polluted",
+                "target_addresses": ["0x401999"],
+                "avoid_addresses": ["0x401eee"],
+                "input_length": 4,
+                "max_iterations": 15,
+                "max_solves": 15,
+            },
+            session,
+        )
+        self.assertTrue(res["reached"])
+        self.assertEqual(bytes.fromhex(res["input_hex"]), expected)
+        self.assertEqual(res["stats"]["solves"], len(expected))
+        self.assertGreater(res["stats"]["filtered_library_constraints"], 0)
+        self.assertGreater(res["stats"]["filtered_tautology_constraints"], 0)
+        self.assertGreater(res["stats"]["filtered_duplicate_labels"], 0)
+
+    def test_falls_back_to_library_constraints_when_no_app_constraints(self) -> None:
+        class _LibOnlySession(_MockSequentialSession):
+            def break_at_addresses(self, addresses: list[str], timeout: float = 5.0) -> dict:
+                resp = super().break_at_addresses(addresses, timeout=timeout)
+                # Move all constraint PCs into libc address space (e.g., strcmp).
+                for idx, c in enumerate(self._constraints):
+                    c["pc"] = hex(0x7FFFF7B01000 + idx * 4)
+                return resp
+
+        expected = b"KEY"
+        session = _LibOnlySession(expected, pre_guards=0)
+        res = call_tool(
+            "concolic_search",
+            {
+                "target": "/bin/mock_libc_strcmp",
+                "target_addresses": ["0x401999"],
+                "avoid_addresses": ["0x401eee"],
+                "input_length": 3,
+                "max_iterations": 12,
+                "max_solves": 12,
+            },
+            session,
+        )
+        self.assertTrue(res["reached"])
+        self.assertEqual(bytes.fromhex(res["input_hex"]), expected)
+        self.assertGreater(res["stats"]["lib_fallback_runs"], 0)
+
+    def test_loop_trap_diversity_escapes_deep_non_target_loop(self) -> None:
+        class _LoopTrapSession:
+            def __init__(self) -> None:
+                self._stdin = b""
+                self._constraints: list[dict] = []
+                self._solve_map: dict[str, dict] = {}
+
+            def start(self, target: str, args=None, cwd=None) -> dict:
+                return {"ok": True, "command": "start", "result": {}, "state": {"status": "paused"}}
+
+            def close(self) -> dict:
+                return {"ok": True, "command": "close", "result": {}, "state": {"status": "closed"}}
+
+            def write_stdin(self, data: bytes | str, symbolic: bool = False) -> dict:
+                self._stdin = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+                return {"ok": True, "command": "write_stdin", "result": {}, "state": {"status": "paused"}}
+
+            def break_at_addresses(self, addresses: list[str], timeout: float = 5.0) -> dict:
+                trace: list[dict] = []
+                self._solve_map = {}
+                b0 = self._stdin[0] if len(self._stdin) > 0 else 0
+                is_target_branch = b0 == 0x42
+                trace.append(
+                    {
+                        "label": "branch_0",
+                        "pc": "0x401100",
+                        "taken": is_target_branch,
+                        "expression": "stdin[0] == 0x42",
+                    }
+                )
+                self._solve_map["branch_0"] = {
+                    "status": "sat",
+                    "assignments": [{"offset": 0, "value": 0x42 if not is_target_branch else 0x00}],
+                }
+
+                if not is_target_branch:
+                    # Deep non-target loop at a single PC (0x401500) with 25 iterations.
+                    for i in range(1, 26):
+                        lbl = f"loop_{i}"
+                        val = self._stdin[i] if i < len(self._stdin) else 0
+                        trace.append(
+                            {
+                                "label": lbl,
+                                "pc": "0x401500",
+                                "taken": val == 0,
+                                "expression": f"stdin[{i}] == 0x00",
+                            }
+                        )
+                        self._solve_map[lbl] = {
+                            "status": "sat",
+                            "assignments": [{"offset": i, "value": 1 if val == 0 else 0}],
+                        }
+                    self._constraints = list(reversed(trace))
+                    return {
+                        "ok": True,
+                        "command": "break_at_addresses",
+                        "result": {"matched": True, "matched_address": "0x401eee"},
+                        "state": {"status": "paused", "pc": "0x401eee"},
+                    }
+
+                # Target branch: 2 quick sequential checks after branch_0.
+                for idx, want in enumerate((0x55, 0xAA), start=1):
+                    lbl = f"win_{idx}"
+                    got = self._stdin[idx] if idx < len(self._stdin) else 0
+                    ok = got == want
+                    trace.append(
+                        {
+                            "label": lbl,
+                            "pc": hex(0x401600 + idx * 4),
+                            "taken": ok,
+                            "expression": f"stdin[{idx}] == {hex(want)}",
+                        }
+                    )
+                    self._solve_map[lbl] = {
+                        "status": "sat",
+                        "assignments": [{"offset": idx, "value": want if not ok else 0}],
+                    }
+                    if not ok:
+                        self._constraints = list(reversed(trace))
+                        return {
+                            "ok": True,
+                            "command": "break_at_addresses",
+                            "result": {"matched": True, "matched_address": "0x401eee"},
+                            "state": {"status": "paused", "pc": "0x401eee"},
+                        }
+
+                self._constraints = list(reversed(trace))
+                return {
+                    "ok": True,
+                    "command": "break_at_addresses",
+                    "result": {"matched": True, "matched_address": "0x401999"},
+                    "state": {"status": "paused", "pc": "0x401999"},
+                }
+
+            def recent_path_constraints(self, limit: int = 16) -> dict:
+                return {
+                    "ok": True,
+                    "command": "recent_path_constraints",
+                    "result": {"constraints": self._constraints[:limit]},
+                    "state": {"status": "paused"},
+                }
+
+            def solve_path_constraint(self, label: str, negate: bool = True) -> dict:
+                res = self._solve_map.get(label, {"status": "unsat", "assignments": []})
+                return {"ok": True, "command": "solve_path_constraint", "result": res, "state": {"status": "paused"}}
+
+            def get_state(self) -> dict:
+                return {"ok": True, "command": "get_state", "result": {"status": "paused"}, "state": {"status": "paused"}}
+
+        session = _LoopTrapSession()
+        res = call_tool(
+            "concolic_search",
+            {
+                "target": "/bin/mock_loop_trap",
+                "target_addresses": ["0x401999"],
+                "avoid_addresses": ["0x401eee"],
+                "input_length": 28,
+                "max_iterations": 20,
+                "max_solves": 20,
+            },
+            session,
+        )
+        self.assertTrue(res["reached"])
+        found = bytes.fromhex(res["input_hex"])
+        self.assertEqual(found[:3], bytes([0x42, 0x55, 0xAA]))
+        self.assertLessEqual(res["stats"]["iterations"], 12)
+
+    def test_persistent_unsat_pc_circuit_breaker_pivots_to_solvable_branch(self) -> None:
+        class _UnsatLoopSession:
+            def __init__(self) -> None:
+                self._stdin = b""
+                self._constraints: list[dict] = []
+
+            def start(self, target: str, args=None, cwd=None) -> dict:
+                return {"ok": True, "command": "start", "result": {}, "state": {"status": "paused"}}
+
+            def close(self) -> dict:
+                return {"ok": True, "command": "close", "result": {}, "state": {"status": "closed"}}
+
+            def write_stdin(self, data: bytes | str, symbolic: bool = False) -> dict:
+                self._stdin = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+                return {"ok": True, "command": "write_stdin", "result": {}, "state": {"status": "paused"}}
+
+            def break_at_addresses(self, addresses: list[str], timeout: float = 5.0) -> dict:
+                b0 = self._stdin[0] if len(self._stdin) > 0 else 0
+                if b0 == 0x7A:
+                    self._constraints = []
+                    return {
+                        "ok": True,
+                        "command": "break_at_addresses",
+                        "result": {"matched": True, "matched_address": "0x401999"},
+                        "state": {"status": "paused", "pc": "0x401999"},
+                    }
+                trace = [
+                    {
+                        "label": "solvable_root",
+                        "pc": "0x401100",
+                        "taken": False,
+                        "expression": "stdin[0] == 0x7a",
+                    }
+                ]
+                for i in range(12):
+                    trace.append(
+                        {
+                            "label": f"unsat_{i}",
+                            "pc": "0x401700",
+                            "taken": True,
+                            "expression": f"hash(stdin[{i}]) == 0xdead",
+                        }
+                    )
+                self._constraints = list(reversed(trace))
+                return {
+                    "ok": True,
+                    "command": "break_at_addresses",
+                    "result": {"matched": True, "matched_address": "0x401eee"},
+                    "state": {"status": "paused", "pc": "0x401eee"},
+                }
+
+            def recent_path_constraints(self, limit: int = 16) -> dict:
+                return {
+                    "ok": True,
+                    "command": "recent_path_constraints",
+                    "result": {"constraints": self._constraints[:limit]},
+                    "state": {"status": "paused"},
+                }
+
+            def solve_path_constraint(self, label: str, negate: bool = True) -> dict:
+                if label == "solvable_root":
+                    res = {"status": "sat", "assignments": [{"offset": 0, "value": 0x7A}]}
+                else:
+                    res = {"status": "unsat", "assignments": []}
+                return {"ok": True, "command": "solve_path_constraint", "result": res, "state": {"status": "paused"}}
+
+            def get_state(self) -> dict:
+                return {"ok": True, "command": "get_state", "result": {"status": "paused"}, "state": {"status": "paused"}}
+
+        session = _UnsatLoopSession()
+        res = call_tool(
+            "concolic_search",
+            {
+                "target": "/bin/mock_unsat",
+                "target_addresses": ["0x401999"],
+                "avoid_addresses": ["0x401eee"],
+                "input_length": 12,
+                "max_iterations": 10,
+                "max_solves": 20,
+            },
+            session,
+        )
+        self.assertTrue(res["reached"])
+        self.assertEqual(bytes.fromhex(res["input_hex"])[0], 0x7A)
+        self.assertLessEqual(res["stats"]["unsat_solves"], 6)
+        self.assertGreater(res["stats"]["unsat_pc_skips"], 0)
 
 
 if __name__ == "__main__":

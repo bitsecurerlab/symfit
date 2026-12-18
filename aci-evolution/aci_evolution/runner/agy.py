@@ -212,6 +212,9 @@ class AgyHarness:
             if proc.returncode == 3 and (time.monotonic() - started) >= max(1, spec.time_limit_s - 5):
                 status = "timeout"
                 error = f"Agy timed out after {spec.time_limit_s} seconds"
+            elif _is_transient_provider_error(harness_log):
+                status = "infrastructure_error"
+                error = f"Agy transient provider/filter error (exit {proc.returncode})"
             else:
                 status = "agent_error"
                 error = f"Agy exited with status {proc.returncode}"
@@ -419,3 +422,22 @@ class AgyProposalHarness:
         }
         (run_dir / "proposal-run.json").write_text(json.dumps(record, indent=2) + "\n")
         return record
+
+
+_TRANSIENT_PROVIDER_MARKERS = (
+    "blocked by content safety filters",
+    "output retries exhausted",
+    "resource_exhausted",
+    "service unavailable",
+    "deadline exceeded",
+)
+
+
+def _is_transient_provider_error(harness_log: Path) -> bool:
+    if not harness_log.is_file():
+        return False
+    try:
+        tail = harness_log.read_text(encoding="utf-8", errors="ignore")[-16384:].lower()
+    except OSError:
+        return False
+    return any(marker in tail for marker in _TRANSIENT_PROVIDER_MARKERS)

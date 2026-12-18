@@ -1,4 +1,4 @@
-"""Bounded concolic reachability search and single-run stdin probing workflows over AnalysisSession."""
+"""ACI tool extensions providing bounded concolic search and symbolic probing over AnalysisSession."""
 
 from __future__ import annotations
 
@@ -28,6 +28,62 @@ _MAX_EXPR_PREVIEW = 180
 _MAX_CONTINUATIONS_PER_INPUT = 16
 _PREFIX_SIG_WINDOW = 8
 _MAX_CACHED_INPUTS = 32
+_UNSAT_PC_CIRCUIT_BREAKER = 6
+_NEAR_MODULE_WINDOW = 0x10000000
+
+_SMT_CONSTANT_KEYWORDS = frozenset(
+    {
+        "true",
+        "false",
+        "not",
+        "and",
+        "or",
+        "xor",
+        "ite",
+        "distinct",
+        "let",
+        "bvadd",
+        "bvsub",
+        "bvmul",
+        "bvudiv",
+        "bvsdiv",
+        "bvurem",
+        "bvsrem",
+        "bvand",
+        "bvor",
+        "bvxor",
+        "bvnot",
+        "bvneg",
+        "bvshl",
+        "bvlshr",
+        "bvashr",
+        "bvult",
+        "bvule",
+        "bvugt",
+        "bvuge",
+        "bvslt",
+        "bvsle",
+        "bvsgt",
+        "bvsge",
+        "bvcomp",
+        "extract",
+        "concat",
+        "zero_extend",
+        "sign_extend",
+        "rotate_left",
+        "rotate_right",
+        "repeat",
+        "bool",
+        "bitvec",
+        "int",
+        "real",
+        "select",
+        "store",
+        "as",
+        "const",
+        "_",
+    }
+)
 
 _LAST_BEST_INPUTS: dict[tuple[int, str], bytes] = {}
 
@@ -338,7 +394,7 @@ def call_workflow_tool(name: str, arguments: dict[str, Any], session: Any) -> di
         return _run_concolic_search(args, session)
     if name == "probe_stdin":
         return _run_probe_stdin(args, session)
-    raise KeyError(f"unknown workflow tool: {name}")
+    raise KeyError(f"unknown interface extension tool: {name}")
 
 
 def _unwrap_result(response: Any) -> dict[str, Any]:
@@ -400,6 +456,8 @@ def _normalize_address_list(
         if required:
             raise ValueError(f"{field_name} is required and must be a non-empty list")
         return [], set()
+    if isinstance(raw_addresses, (str, int)) and not isinstance(raw_addresses, bool):
+        raw_addresses = [raw_addresses]
     if not isinstance(raw_addresses, list):
         raise ValueError(f"{field_name} must be a list of hex address strings")
     if required and not raw_addresses:
@@ -572,6 +630,154 @@ def _constraint_key(item: dict[str, Any], trace_pos: int) -> tuple[str, bool, st
     return (pc_norm, bool(item.get("taken", False)), expr)
 
 
+def _strip_outer_parens(text: str) -> str:
+    s = text.strip()
+    while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        depth = 0
+        balanced = True
+        for idx, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx != len(s) - 1:
+                    balanced = False
+                    break
+        if balanced and depth == 0:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def _split_top_level_sexpr(inner: str) -> list[str]:
+    tokens: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in inner:
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth -= 1
+            buf.append(ch)
+        elif ch.isspace() and depth == 0:
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _is_tautology_expression(raw_expr: Any) -> bool:
+    if raw_expr is None:
+        return False
+    text = str(raw_expr).strip()
+    if not text or text.endswith("..."):
+        return False
+    stripped = _strip_outer_parens(text)
+    lower = stripped.lower()
+    if lower in {
+        "true",
+        "false",
+        "0",
+        "1",
+        "#b0",
+        "#b1",
+        "#x0",
+        "#x1",
+        "0x0",
+        "0x1",
+        "not true",
+        "not false",
+        "!true",
+        "!false",
+    }:
+        return True
+
+    # Reflexive SMT-LIB equality/distinctness: (= X X) or (distinct X X)
+    parts = _split_top_level_sexpr(stripped)
+    if len(parts) == 3 and parts[0].lower() in {"=", "distinct", "bvcomp"}:
+        if _strip_outer_parens(parts[1]) == _strip_outer_parens(parts[2]):
+            return True
+
+    # Reflexive infix equality/inequality without top-level logical connectives.
+    if "&&" not in stripped and "||" not in stripped:
+        for op in ("==", "!="):
+            if op in stripped:
+                lhs, rhs = stripped.split(op, 1)
+                if op not in rhs and lhs.strip() and lhs.strip() == rhs.strip():
+                    return True
+
+    # Constant-only expression (contains literals/operators but zero symbolic variable identifiers).
+    no_hex = re.sub(r"(?:#[xX][0-9a-fA-F]+|#[bB][01]+|0[xX][0-9a-fA-F]+)", " ", stripped)
+    identifiers = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", no_hex)
+    if all(tok.lower() in _SMT_CONSTANT_KEYWORDS for tok in identifiers):
+        # Must have at least one literal or operator so arbitrary punctuation isn't misclassified.
+        if re.search(r"[0-9=#!<>]", stripped) or identifiers:
+            return True
+    return False
+
+
+def _is_shared_library_pc(pc_int: int | None, ref_addr_ints: set[int]) -> bool:
+    if pc_int is None:
+        return False
+    if ref_addr_ints:
+        for ref in ref_addr_ints:
+            if abs(pc_int - ref) < _NEAR_MODULE_WINDOW:
+                return False
+        max_ref = max(ref_addr_ints)
+        if pc_int >= 0x7E0000000000 and max_ref < 0x700000000000:
+            return True
+        if 0xF0000000 <= pc_int <= 0xFFFFFFFF and max_ref < 0x80000000:
+            return True
+        if pc_int >= 0x100000000 and max_ref < 0x100000000:
+            return True
+        return False
+    return pc_int >= 0x7E0000000000
+
+
+def _classify_constraints(
+    raw_constraints: list[dict[str, Any]],
+    ref_addr_ints: set[int],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, int]:
+    """Deduplicate by label, filter tautologies, and split into app vs shared-library lists."""
+    seen_labels: set[str] = set()
+    app_constraints: list[dict[str, Any]] = []
+    lib_constraints: list[dict[str, Any]] = []
+    dup_labels = 0
+    tautologies = 0
+
+    for item in raw_constraints:
+        raw_label = item.get("label")
+        label_str = str(raw_label).strip() if raw_label is not None else ""
+        if label_str:
+            if label_str in seen_labels:
+                dup_labels += 1
+                continue
+            seen_labels.add(label_str)
+
+        if _is_tautology_expression(item.get("expression")):
+            tautologies += 1
+            continue
+
+        pc_int: int | None = None
+        try:
+            pc_int, _ = _normalize_address(item.get("pc", ""))
+        except ValueError:
+            pc_int = None
+
+        if _is_shared_library_pc(pc_int, ref_addr_ints):
+            lib_constraints.append(item)
+        else:
+            app_constraints.append(item)
+
+    return app_constraints, lib_constraints, dup_labels, tautologies
+
+
 def _start_target(
     session: Any,
     target: str,
@@ -630,7 +836,7 @@ def _run_probe_stdin(arguments: dict[str, Any], session: Any) -> dict[str, Any]:
     target = arguments.get("target")
     if not isinstance(target, str) or not target.strip():
         raise ValueError("target must be a non-empty string")
-    addresses, _ = _normalize_address_list(
+    addresses, addr_ints = _normalize_address_list(
         arguments.get("addresses"), field_name="addresses", required=True
     )
     target_args = arguments.get("args")
@@ -671,7 +877,11 @@ def _run_probe_stdin(arguments: dict[str, Any], session: Any) -> dict[str, Any]:
 
     if not state:
         state = _safe_get_state(session)
-    constraints = _safe_get_constraints(session, constraint_limit)
+    raw_constraints = _safe_get_constraints(session, constraint_limit)
+    app_constraints, lib_constraints, dup_labels, tautologies = _classify_constraints(
+        raw_constraints, addr_ints
+    )
+    reported_constraints = app_constraints if app_constraints else lib_constraints
 
     payload: dict[str, Any] = {
         "ok": True,
@@ -683,8 +893,13 @@ def _run_probe_stdin(arguments: dict[str, Any], session: Any) -> dict[str, Any]:
         "stop_reason": stop_reason,
         "stop_error": stop_error,
         "state": state,
-        "constraint_count": len(constraints),
-        "constraints": [_compact_constraint(c) for c in constraints],
+        "constraint_count": len(reported_constraints),
+        "raw_constraint_count": len(raw_constraints),
+        "app_constraint_count": len(app_constraints),
+        "library_constraint_count": len(lib_constraints),
+        "filtered_duplicate_labels": dup_labels,
+        "filtered_tautology_constraints": tautologies,
+        "constraints": [_compact_constraint(c) for c in reported_constraints],
     }
 
     if include_registers:
@@ -728,7 +943,9 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
 
     target_args = arguments.get("args")
     cwd = arguments.get("cwd")
+    fill_byte = _clamp_int(arguments.get("fill_byte"), _DEFAULT_FILL_BYTE, 0, 255)
     seed_bytes = _build_seed_bytes(arguments, session=session, target=target)
+    ref_addr_ints = target_addr_ints | avoid_addr_ints
 
     max_iterations = _clamp_int(
         arguments.get("max_iterations"), _DEFAULT_MAX_ITERATIONS, 1, _MAX_ITERATIONS_CAP
@@ -765,6 +982,9 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
     solved_cache: dict[tuple[tuple[tuple[str, bool], ...], tuple[str, bool, str]], Any] = {}
     seen_edges: set[tuple[str, bool]] = set()
     seen_ckeys: set[tuple[str, bool, str]] = set()
+    pc_flip_counts: dict[str, int] = {}
+    pc_sat_counts: dict[str, int] = {}
+    pc_unsat_counts: dict[str, int] = {}
 
     iterations = 0
     solves = 0
@@ -774,8 +994,14 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
     merged_candidates = 0
     continuations_queued = 0
     saturated_runs = 0
+    filtered_library_constraints = 0
+    filtered_tautology_constraints = 0
+    filtered_duplicate_labels = 0
+    lib_fallback_runs = 0
+    unsat_pc_skips = 0
     max_constraint_depth = 0
     best_depth = 0
+    best_unique_edges = 0
     best_item_depth = -1
     best_input = seed_bytes
     best_constraints: list[dict[str, Any]] = []
@@ -843,6 +1069,11 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                         "unique_inputs": len(seen_inputs),
                         "unique_edges": len(seen_edges),
                         "saturated_runs": saturated_runs,
+                        "filtered_library_constraints": filtered_library_constraints,
+                        "filtered_tautology_constraints": filtered_tautology_constraints,
+                        "filtered_duplicate_labels": filtered_duplicate_labels,
+                        "lib_fallback_runs": lib_fallback_runs,
+                        "unsat_pc_skips": unsat_pc_skips,
                         "max_constraint_depth": max_constraint_depth,
                         "elapsed_s": round(time.monotonic() - t0, 3),
                     },
@@ -861,11 +1092,30 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
             continue
 
         timed_out = "Timeout" in last_stop_reason
-        constraints = _safe_get_constraints(session, constraint_limit)
-        depth_here = len(constraints)
-        is_saturated = depth_here >= constraint_limit
+        raw_constraints = _safe_get_constraints(session, constraint_limit)
+        raw_depth_here = len(raw_constraints)
+        is_saturated = raw_depth_here >= constraint_limit
         if is_saturated:
             saturated_runs += 1
+
+        app_constraints, lib_constraints, dup_labels, tautologies = _classify_constraints(
+            raw_constraints, ref_addr_ints
+        )
+        filtered_duplicate_labels += dup_labels
+        filtered_tautology_constraints += tautologies
+
+        used_lib_primary = False
+        if app_constraints:
+            constraints = app_constraints
+            filtered_library_constraints += len(lib_constraints)
+        elif lib_constraints:
+            constraints = lib_constraints
+            used_lib_primary = True
+            lib_fallback_runs += 1
+        else:
+            constraints = []
+
+        depth_here = len(constraints)
 
         if timed_out and not item.data.endswith(b"\n") and len(item.data) < _MAX_INPUT_LENGTH:
             newline_candidate = item.data + b"\n"
@@ -933,45 +1183,90 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
 
         run_edges = set(zip(pc_norms, takens))
         run_ckeys = set(ckeys)
+        unique_edges_here = len(run_edges)
         new_edges = sum(1 for edge in run_edges if edge not in seen_edges)
         new_ckeys = sum(1 for ck in run_ckeys if ck not in seen_ckeys)
         seen_edges.update(run_edges)
         seen_ckeys.update(run_ckeys)
 
         grew_depth = depth_here > max_constraint_depth
+        grew_unique_edges = unique_edges_here > best_unique_edges
         is_better_best = False
-        if depth_here > best_depth:
+        if unique_edges_here > best_unique_edges:
             is_better_best = True
-        elif depth_here == best_depth and depth_here > 0:
+        elif unique_edges_here == best_unique_edges and depth_here > best_depth:
+            is_better_best = True
+        elif (
+            unique_edges_here == best_unique_edges
+            and depth_here == best_depth
+            and depth_here > 0
+        ):
             if new_edges > 0 or new_ckeys > 0 or item.depth > best_item_depth:
                 is_better_best = True
         if is_better_best:
+            best_unique_edges = unique_edges_here
             best_depth = depth_here
             best_item_depth = item.depth
             max_constraint_depth = max(max_constraint_depth, depth_here)
             best_input = item.data
             best_constraints = [_compact_constraint(c) for c in constraints[:8]]
+        elif depth_here > max_constraint_depth:
+            max_constraint_depth = depth_here
 
         novelty_bonus = (
-            (500 if new_edges > 0 else 0)
-            + min(new_edges, 20) * 25
+            (2000 if new_edges > 0 else 0)
+            + min(new_edges, 20) * 100
             + (200 if new_ckeys > 0 else 0)
         )
+        if new_edges == 0 and new_ckeys == 0:
+            stagnation_penalty = 1200
+        elif new_edges == 0:
+            stagnation_penalty = 600
+        else:
+            stagnation_penalty = 0
+        trace_progress_score = unique_edges_here * 1000 + min(depth_here, 64) * 10
+
         # On strictly forward-advancing runs, flip only the newest unlocked branch and
         # defer older branches to a low-priority continuation to avoid wasting solves.
-        if item.start_idx == 0 and (grew_depth or (is_saturated and new_edges > 0)):
+        if item.start_idx == 0 and (
+            grew_unique_edges
+            or (grew_depth and new_edges > 0)
+            or (is_saturated and new_edges > 0)
+        ):
             run_flip_budget = 1
         else:
             run_flip_budget = max_flips_per_run
+
+        # Two-pass candidate ordering within the scan window:
+        # Pass 1 picks the newest unlocked constraint per distinct (pc, taken), preferring
+        # less-explored PCs (breaking ties by recency), so a tight loop does not consume the
+        # entire flip budget before earlier branches are tried.
+        # Pass 2 fills any remaining budget in recency order (preserving disjoint-merge on
+        # single-PC non-short-circuit loops).
+        if run_flip_budget == 1:
+            ordered_indices = list(range(item.start_idx, depth_here))
+        else:
+            pass1: list[int] = []
+            pass2: list[int] = []
+            seen_run_edge_for_pass1: set[tuple[str, bool]] = set()
+            for idx in range(item.start_idx, depth_here):
+                edge = (pc_norms[idx], takens[idx])
+                if ckeys[idx] not in item.locked_keys and edge not in seen_run_edge_for_pass1:
+                    seen_run_edge_for_pass1.add(edge)
+                    pass1.append(idx)
+                else:
+                    pass2.append(idx)
+            pass1.sort(key=lambda i: (pc_flip_counts.get(pc_norms[i], 0), i))
+            ordered_indices = pass1 + pass2
 
         flips_this_run = 0
         has_more_constraints = False
         next_start_idx = depth_here
         run_flips: list[tuple[dict[int, int], tuple[str, bool, str]]] = []
-        for idx in range(item.start_idx, depth_here):
+        for order_pos, idx in enumerate(ordered_indices):
             if flips_this_run >= run_flip_budget:
                 has_more_constraints = True
-                next_start_idx = idx
+                next_start_idx = min(ordered_indices[order_pos:])
                 break
             if solves >= max_solves:
                 stop_reason = "max_solves"
@@ -985,7 +1280,17 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
             if not label:
                 continue
 
+            pc_norm = pc_norms[idx]
             ckey = ckeys[idx]
+            if ckey in item.locked_keys:
+                continue
+            if (
+                pc_sat_counts.get(pc_norm, 0) == 0
+                and pc_unsat_counts.get(pc_norm, 0) >= _UNSAT_PC_CIRCUIT_BREAKER
+            ):
+                unsat_pc_skips += 1
+                continue
+
             # Bound prefix_sig to a local window of preceding branches so sliding-window
             # truncation at constraint_limit does not invalidate solved_keys.
             prefix_end = min(depth_here, idx + 1 + _PREFIX_SIG_WINDOW)
@@ -993,8 +1298,6 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                 (pc_norms[j], takens[j]) for j in range(prefix_end - 1, idx, -1)
             )
             solve_key = (prefix_sig, ckey)
-            if ckey in item.locked_keys:
-                continue
 
             if solve_key in solved_cache:
                 cached_assignments = solved_cache[solve_key]
@@ -1007,36 +1310,43 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                     solve_resp = session.solve_path_constraint(str(label), negate=True)
                 except Exception:
                     unsat_solves += 1
+                    pc_unsat_counts[pc_norm] = pc_unsat_counts.get(pc_norm, 0) + 1
                     solved_cache[solve_key] = None
                     continue
 
                 solve_res = _unwrap_result(solve_resp)
                 if solve_res.get("status") != "sat":
                     unsat_solves += 1
+                    pc_unsat_counts[pc_norm] = pc_unsat_counts.get(pc_norm, 0) + 1
                     solved_cache[solve_key] = None
                     continue
 
                 sat_solves += 1
+                pc_sat_counts[pc_norm] = pc_sat_counts.get(pc_norm, 0) + 1
                 assignments = solve_res.get("assignments")
                 solved_cache[solve_key] = assignments
 
-            candidate = _apply_assignments(item.data, assignments)
+            candidate = _apply_assignments(item.data, assignments, fill_byte=fill_byte)
             if candidate in seen_inputs:
                 continue
 
             seen_inputs.add(candidate)
             flips_this_run += 1
+            pc_flip_counts[pc_norm] = pc_flip_counts.get(pc_norm, 0) + 1
             seq += 1
             flipped_lock = (ckey[0], not ckey[1], ckey[2])
             child_locked = item.locked_keys | {flipped_lock}
             run_flips.append((_changed_offsets(item.data, candidate), flipped_lock))
-            # Deepest trace, newly discovered edges/constraints (even when saturated),
-            # deeper forward flip chain, and newest constraint (idx=0) win.
+            diversity_penalty = min(pc_flip_counts[pc_norm] - 1, 20) * 120
+            # Prioritize unique-edge progress, newly discovered edges/constraints,
+            # deeper forward flip chains, and less-explored PCs to avoid loop traps.
             priority = -(
-                depth_here * 1000
+                trace_progress_score
                 + novelty_bonus
                 + (item.depth + 1) * 20
                 - idx * 15
+                - diversity_penalty
+                - stagnation_penalty
             )
             heapq.heappush(
                 frontier,
@@ -1051,6 +1361,88 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                 ),
             )
 
+        # If application constraints yielded no flips and no continuation remains, try a
+        # bounded fallback on shared-library constraints (e.g., libc strcmp/memcmp checks).
+        if (
+            not used_lib_primary
+            and flips_this_run == 0
+            and not has_more_constraints
+            and lib_constraints
+            and solves < max_solves
+            and stop_reason != "time_budget"
+        ):
+            lib_fallback_runs += 1
+            lib_budget = min(2, max_flips_per_run)
+            lib_depth = len(lib_constraints)
+            for l_idx, l_constraint in enumerate(lib_constraints):
+                if flips_this_run >= lib_budget:
+                    break
+                if solves >= max_solves:
+                    stop_reason = "max_solves"
+                    break
+                if time.monotonic() - t0 >= time_budget_s:
+                    stop_reason = "time_budget"
+                    break
+                l_label = l_constraint.get("label")
+                if not l_label:
+                    continue
+                l_ckey = _constraint_key(l_constraint, trace_pos=lib_depth - l_idx)
+                l_pc = l_ckey[0]
+                if l_ckey in item.locked_keys:
+                    continue
+                if (
+                    pc_sat_counts.get(l_pc, 0) == 0
+                    and pc_unsat_counts.get(l_pc, 0) >= _UNSAT_PC_CIRCUIT_BREAKER
+                ):
+                    unsat_pc_skips += 1
+                    continue
+                l_solve_key = ((), l_ckey)
+                if l_solve_key in solved_cache:
+                    cached_assignments = solved_cache[l_solve_key]
+                    if cached_assignments is None:
+                        continue
+                    assignments = cached_assignments
+                else:
+                    solves += 1
+                    try:
+                        solve_resp = session.solve_path_constraint(str(l_label), negate=True)
+                    except Exception:
+                        unsat_solves += 1
+                        pc_unsat_counts[l_pc] = pc_unsat_counts.get(l_pc, 0) + 1
+                        solved_cache[l_solve_key] = None
+                        continue
+                    solve_res = _unwrap_result(solve_resp)
+                    if solve_res.get("status") != "sat":
+                        unsat_solves += 1
+                        pc_unsat_counts[l_pc] = pc_unsat_counts.get(l_pc, 0) + 1
+                        solved_cache[l_solve_key] = None
+                        continue
+                    sat_solves += 1
+                    pc_sat_counts[l_pc] = pc_sat_counts.get(l_pc, 0) + 1
+                    assignments = solve_res.get("assignments")
+                    solved_cache[l_solve_key] = assignments
+
+                candidate = _apply_assignments(item.data, assignments, fill_byte=fill_byte)
+                if candidate in seen_inputs:
+                    continue
+                seen_inputs.add(candidate)
+                flips_this_run += 1
+                pc_flip_counts[l_pc] = pc_flip_counts.get(l_pc, 0) + 1
+                seq += 1
+                flipped_lock = (l_ckey[0], not l_ckey[1], l_ckey[2])
+                heapq.heappush(
+                    frontier,
+                    (
+                        -(trace_progress_score + (item.depth + 1) * 20 - 200),
+                        seq,
+                        _FrontierItem(
+                            data=candidate,
+                            depth=item.depth + 1,
+                            locked_keys=item.locked_keys | {flipped_lock},
+                        ),
+                    ),
+                )
+
         if (
             has_more_constraints
             and item.continuation_count < _MAX_CONTINUATIONS_PER_INPUT
@@ -1059,7 +1451,7 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
         ):
             seq += 1
             continuations_queued += 1
-            cont_priority = 10000 - depth_here * 10 + item.continuation_count * 50
+            cont_priority = 10000 - unique_edges_here * 10 + item.continuation_count * 50
             heapq.heappush(
                 frontier,
                 (
@@ -1096,7 +1488,7 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                     # On plateau/continuation runs (where run_flip_budget > 1), prioritize
                     # disjoint merged flips to advance multiple independent checks at once.
                     merged_priority = -(
-                        depth_here * 1000
+                        trace_progress_score
                         + novelty_bonus
                         + (item.depth + merged_count) * 20
                         + 5
@@ -1148,6 +1540,11 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
             "unique_inputs": len(seen_inputs),
             "unique_edges": len(seen_edges),
             "saturated_runs": saturated_runs,
+            "filtered_library_constraints": filtered_library_constraints,
+            "filtered_tautology_constraints": filtered_tautology_constraints,
+            "filtered_duplicate_labels": filtered_duplicate_labels,
+            "lib_fallback_runs": lib_fallback_runs,
+            "unsat_pc_skips": unsat_pc_skips,
             "remaining_frontier": len(frontier),
             "max_constraint_depth": max_constraint_depth,
             "elapsed_s": round(time.monotonic() - t0, 3),
