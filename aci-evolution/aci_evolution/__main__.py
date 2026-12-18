@@ -31,8 +31,10 @@ ROOT = Path(__file__).resolve().parent
 REPO_ROOT = ROOT.parent.parent
 FIXTURE = ROOT / "fixture.c"
 TESTCOMP_ADAPTER = ROOT.parent / "benchmark" / "adapter_nondet.c"
+TESTCOMP_EXT_ADAPTER = ROOT.parent / "benchmark" / "adapter_nondet_ext.c"
 TESTCOMP_CATALOG = ROOT.parent / "benchmark" / "catalog.json"
 HARD_TESTCOMP_CATALOG = ROOT.parent / "benchmark" / "hard_catalog.json"
+REALWORLD_HARD_CATALOG = ROOT.parent / "benchmark" / "realworld_hard_catalog.json"
 TASK_ID = "case_0001"
 TESTCOMP_TASK_ID = "case_0042"
 MAGIC = 0x51A7C0DE
@@ -113,15 +115,25 @@ def _target_addresses(symbols: str, names: tuple[str, ...]) -> dict[str, str]:
 
 
 def _make_public_task(public_dir: Path, *, task_id: str, address: str,
-                      input_encoding: str, input_bytes: int,
-                      input_fields: list[dict[str, object]] | None = None) -> dict[str, object]:
+                      input_encoding: str | None, input_bytes: int,
+                      input_fields: list[dict[str, object]] | None = None,
+                      exact_bytes: int | None = None,
+                      schema_free: bool = False) -> dict[str, object]:
     public_elf = public_dir / "target.elf"
-    input_spec: dict[str, object] = {
-        "channel": "stdin", "encoding": input_encoding,
-        "max_bytes": input_bytes, "exact_bytes": input_bytes,
-    }
-    if input_fields is not None:
-        input_spec["fields"] = input_fields
+    if schema_free:
+        input_spec: dict[str, object] = {
+            "channel": "stdin",
+            "max_bytes": input_bytes,
+            "exact_bytes": None,
+        }
+    else:
+        input_spec = {
+            "channel": "stdin", "encoding": input_encoding,
+            "max_bytes": input_bytes,
+            "exact_bytes": input_bytes if exact_bytes is None else exact_bytes,
+        }
+        if input_fields is not None:
+            input_spec["fields"] = input_fields
     manifest: dict[str, object] = {
         "task_id": task_id,
         "kind": "target_reachability",
@@ -222,38 +234,49 @@ def build_testcomp_task(work_dir: Path, task_info: dict[str, object], *,
         source_text = source_text.replace(TESTCOMP_ASSERTION_BLOCK,
                                           TESTCOMP_INSTRUMENTED_ASSERTION_BLOCK)
         transforms.append("add zero-semantics hit/miss labels around __VERIFIER_assert")
-    adapted_source = private_dir / "program.c"
+    adapted_source = private_dir / ("program.i" if source.suffix == ".i" else "program.c")
     adapted_source.write_text(source_text)
-    inputs = task_info["nondeterministic_inputs"]
-    if not isinstance(inputs, list) or not inputs:
-        raise ValueError("Test-Comp task must declare a nonempty ordered input list")
-    supported_inputs = {
-        ("__VERIFIER_nondet_int", "int", 32, "int32_le"),
-        ("__VERIFIER_nondet_uint", "unsigned int", 32, "uint32_le"),
-        ("__VERIFIER_nondet_uchar", "unsigned char", 8, "uint8_le"),
-        ("__VERIFIER_nondet_short", "short", 16, "int16_le"),
-        ("__VERIFIER_nondet_char", "char", 8, "int8_le"),
-    }
-    for item in inputs:
-        if not isinstance(item, dict) or (
-            item.get("symbol"), item.get("type"), item.get("width_bits"), item.get("encoding")
-        ) not in supported_inputs:
-            raise ValueError(f"unsupported Test-Comp input contract: {item!r}")
-    input_bytes = sum(int(item["width_bits"]) // 8 for item in inputs)
-    public_input_fields = [
-        {"index": index, "width_bits": int(item["width_bits"]),
-         "encoding": str(item["encoding"])}
-        for index, item in enumerate(inputs)
-    ]
+    schema_free = bool(task_info.get("schema_free", False))
+    inputs = task_info.get("nondeterministic_inputs")
+    public_input_fields: list[dict[str, object]] | None = None
+    if schema_free:
+        input_bytes = int(task_info.get("max_bytes", 65536))
+    else:
+        if not isinstance(inputs, list) or not inputs:
+            raise ValueError("Test-Comp task must declare a nonempty ordered input list")
+        supported_inputs = {
+            ("__VERIFIER_nondet_int", "int", 32, "int32_le"),
+            ("__VERIFIER_nondet_uint", "unsigned int", 32, "uint32_le"),
+            ("__VERIFIER_nondet_uchar", "unsigned char", 8, "uint8_le"),
+            ("__VERIFIER_nondet_short", "short", 16, "int16_le"),
+            ("__VERIFIER_nondet_char", "char", 8, "int8_le"),
+        }
+        for item in inputs:
+            if not isinstance(item, dict) or (
+                item.get("symbol"), item.get("type"), item.get("width_bits"), item.get("encoding")
+            ) not in supported_inputs:
+                raise ValueError(f"unsupported Test-Comp input contract: {item!r}")
+        input_bytes = sum(int(item["width_bits"]) // 8 for item in inputs)
+        public_input_fields = [
+            {"index": index, "width_bits": int(item["width_bits"]),
+             "encoding": str(item["encoding"])}
+            for index, item in enumerate(inputs)
+        ]
     optimization = str(task_info.get("optimization", "O0"))
     if optimization == "O2":
-        build_flags = TESTCOMP_O2_BUILD_FLAGS
+        build_flags = list(TESTCOMP_O2_BUILD_FLAGS)
     elif optimization == "O0":
-        build_flags = TESTCOMP_BUILD_FLAGS
+        build_flags = list(TESTCOMP_BUILD_FLAGS)
     else:
         raise ValueError(f"unsupported optimization level: {optimization!r}")
-    _run(["gcc", *build_flags, str(adapted_source), str(TESTCOMP_ADAPTER),
-          "-o", str(private_elf)])
+    use_ext_adapter = task_info.get("adapter") == "ext"
+    adapter_path = TESTCOMP_EXT_ADAPTER if use_ext_adapter else TESTCOMP_ADAPTER
+    extra_link: list[str] = []
+    if use_ext_adapter:
+        build_flags.extend(["-Wno-incompatible-pointer-types", "-Wno-builtin-declaration-mismatch"])
+        extra_link.append("-lm")
+    _run(["gcc", *build_flags, str(adapted_source), str(adapter_path),
+          *extra_link, "-o", str(private_elf)])
     symbols = _run(["nm", "-n", str(private_elf)])
     target_names = ("reach_error", "aci_target_hit", "aci_target_miss") if task_info.get("symbolic_probe") == "assert_labels" else ("reach_error",)
     addresses = _target_addresses(symbols, target_names)
@@ -261,8 +284,10 @@ def build_testcomp_task(work_dir: Path, task_info: dict[str, object], *,
     _run(["strip", "--strip-all", str(public_elf)])
     manifest = _make_public_task(public_dir, task_id=task_id,
                                  address=addresses["reach_error"],
-                                 input_encoding="typed_little_endian_sequence", input_bytes=input_bytes,
-                                 input_fields=public_input_fields)
+                                 input_encoding=None if schema_free else "typed_little_endian_sequence",
+                                 input_bytes=input_bytes,
+                                 input_fields=public_input_fields,
+                                 schema_free=schema_free)
     witness = bytes.fromhex(str(task_info["trusted_witness_hex"]))
     private_manifest = {
         "private_id": private_id,
@@ -294,7 +319,7 @@ def build_testcomp_task(work_dir: Path, task_info: dict[str, object], *,
             "optimization": optimization,
             "pie": False,
             "abi": "System V AMD64 LP64",
-            "adapter_sha256": _sha256(TESTCOMP_ADAPTER),
+            "adapter_sha256": _sha256(adapter_path),
             "source_sha256": _sha256(source),
         },
         "public_binary_sha256": manifest["binary_sha256"],
@@ -520,7 +545,9 @@ def main(argv: list[str] | None = None) -> int:
     testcomp_parser.add_argument("--work-dir", type=Path, required=True)
     hard_parser = commands.add_parser("build-hard")
     hard_parser.add_argument("--work-dir", type=Path, required=True)
-    hard_parser.add_argument("--task-id", help="build a single task_id from hard_catalog.json")
+    hard_parser.add_argument("--task-id", help="build a single task_id from the selected catalog")
+    hard_parser.add_argument("--catalog", default="hard",
+                             help="catalog preset ('hard' or 'realworld') or path to catalog JSON")
     live_parser = commands.add_parser("dynamiq-smoke")
     live_parser.add_argument("--work-dir", type=Path, required=True)
     live_parser.add_argument("--qemu-user", help="instrumented symfit QEMU user binary")
@@ -610,7 +637,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "demo-testcomp":
         return demo_testcomp(args.work_dir)
     if args.command == "build-hard":
-        catalog = json.loads(HARD_TESTCOMP_CATALOG.read_text())
+        if args.catalog == "hard":
+            cat_path = HARD_TESTCOMP_CATALOG
+        elif args.catalog == "realworld":
+            cat_path = REALWORLD_HARD_CATALOG
+        else:
+            cat_path = Path(args.catalog)
+        catalog = json.loads(cat_path.read_text())
         selected = [
             task for task in catalog["tasks"]
             if args.task_id is None or task["task_id"] == args.task_id
@@ -621,7 +654,10 @@ def main(argv: list[str] | None = None) -> int:
         for task_info in selected:
             public_dir = build_testcomp_task(args.work_dir, task_info, catalog=catalog)
             zero_file = args.work_dir / "private" / str(task_info["private_id"]) / "zero_control.bin"
-            zero_bytes = sum(int(item["width_bits"]) // 8 for item in task_info["nondeterministic_inputs"])
+            if task_info.get("schema_free"):
+                zero_bytes = max(256, len(bytes.fromhex(str(task_info["trusted_witness_hex"]))))
+            else:
+                zero_bytes = sum(int(item["width_bits"]) // 8 for item in task_info["nondeterministic_inputs"])
             zero_file.write_bytes(b"\x00" * zero_bytes)
             neg = grade(public_dir, zero_file)
             if neg.get("success"):

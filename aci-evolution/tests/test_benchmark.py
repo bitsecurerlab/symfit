@@ -155,6 +155,33 @@ class BenchmarkSmokeTest(unittest.TestCase):
                     self.assertNotIn(Path(task["source_path"]).name, public_strings)
                     self.assertNotIn("testcomp26", public_strings)
 
+    def test_realworld_hard_catalog_builds_schema_free_o2_and_rejects_zero_control(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aci-rw-hard-test-") as temporary:
+            root = Path(temporary)
+            catalog_path = Path(__file__).resolve().parents[1] / "benchmark" / "realworld_hard_catalog.json"
+            catalog = json.loads(catalog_path.read_text())
+            self.assertEqual(len(catalog["tasks"]), 12)
+            self.assertEqual(len({task["task_id"] for task in catalog["tasks"]}), 12)
+            self.assertEqual(len({task["source_family"] for task in catalog["tasks"]}), 6)
+            for task in catalog["tasks"]:
+                with self.subTest(task=task["task_id"]):
+                    public = build_testcomp_task(root, task, catalog=catalog)
+                    manifest = json.loads((public / "task.json").read_text())
+                    self.assertIsNone(manifest["input"]["exact_bytes"])
+                    self.assertNotIn("fields", manifest["input"])
+                    self.assertNotIn("encoding", manifest["input"])
+                    private = root / "private" / task["private_id"]
+                    reference = json.loads((private / "reference.json").read_text())
+                    self.assertEqual(reference["build"]["optimization"], "O2")
+                    self.assertTrue(grade(public, private / "witness.bin")["success"])
+                    zero_file = private / "zero.bin"
+                    zero_file.write_bytes(b"\x00" * 512)
+                    self.assertFalse(grade(public, zero_file)["success"])
+                    public_strings = subprocess.run(["strings", str(public / "target.elf")], check=True,
+                                                    capture_output=True, text=True).stdout
+                    self.assertNotIn(Path(task["source_path"]).name, public_strings)
+                    self.assertNotIn("testcomp26", public_strings)
+
 
 if __name__ == "__main__":
     unittest.main()

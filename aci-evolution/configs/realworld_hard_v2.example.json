@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "harness": "agy",
+  "model": "gemini-4-neon-medium",
+  "outer_sandbox": {
+    "kind": "agy_sandbox"
+  },
+  "qemu_user_path": "../../build/symfit/x86_64-linux-user/symfit-x86_64",
+  "benchmark_catalog": "../benchmark/realworld_hard_catalog.json",
+  "artifacts_dir": "/home/heng/aci-runs/realworld-hard-v2-gen5",
+  "baseline_interface": "../interface/evolved-gen4",
+  "max_generations": 1,
+  "max_invocations": 40,
+  "final_max_invocations": 16,
+  "time_limit_s": 300,
+  "token_budget": null,
+  "repeats": 1,
+  "final_repeats": 1,
+  "max_workers": 4,
+  "splits": {
+    "evolution": [
+      {"task_id": "rw_0001", "family": "c/coreutils-v9.5/seq", "public_task": "/home/heng/aci-benchmark-realworld-12/public/rw_0001"},
+      {"task_id": "rw_0002", "family": "c/coreutils-v9.5/seq", "public_task": "/home/heng/aci-benchmark-realworld-12/public/rw_0002"},
+      {"task_id": "rw_0003", "family": "c/eca-rers2012", "public_task": "/home/heng/aci-benchmark-realworld-12/public/rw_0003"},
+      {"task_id": "rw_0004", "family": "c/eca-rers2012", "public_task": "/home/heng/aci-benchmark-realworld-12/public/rw_0004"}
+    ],
+    "development_validation": [
+      {"task_id": "rw_0005", "family": "c/coreutils-v9.5/relpath", "public_task": "/home/heng/aci-benchmark-realworld-12/public/rw_0005"},
+      {"task_id": "rw_0006", "family": "c/coreutils-v9.5/relpath", "public_task": "/home/heng/aci-benchmark-realworld-12/public/rw_0006"},
+      {"task_id": "rw_0007", "family": "c/aws-c-common/array_list", "public_task": "/home/heng/aci-benchmark-realworld-12/public/rw_0007"},
+      {"task_id": "rw_0008", "family": "c/aws-c-common/array_list", "public_task": "/home/heng/aci-benchmark-realworld-12/public/rw_0008"}
+    ],
+    "final_holdout": [
+      {"task_id": "rw_0009", "family": "c/coreutils-v9.5/getlimits", "public_task": "/home/heng/aci-benchmark-realworld-12/public/rw_0009"},
+      {"task_id": "rw_0010", "family": "c/coreutils-v9.5/getlimits", "public_task": "/home/heng/aci-benchmark-realworld-12/public/rw_0010"},
+      {"task_id": "rw_0011", "family": "c/aws-c-common/byte_buf", "public_task": "/home/heng/aci-benchmark-realworld-12/public/rw_0011"},
+      {"task_id": "rw_0012", "family": "c/aws-c-common/byte_buf", "public_task": "/home/heng/aci-benchmark-realworld-12/public/rw_0012"}
+    ]
+  }
+}
