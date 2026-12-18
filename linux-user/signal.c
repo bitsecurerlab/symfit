@@ -22,6 +22,7 @@
 #include <sys/resource.h>
 
 #include "qemu.h"
+#include "ia-rpc.h"
 #include "trace.h"
 #include "signal-common.h"
 
@@ -889,11 +890,29 @@ static void handle_pending_signal(CPUArchState *cpu_env, int sig,
                    sig != TARGET_SIGURG &&
                    sig != TARGET_SIGWINCH &&
                    sig != TARGET_SIGCONT) {
+            uint64_t fault_addr = 0;
+            if (sig == TARGET_SIGSEGV || sig == TARGET_SIGBUS ||
+                sig == TARGET_SIGILL || sig == TARGET_SIGFPE ||
+                sig == TARGET_SIGTRAP) {
+                fault_addr = (uint64_t)(uintptr_t)k->info._sifields._sigfault._addr;
+            }
+            if (ia_rpc_pause_on_signal(sig, k->info.si_code, fault_addr)) {
+                return;
+            }
             dump_core_and_abort(sig);
         }
     } else if (handler == TARGET_SIG_IGN) {
         /* ignore sig */
     } else if (handler == TARGET_SIG_ERR) {
+        uint64_t fault_addr = 0;
+        if (sig == TARGET_SIGSEGV || sig == TARGET_SIGBUS ||
+            sig == TARGET_SIGILL || sig == TARGET_SIGFPE ||
+            sig == TARGET_SIGTRAP) {
+            fault_addr = (uint64_t)(uintptr_t)k->info._sifields._sigfault._addr;
+        }
+        if (ia_rpc_pause_on_signal(sig, k->info.si_code, fault_addr)) {
+            return;
+        }
         dump_core_and_abort(sig);
     } else {
         /* compute the blocked signals during the handler execution */

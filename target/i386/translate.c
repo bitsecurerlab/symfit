@@ -936,6 +936,29 @@ static CCPrepare gen_prepare_cc(DisasContext *s, int b, TCGv reg)
         }
         break;
 
+    case CC_OP_LOGICB ... CC_OP_LOGICQ:
+        /* Logic ops (test/and/or/xor) always clear OF and CF. Keep relational
+         * conditions in TCG instead of calling cc_compute_all so symbolic
+         * labels propagate through test+jcc/setcc. */
+        size = s->cc_op - CC_OP_LOGICB;
+        switch (jcc_op) {
+        case JCC_BE:
+            t0 = gen_ext_tl(reg, cpu_cc_dst, size, false);
+            cc = (CCPrepare) { .cond = TCG_COND_EQ, .reg = t0, .mask = -1 };
+            break;
+        case JCC_L:
+            t0 = gen_ext_tl(reg, cpu_cc_dst, size, true);
+            cc = (CCPrepare) { .cond = TCG_COND_LT, .reg = t0, .mask = -1 };
+            break;
+        case JCC_LE:
+            t0 = gen_ext_tl(reg, cpu_cc_dst, size, true);
+            cc = (CCPrepare) { .cond = TCG_COND_LE, .reg = t0, .mask = -1 };
+            break;
+        default:
+            goto slow_jcc;
+        }
+        break;
+
     default:
     slow_jcc:
         /* This actually generates good code for JC, JZ and JS.  */
