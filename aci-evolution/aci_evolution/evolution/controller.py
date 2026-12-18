@@ -229,7 +229,7 @@ def run_evolution(config_path: Path, *, repo_root: Path,
                 workspace=opt_workspace,
                 artifacts_dir=artifacts / "proposal-runs",
                 model=config["model"], run_id=proposal_run_id,
-                parent_interface_hash=incumbent_hash, time_limit_s=limit)
+                parent_interface_hash=incumbent_hash, time_limit_s=max(limit, 600))
         if proposal_record.get("status") != "completed":
             decision = {"decision": "reject", "reason": "candidate proposal did not complete"}
             _record_generation(state, state_path, generation, incumbent, incumbent_hash,

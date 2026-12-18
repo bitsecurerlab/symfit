@@ -208,8 +208,12 @@ class AgyHarness:
         if final_message.is_file():
             artifact_paths.append(final_message)
         if proc is not None and proc.returncode not in (0, None) and status == "completed":
-            status = "agent_error"
-            error = f"Agy exited with status {proc.returncode}"
+            if proc.returncode == 3 and (time.monotonic() - started) >= max(1, spec.time_limit_s - 5):
+                status = "timeout"
+                error = f"Agy timed out after {spec.time_limit_s} seconds"
+            else:
+                status = "agent_error"
+                error = f"Agy exited with status {proc.returncode}"
         if status == "completed" and not answer.is_file():
             status = "missing_artifact"
             error = "analysis agent did not write answer/input.bin"
@@ -380,8 +384,12 @@ class AgyProposalHarness:
         if final_response:
             final_message.write_text(final_response[-1].strip() + "\n", encoding="utf-8")
         if proc is not None and proc.returncode not in (0, None) and status == "completed":
-            status = "agent_error"
-            error = f"Agy exited with status {proc.returncode}"
+            if proc.returncode == 3 and (time.monotonic() - started) >= max(1, time_limit_s - 5):
+                status = "timeout"
+                error = f"optimizer Agy timed out after {time_limit_s} seconds"
+            else:
+                status = "agent_error"
+                error = f"Agy exited with status {proc.returncode}"
         protected_after = _workspace_manifest(workspace)
         before_outside = {k: v for k, v in protected_before.items() if not k.startswith("candidate/")}
         after_outside = {k: v for k, v in protected_after.items() if not k.startswith("candidate/")}
