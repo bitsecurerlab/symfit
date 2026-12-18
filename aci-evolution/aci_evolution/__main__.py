@@ -315,18 +315,29 @@ def grade(public_dir: Path, submission: Path, *, gdb: str = "gdb",
     manifest = json.loads((public_dir / "task.json").read_text())
     binary = public_dir / manifest["binary"]
     max_bytes = int(manifest["input"]["max_bytes"])
-    exact_bytes = int(manifest["input"].get("exact_bytes", max_bytes))
+    raw_exact = manifest["input"].get("exact_bytes", max_bytes)
+    exact_bytes = None if raw_exact is None else int(raw_exact)
     try:
-        if not submission.is_file() or submission.stat().st_size != exact_bytes:
+        if not submission.is_file():
+            return {"status": "invalid_submission", "success": False,
+                    "reason": "submission artifact could not be read"}
+        size = submission.stat().st_size
+        if exact_bytes is not None and size != exact_bytes:
             return {"status": "invalid_submission", "success": False,
                     "reason": f"submission must contain exactly {exact_bytes} bytes"}
+        if exact_bytes is None and (size < 1 or size > max_bytes):
+            return {"status": "invalid_submission", "success": False,
+                    "reason": f"submission must contain between 1 and {max_bytes} bytes"}
         raw = submission.read_bytes()
     except OSError:
         return {"status": "invalid_submission", "success": False,
                 "reason": "submission artifact could not be read"}
-    if len(raw) != exact_bytes or len(raw) > max_bytes:
+    if exact_bytes is not None and (len(raw) != exact_bytes or len(raw) > max_bytes):
         return {"status": "invalid_submission", "success": False,
                 "reason": f"submission must contain exactly {exact_bytes} bytes"}
+    if exact_bytes is None and (len(raw) < 1 or len(raw) > max_bytes):
+        return {"status": "invalid_submission", "success": False,
+                "reason": f"submission must contain between 1 and {max_bytes} bytes"}
     if _sha256(binary) != manifest["binary_sha256"]:
         return {"status": "infrastructure_error", "success": False,
                 "reason": "public binary hash mismatch"}

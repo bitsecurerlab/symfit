@@ -115,6 +115,21 @@ class BenchmarkSmokeTest(unittest.TestCase):
             result = grade(public, answer, gdb=str(slow_gdb), timeout_s=0.05)
             self.assertEqual(result["status"], "timeout")
 
+    def test_grade_accepts_variable_length_input_when_exact_bytes_is_null(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aci-varlen-test-") as temporary:
+            root = Path(temporary)
+            public = build(root)
+            manifest_path = public / "task.json"
+            manifest = json.loads(manifest_path.read_text())
+            manifest["input"] = {"channel": "stdin", "exact_bytes": None, "max_bytes": 65536}
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+            answer = root / "answer.bin"
+            answer.write_bytes(struct.pack("<I", 0x51A7C0DE) + b"\x00\x00")
+            self.assertTrue(grade(public, answer)["success"])
+            empty = root / "empty.bin"
+            empty.write_bytes(b"")
+            self.assertEqual(grade(public, empty)["status"], "invalid_submission")
+
     def test_hard_testcomp_catalog_builds_o2_and_rejects_zero_control(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aci-hard-test-") as temporary:
             root = Path(temporary)
