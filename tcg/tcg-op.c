@@ -1149,43 +1149,25 @@ void tcg_gen_movcond_i32(TCGCond cond, TCGv_i32 ret, TCGv_i32 c1,
         tcg_gen_mov_i32(ret, v1);
     } else if (cond == TCG_COND_NEVER) {
         tcg_gen_mov_i32(ret, v2);
-    } else if (TCG_TARGET_HAS_movcond_i32) {
-        if (second_ccache_flag) {
-        /* Generate a setcond for effects in the symbolic backend */
-        TCGv_i32 cond_result_temp = tcg_temp_new_i32();
-        tcg_gen_setcond_i32(cond, cond_result_temp, c1, c2);
-        tcg_temp_free_i32(cond_result_temp);
-
-        /* Perform a movcond on the symbolic expressions, using the same
-         * condition (but extended to 64 bits) */
-        TCGv_i64 c1_tmp = tcg_temp_new_i64();
-        TCGv_i64 c2_tmp = tcg_temp_new_i64();
-        tcg_gen_op2(INDEX_op_extu_i32_i64,
-                    tcgv_i64_arg(c1_tmp), tcgv_i32_arg(c1));
-        tcg_gen_op2(INDEX_op_extu_i32_i64,
-                    tcgv_i64_arg(c2_tmp), tcgv_i32_arg(c2));
-        
-        tcg_gen_op6i_i64(INDEX_op_movcond_i64,
-                         tcgv_i32_expr_num(ret),
-                         c1_tmp, c2_tmp,
-                         tcgv_i32_expr_num(v1),
-                         tcgv_i32_expr_num(v2),
-                         cond);
-        tcg_temp_free_i64(c1_tmp);
-        tcg_temp_free_i64(c2_tmp);
-        }
-
+    } else if (TCG_TARGET_HAS_movcond_i32 && !second_ccache_flag) {
         tcg_gen_op6i_i32(INDEX_op_movcond_i32, ret, c1, c2, v1, v2, cond);
     } else {
+        /* In symbolic mode (second_ccache_flag), lower movcond into a
+         * branchless bitwise select using fresh temps so SymSan builds an
+         * exact symbolic ITE expression rather than concretizing the
+         * condition (and avoids ret/v2 aliasing with SYM_HELPER_BINARY). */
         TCGv_i32 t0 = tcg_temp_new_i32();
         TCGv_i32 t1 = tcg_temp_new_i32();
+        TCGv_i32 t2 = tcg_temp_new_i32();
         tcg_gen_setcond_i32(cond, t0, c1, c2);
         tcg_gen_neg_i32(t0, t0);
         tcg_gen_and_i32(t1, v1, t0);
-        tcg_gen_andc_i32(ret, v2, t0);
-        tcg_gen_or_i32(ret, ret, t1);
+        tcg_gen_not_i32(t0, t0);
+        tcg_gen_and_i32(t2, v2, t0);
+        tcg_gen_or_i32(ret, t2, t1);
         tcg_temp_free_i32(t0);
         tcg_temp_free_i32(t1);
+        tcg_temp_free_i32(t2);
     }
 }
 
@@ -3033,31 +3015,25 @@ void tcg_gen_movcond_i64(TCGCond cond, TCGv_i64 ret, TCGv_i64 c1,
         }
         tcg_temp_free_i32(t0);
         tcg_temp_free_i32(t1);
-    } else if (TCG_TARGET_HAS_movcond_i64) {
-        if(second_ccache_flag) {
-            /* Generate a setcond for effects in the symbolic backend */
-            TCGv_i64 cond_result_temp = tcg_temp_new_i64();
-            tcg_gen_setcond_i64(cond, cond_result_temp, c1, c2);
-            tcg_temp_free_i64(cond_result_temp);
-            //zx012 not defined as gen_helper_sym*
-            tcg_gen_op6i_i64(INDEX_op_movcond_i64,
-                            tcgv_i64_expr_num(ret),
-                            c1, c2,
-                            tcgv_i64_expr_num(v1),
-                            tcgv_i64_expr_num(v2),
-                            cond);
-        }
+    } else if (TCG_TARGET_HAS_movcond_i64 && !second_ccache_flag) {
         tcg_gen_op6i_i64(INDEX_op_movcond_i64, ret, c1, c2, v1, v2, cond);
     } else {
+        /* In symbolic mode (second_ccache_flag), lower movcond into a
+         * branchless bitwise select using fresh temps so SymSan builds an
+         * exact symbolic ITE expression rather than concretizing the
+         * condition (and avoids ret/v2 aliasing with SYM_HELPER_BINARY). */
         TCGv_i64 t0 = tcg_temp_new_i64();
         TCGv_i64 t1 = tcg_temp_new_i64();
+        TCGv_i64 t2 = tcg_temp_new_i64();
         tcg_gen_setcond_i64(cond, t0, c1, c2);
         tcg_gen_neg_i64(t0, t0);
         tcg_gen_and_i64(t1, v1, t0);
-        tcg_gen_andc_i64(ret, v2, t0);
-        tcg_gen_or_i64(ret, ret, t1);
+        tcg_gen_not_i64(t0, t0);
+        tcg_gen_and_i64(t2, v2, t0);
+        tcg_gen_or_i64(ret, t2, t1);
         tcg_temp_free_i64(t0);
         tcg_temp_free_i64(t1);
+        tcg_temp_free_i64(t2);
     }
 }
 
