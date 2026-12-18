@@ -68,6 +68,20 @@ class OptimizerPreparationTest(unittest.TestCase):
             }))
             (run_dir / "dynamiq.jsonl").write_text("\n".join([
                 json.dumps({
+                    "layer": "dynamiq",
+                    "operation": "recent_path_constraints",
+                    "result_status": "ok",
+                    "result_summary": {
+                        "result": {
+                            "constraints": [
+                                {"label": "0x10", "pc": "0x4000901234", "expression": "true"},
+                                {"label": "0x20", "pc": "0x401200", "expression": "input(0) == 1"},
+                                {"label": "0x20", "pc": "0x401240", "expression": "input(0) == 1"},
+                            ]
+                        }
+                    },
+                }),
+                json.dumps({
                     "layer": "aci_extension",
                     "operation": "aci_concolic_search",
                     "result_status": "ok",
@@ -76,7 +90,7 @@ class OptimizerPreparationTest(unittest.TestCase):
                         "reached": False,
                         "stop_reason": "max_iterations",
                         "best_input_hex": "deadbeef",
-                        "stats": {"iterations": 40, "solves": 80, "unsat_solves": 2, "max_constraint_depth": 64},
+                        "stats": {"iterations": 40, "solves": 80, "unsat_solves": 60, "unique_edges": 15, "max_constraint_depth": 64},
                     },
                 }),
                 json.dumps({
@@ -109,16 +123,26 @@ class OptimizerPreparationTest(unittest.TestCase):
                     "reached_count": 1,
                     "total_iterations": 40,
                     "total_solves": 80,
-                    "total_unsat_solves": 2,
+                    "total_unsat_solves": 60,
                     "max_constraint_depth_observed": 64,
                     "saturated_depth_calls": 1,
                 },
+            })
+            self.assertEqual(result["constraint_diagnostics"], {
+                "duplicate_label_in_trace_constraints": 1,
+                "high_unsat_extension_calls": 1,
+                "low_edge_yield_extension_calls": 1,
+                "shared_lib_pc_constraints": 1,
+                "tautology_constraints": 1,
+                "total_constraints_inspected": 3,
             })
             self.assertEqual(result["cases"][0]["llm_error_steps"], 2)
             self.assertEqual(result["cases"][0]["max_extension_arg_chars"], 200)
             self.assertEqual(result["summary"]["total_llm_error_steps"], 2)
             self.assertEqual(result["summary"]["cases_with_large_extension_args"], 1)
             rendered = output.read_text()
+            self.assertNotIn("0x4000901234", rendered)
+            self.assertNotIn("input(0) == 1", rendered)
             self.assertNotIn("deadbeef", rendered)
             self.assertNotIn("abababab", rendered)
             self.assertNotIn("unsafe param", rendered)

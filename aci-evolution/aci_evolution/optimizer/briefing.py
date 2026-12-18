@@ -20,6 +20,14 @@ def summarize_trajectories(run_dirs: Sequence[Path], output_path: Path) -> dict[
     ext_outcomes: Counter[tuple[str, str, str]] = Counter()
     ext_stats: dict[str, dict[str, int]] = {}
     large_args: dict[tuple[str, str], list[int]] = {}
+    constraint_diag: dict[str, int] = {
+        "total_constraints_inspected": 0,
+        "shared_lib_pc_constraints": 0,
+        "tautology_constraints": 0,
+        "duplicate_label_in_trace_constraints": 0,
+        "high_unsat_extension_calls": 0,
+        "low_edge_yield_extension_calls": 0,
+    }
     cases: list[dict[str, Any]] = []
     examples: list[dict[str, Any]] = []
 
@@ -39,6 +47,32 @@ def summarize_trajectories(run_dirs: Sequence[Path], output_path: Path) -> dict[
         error_counts.update(str(event.get("error_type") or "unknown") for event in errors)
         max_ext_arg_chars = 0
         for event in events:
+            if event.get("operation") == "recent_path_constraints":
+                rs = event.get("result_summary") if isinstance(event.get("result_summary"), dict) else {}
+                res = rs.get("result") if isinstance(rs.get("result"), dict) else {}
+                cons = res.get("constraints")
+                if isinstance(cons, list):
+                    seen_labels: set[str] = set()
+                    for item in cons:
+                        if not isinstance(item, dict):
+                            continue
+                        constraint_diag["total_constraints_inspected"] += 1
+                        expr = item.get("expression")
+                        if isinstance(expr, str) and expr.strip() in {"true", "false"}:
+                            constraint_diag["tautology_constraints"] += 1
+                        pc_raw = item.get("pc")
+                        if isinstance(pc_raw, str):
+                            try:
+                                if int(pc_raw, 0) >= 0x4000000000:
+                                    constraint_diag["shared_lib_pc_constraints"] += 1
+                            except ValueError:
+                                pass
+                        lbl = item.get("label")
+                        if isinstance(lbl, str) and lbl:
+                            if lbl in seen_labels:
+                                constraint_diag["duplicate_label_in_trace_constraints"] += 1
+                            else:
+                                seen_labels.add(lbl)
             if event.get("layer") == "aci_extension":
                 op_name = str(event.get("operation") or "aci_unknown")[:48]
                 rs = event.get("result_summary") if isinstance(event.get("result_summary"), dict) else {}
@@ -67,6 +101,15 @@ def summarize_trajectories(run_dirs: Sequence[Path], output_path: Path) -> dict[
                     agg["total_solves"] += stats_obj["solves"]
                 if isinstance(stats_obj.get("unsat_solves"), int):
                     agg["total_unsat_solves"] += stats_obj["unsat_solves"]
+                if (isinstance(stats_obj.get("solves"), int) and stats_obj["solves"] >= 20
+                        and isinstance(stats_obj.get("unsat_solves"), int)
+                        and stats_obj["unsat_solves"] * 10 >= stats_obj["solves"] * 7):
+                    constraint_diag["high_unsat_extension_calls"] += 1
+                if (reached is False and isinstance(stats_obj.get("iterations"), int)
+                        and stats_obj["iterations"] >= 20
+                        and isinstance(stats_obj.get("unique_edges"), int)
+                        and stats_obj["unique_edges"] < stats_obj["iterations"]):
+                    constraint_diag["low_edge_yield_extension_calls"] += 1
                 obs_depth = stats_obj.get("max_constraint_depth")
                 if not isinstance(obs_depth, int):
                     obs_depth = rs.get("best_constraint_depth") if isinstance(rs.get("best_constraint_depth"), int) else 0
@@ -152,6 +195,7 @@ def summarize_trajectories(run_dirs: Sequence[Path], output_path: Path) -> dict[
             for (op, reached, reason), count in sorted(ext_outcomes.items(), key=lambda item: (-item[1], item[0]))[:20]
         ],
         "extension_stats": dict(sorted(ext_stats.items())),
+        "constraint_diagnostics": dict(sorted(constraint_diag.items())),
         "large_arg_parameters": [
             {"operation": op, "parameter": param, "count": stats[0], "max_chars": stats[1]}
             for (op, param), stats in sorted(large_args.items(), key=lambda item: (-item[1][1], -item[1][0], item[0]))[:20]

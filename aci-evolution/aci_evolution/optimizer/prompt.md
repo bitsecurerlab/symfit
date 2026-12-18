@@ -18,16 +18,19 @@ effective versus when another approach may fit better) — do not force blind to
 calls when a quick inspection helps choose better parameters or strategy.
 
 Also inspect tool-call ergonomics and search progress in `development-briefing.json`
-(`extension_outcomes`, `extension_stats`, `large_arg_parameters`, `llm_error_steps`,
-`max_extension_arg_chars`, `zero_api_call_timeouts`). Avoid forcing the LLM to
-synthesize large literal hex/byte buffers in tool arguments (which wastes
-tokens, invites byte-count mistakes, and can stall model generation) when
-compact declarative parameters (such as exact byte length, fill byte / binary
-zero default, or concise seed options) can express the same seed cleanly. When
-`extension_outcomes` and `extension_stats` show search stopping at `max_solves`
-or `max_iterations` with `saturated_depth_calls > 0` (constraint depth hitting
-`constraint_limit`), improve frontier prioritization and branching so search
-keeps making forward progress even when the newest-constraint window saturates.
+(`extension_outcomes`, `extension_stats`, `constraint_diagnostics`, `large_arg_parameters`,
+`llm_error_steps`, `max_extension_arg_chars`, `zero_api_call_timeouts`). Avoid forcing the
+LLM to synthesize large literal hex/byte buffers in tool arguments (which wastes tokens,
+invites byte-count mistakes, and can stall model generation) when compact declarative
+parameters (such as exact byte length, fill byte / binary zero default, or concise seed
+options) can express the same seed cleanly. When `extension_outcomes`, `extension_stats`,
+and `constraint_diagnostics` show search stopping at `max_solves` or `max_iterations`,
+high UNSAT rates, shared-library (`libc`/`malloc`) or tautology constraint pollution,
+duplicate-label constraints within a trace, low edge yield, or `saturated_depth_calls > 0`
+(constraint depth hitting `constraint_limit`), improve constraint filtering, solve
+deduplication, frontier prioritization/diversity (so search does not get trapped inside one
+deep non-target loop), and branching so search makes steady forward progress across diverse
+real-world binaries.
 
 State a general hypothesis for unseen programs and implement a clean, focused
 change in `candidate/`. Preserve the base Dynamiq MCP tools and existing
