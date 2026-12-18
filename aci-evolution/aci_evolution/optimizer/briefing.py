@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from pathlib import Path
 from typing import Any, Sequence
@@ -8,6 +9,7 @@ from typing import Any, Sequence
 
 MAX_INPUT_LOG_BYTES = 32 * 1024 * 1024
 MAX_BRIEFING_BYTES = 32 * 1024
+_SAFE_TOKEN = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
 
 
 def summarize_trajectories(run_dirs: Sequence[Path], output_path: Path) -> dict[str, Any]:
@@ -15,6 +17,7 @@ def summarize_trajectories(run_dirs: Sequence[Path], output_path: Path) -> dict[
     operation_counts: Counter[str] = Counter()
     error_counts: Counter[str] = Counter()
     pairs: Counter[tuple[str, str]] = Counter()
+    ext_outcomes: Counter[tuple[str, str, str]] = Counter()
     cases: list[dict[str, Any]] = []
     examples: list[dict[str, Any]] = []
 
@@ -32,6 +35,15 @@ def summarize_trajectories(run_dirs: Sequence[Path], output_path: Path) -> dict[
         pairs.update(zip(operations, operations[1:]))
         errors = [event for event in events if event.get("result_status") == "error"]
         error_counts.update(str(event.get("error_type") or "unknown") for event in errors)
+        for event in events:
+            if event.get("layer") == "aci_extension":
+                op_name = str(event.get("operation") or "aci_unknown")[:48]
+                rs = event.get("result_summary") if isinstance(event.get("result_summary"), dict) else {}
+                reached = rs.get("reached")
+                reached_tok = "true" if reached is True else ("false" if reached is False else "none")
+                raw_stop = rs.get("stop_reason")
+                stop_tok = str(raw_stop) if isinstance(raw_stop, str) and _SAFE_TOKEN.match(raw_stop) else "none"
+                ext_outcomes[(op_name, reached_tok, stop_tok)] += 1
         shell_cmds, static_cmds = _harness_shell_counts(run_dir / "harness.jsonl")
         solve_calls = sum(1 for op in operations if op == "solve_path_constraint")
         constraint_calls = sum(1 for op in operations if op == "recent_path_constraints")
@@ -79,6 +91,10 @@ def summarize_trajectories(run_dirs: Sequence[Path], output_path: Path) -> dict[
         "frequent_operation_pairs": [
             {"operations": list(pair), "count": count}
             for pair, count in sorted(pairs.items(), key=lambda item: (-item[1], item[0]))[:20]
+        ],
+        "extension_outcomes": [
+            {"operation": op, "reached": reached, "stop_reason": reason, "count": count}
+            for (op, reached, reason), count in sorted(ext_outcomes.items(), key=lambda item: (-item[1], item[0]))[:20]
         ],
         "error_examples": examples[:20],
         "data_policy": "No answer bytes, binary contents, task source, private task IDs, or raw tool arguments included.",

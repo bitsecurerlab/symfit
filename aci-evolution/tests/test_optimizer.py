@@ -54,6 +54,49 @@ class OptimizerPreparationTest(unittest.TestCase):
             self.assertNotIn("/private/path", rendered)
             self.assertNotIn("PRIVATE_CONDITION", rendered)
 
+    def test_briefing_summarizes_extension_outcomes_without_leaking_values(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aci-briefing-ext-test-") as temporary:
+            root = Path(temporary)
+            run_dir = root / "run-1"
+            run_dir.mkdir()
+            (run_dir / "run-result.json").write_text(json.dumps({
+                "status": "completed", "wall_time_s": 8.0,
+                "input_tokens": 200, "output_tokens": 50,
+            }))
+            (run_dir / "evaluation.json").write_text(json.dumps({
+                "grade": {"status": "wrong_input", "success": False},
+            }))
+            (run_dir / "dynamiq.jsonl").write_text("\n".join([
+                json.dumps({
+                    "layer": "aci_extension",
+                    "operation": "aci_concolic_search",
+                    "result_status": "ok",
+                    "result_summary": {
+                        "reached": False,
+                        "stop_reason": "max_iterations",
+                        "best_input_hex": "deadbeef",
+                    },
+                }),
+                json.dumps({
+                    "layer": "aci_extension",
+                    "operation": "aci_concolic_search",
+                    "result_status": "ok",
+                    "result_summary": {
+                        "reached": True,
+                        "stop_reason": "unsafe secret value with spaces",
+                    },
+                }),
+            ]) + "\n")
+            output = root / "briefing.json"
+            result = summarize_trajectories([run_dir], output)
+            self.assertEqual(result["extension_outcomes"], [
+                {"operation": "aci_concolic_search", "reached": "false", "stop_reason": "max_iterations", "count": 1},
+                {"operation": "aci_concolic_search", "reached": "true", "stop_reason": "none", "count": 1},
+            ])
+            rendered = output.read_text()
+            self.assertNotIn("deadbeef", rendered)
+            self.assertNotIn("unsafe secret value", rendered)
+
     def test_optimizer_workspace_contains_only_curated_inputs(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aci-opt-workspace-") as temporary:
             root = Path(temporary)
