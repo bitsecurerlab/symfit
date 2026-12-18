@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
@@ -12,6 +13,20 @@ from typing import Any
 
 _REDACT_KEYS = ("password", "secret", "token", "credential", "api_key", "authorization")
 _LOG = logging.getLogger(__name__)
+_PARENT_CALL_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar("dynamiq_parent_call_id", default=None)
+_UNSET: Any = object()
+
+
+def get_parent_call_id() -> str | None:
+    return _PARENT_CALL_ID.get()
+
+
+def set_parent_call_id(call_id: str | None) -> contextvars.Token[str | None]:
+    return _PARENT_CALL_ID.set(call_id)
+
+
+def reset_parent_call_id(token: contextvars.Token[str | None]) -> None:
+    _PARENT_CALL_ID.reset(token)
 
 
 def _safe(value: Any, *, key: str = "", depth: int = 0) -> Any:
@@ -62,13 +77,16 @@ class JSONLRecorder:
         self._fd = os.open(self.path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
 
     def emit(self, operation: str, args: tuple[Any, ...], kwargs: dict[str, Any],
-             started: float, result: Any = None, error: BaseException | None = None) -> None:
+             started: float, result: Any = None, error: BaseException | None = None,
+             *, layer: str = "dynamiq", call_id: str | None = None,
+             parent_call_id: Any = _UNSET) -> None:
         with self._lock:
             self._seq += 1
             before = self._last_state
             after = result.get("state") if isinstance(result, dict) else None
             if isinstance(after, dict):
                 self._last_state = after.get("session_status", after.get("status"))
+            resolved_parent = _PARENT_CALL_ID.get() if parent_call_id is _UNSET else parent_call_id
             event = {
                 "schema_version": 1,
                 "run_id": self.run_id,
@@ -76,9 +94,9 @@ class JSONLRecorder:
                 "interface_hash": self.interface_hash,
                 "session_id": self.session_id,
                 "seq": self._seq,
-                "layer": "dynamiq",
-                "call_id": f"backend-{self.session_id}-{self._seq}",
-                "parent_call_id": None,
+                "layer": layer,
+                "call_id": call_id or f"backend-{self.session_id}-{self._seq}",
+                "parent_call_id": resolved_parent,
                 "operation": operation,
                 "args": _safe({"args": args, **kwargs}),
                 "state_before": before,

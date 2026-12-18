@@ -9,7 +9,7 @@ from typing import Any
 
 OPERATORS = {"compose", "abstract", "refine", "extract", "consolidate"}
 MAX_CANDIDATE_BYTES = 2 * 1024 * 1024
-_TASK_ID = re.compile(r"case_[0-9]{4,}")
+_TASK_ID = re.compile(r"(?:case|hard)_[0-9]{4,}")
 
 
 def validate_candidate(parent: Path, candidate: Path, *, expected_parent_hash: str,

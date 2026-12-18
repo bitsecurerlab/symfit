@@ -675,6 +675,68 @@ class RunnerSmokeTest(unittest.TestCase):
             self.assertIn('"input_tokens":100', events)
             self.assertTrue((artifacts / "agy-mock" / "final-message.json").is_file())
 
+    def test_batch_parallel_max_workers_preserves_order_and_top_level_api_counts(self) -> None:
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory(prefix="aci-parallel-batch-") as temporary:
+            root = Path(temporary)
+            public_task = self._public_task(root)
+            artifacts = root / "artifacts"
+            artifacts.mkdir()
+            active = 0
+            peak = 0
+            lock = threading.Lock()
+
+            class ConcurrentHarness:
+                def run(self, spec: RunSpec) -> RunResult:
+                    nonlocal active, peak
+                    with lock:
+                        active += 1
+                        peak = max(peak, active)
+                    try:
+                        time.sleep(0.05)
+                        run_dir = spec.artifacts_dir / spec.run_id
+                        run_dir.mkdir(parents=True, exist_ok=True)
+                        ans = spec.public_workspace / "answer" / "input.bin"
+                        ans.parent.mkdir(parents=True, exist_ok=True)
+                        ans.write_bytes(b"OK")
+                        hlog = run_dir / "harness.jsonl"
+                        hlog.write_text("{}\n")
+                        alog = run_dir / "dynamiq.jsonl"
+                        # 1 top-level aci_extension call + 2 nested child calls (one error)
+                        alog.write_text(
+                            json.dumps({"layer": "dynamiq", "parent_call_id": "aci-1", "operation": "start", "result_status": "ok"}) + "\n"
+                            + json.dumps({"layer": "dynamiq", "parent_call_id": "aci-1", "operation": "break_at_addresses", "result_status": "error"}) + "\n"
+                            + json.dumps({"layer": "aci_extension", "call_id": "aci-1", "parent_call_id": None, "operation": "aci_probe", "result_status": "ok"}) + "\n"
+                        )
+                        return RunResult(spec.run_id, "completed", [ans], hlog, alog, 0.05, 10, 5, None)
+                    finally:
+                        with lock:
+                            active -= 1
+
+            specs = []
+            for idx in range(3):
+                ws = root / f"ws-{idx}"
+                ws.mkdir()
+                specs.append(RunSpec("case_0001", "a" * 64, ws, artifacts, "fixed", f"run-{idx}"))
+            batch = run_batch(
+                specs,
+                harness=ConcurrentHarness(),
+                public_tasks={"case_0001": public_task},
+                grade=lambda _pub, _ans: {"status": "success", "success": True},
+                max_runs=3,
+                batch_path=artifacts / "batch.json",
+                max_workers=3,
+            )
+            self.assertGreaterEqual(peak, 2)
+            self.assertEqual(batch["max_workers"], 3)
+            self.assertEqual([r["run_id"] for r in batch["runs"]], ["run-0", "run-1", "run-2"])
+            for r in batch["runs"]:
+                self.assertEqual(r["api_call_count"], 1)
+                self.assertEqual(r["api_error_count"], 0)
+                self.assertTrue(r["dynamiq_used"])
+
 
 if __name__ == "__main__":
     unittest.main()

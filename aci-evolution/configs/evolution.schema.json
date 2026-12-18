@@ -49,6 +49,7 @@
     "reasoning_effort": {"type": ["string", "null"], "minLength": 1},
     "repeats": {"type": "integer", "minimum": 1},
     "final_repeats": {"type": "integer", "minimum": 1},
+    "max_workers": {"type": "integer", "minimum": 1, "maximum": 16},
     "splits": {
       "type": "object",
       "properties": {

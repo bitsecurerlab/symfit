@@ -49,7 +49,7 @@ def load_config(path: Path, *, benchmark_catalog: Path | None = None) -> tuple[d
     for key in ("qemu_user_path", "artifacts_dir"):
         if not isinstance(config.get(key), str) or not config[key]:
             raise ValueError(f"{key} must be configured")
-    for key in ("time_limit_s", "repeats", "final_repeats", "final_max_invocations"):
+    for key in ("time_limit_s", "repeats", "final_repeats", "final_max_invocations", "max_workers"):
         if key in config and (isinstance(config[key], bool) or not isinstance(config[key], int)
                               or config[key] < 1):
             raise ValueError(f"{key} must be a positive integer")
@@ -174,6 +174,7 @@ def run_evolution(config_path: Path, *, repo_root: Path,
     limit = int(config.get("time_limit_s", 900))
     token_budget = config.get("token_budget")
     reasoning_effort = config.get("reasoning_effort")
+    max_workers = int(config.get("max_workers", 1))
 
     while state["generation"] <= config["max_generations"]:
         generation = state["generation"]
@@ -198,7 +199,7 @@ def run_evolution(config_path: Path, *, repo_root: Path,
         evo_batch = run_batch(evolution_specs, harness=solver_harness,
                               public_tasks=evolution_public, grade=grade,
                               max_runs=len(evolution_specs), batch_path=evo_batch_path,
-                              resume=resume)
+                              resume=resume, max_workers=max_workers)
         state["phase"] = f"g{generation}:evolution-complete"
         _save_state(state_path, state)
 
@@ -274,11 +275,11 @@ def run_evolution(config_path: Path, *, repo_root: Path,
         incumbent_batch = run_batch(incumbent_specs, harness=solver_harness,
                                     public_tasks=incumbent_public, grade=grade,
                                     max_runs=len(incumbent_specs), batch_path=incumbent_batch_path,
-                                    resume=resume)
+                                    resume=resume, max_workers=max_workers)
         candidate_batch = run_batch(candidate_specs, harness=solver_harness,
                                     public_tasks=candidate_public, grade=grade,
                                     max_runs=len(candidate_specs), batch_path=candidate_batch_path,
-                                    resume=resume)
+                                    resume=resume, max_workers=max_workers)
         decision = decide_candidate(incumbent_batch, candidate_batch)
         decision_path = gen_root / "decision.json"
         decision_path.write_text(json.dumps(decision, indent=2) + "\n")
@@ -480,14 +481,15 @@ def run_final_evaluation(config_path: Path, state_path: Path, *, repo_root: Path
         )
     baseline_path = artifacts / "final-evaluation" / "baseline-batch.json"
     evolved_path = artifacts / "final-evaluation" / "evolved-batch.json"
+    max_workers = int(config.get("max_workers", 1))
     baseline_batch = run_batch(baseline_specs, harness=solver_harness,
                                public_tasks=baseline_public, grade=grade,
                                max_runs=len(baseline_specs), batch_path=baseline_path,
-                               resume=True)
+                               resume=True, max_workers=max_workers)
     evolved_batch = run_batch(evolved_specs, harness=solver_harness,
                               public_tasks=evolved_public, grade=grade,
                               max_runs=len(evolved_specs), batch_path=evolved_path,
-                              resume=True)
+                              resume=True, max_workers=max_workers)
     rows = _final_rows(baseline_batch, evolved_batch)
     report = {
         "schema_version": 1,

@@ -63,7 +63,7 @@ def prepare_public_workspace(task_dir: Path, destination: Path,
     interface_target.chmod(0o555)
     (destination / "README.md").write_text(
         "# Public binary task\n\n"
-        "Read `task.json` and the files under `docs/`. The target is available "
+        "Read `task.json`, `interface/README.md`, and the files under `docs/`. The target is available "
         "as `./target.elf`. Use the Dynamiq MCP tools or its Python API. Write "
         "exactly the raw input bytes to `answer/input.bin`. Only this answer "
         "directory is the submission area.\n"

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import json
+import concurrent.futures
 import hashlib
+import json
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -14,10 +15,12 @@ GradeFunction = Callable[[Path, Path], dict[str, Any]]
 def run_batch(specs: Sequence[RunSpec], *, harness: AgentHarness,
               public_tasks: dict[str, Path], grade: GradeFunction,
               max_runs: int, batch_path: Path,
-              resume: bool = False) -> dict[str, Any]:
-    """Run a bounded, sequential batch and independently grade available answers."""
+              resume: bool = False, max_workers: int = 1) -> dict[str, Any]:
+    """Run a bounded batch (sequential or parallel) and independently grade answers."""
     if max_runs < 1:
         raise ValueError("max_runs must be positive")
+    if max_workers < 1:
+        raise ValueError("max_workers must be positive")
     if len(specs) > max_runs:
         raise ValueError(f"batch has {len(specs)} runs; configured maximum is {max_runs}")
     run_ids = [spec.run_id for spec in specs]
@@ -27,8 +30,7 @@ def run_batch(specs: Sequence[RunSpec], *, harness: AgentHarness,
     if missing_tasks:
         raise ValueError(f"public task paths are missing for: {sorted(missing_tasks)}")
 
-    records: list[dict[str, Any]] = []
-    for spec in specs:
+    def _run_one(spec: RunSpec) -> dict[str, Any]:
         public_task = public_tasks[spec.task_id]
         binary_hash = _public_binary_hash(public_task)
         manifest_hash = hashlib.sha256((public_task / "task.json").read_bytes()).hexdigest()
@@ -51,8 +53,7 @@ def run_batch(specs: Sequence[RunSpec], *, harness: AgentHarness,
                     or record.get("binary_sha256") != binary_hash
                     or record.get("run_specification_fingerprint") != fingerprint):
                 raise ValueError(f"cached evaluation does not match this run specification: {spec.run_id}")
-            records.append(record)
-            continue
+            return record
         result: RunResult = harness.run(spec)
         record: dict[str, Any] = {
             "run_id": result.run_id,
@@ -93,9 +94,17 @@ def run_batch(specs: Sequence[RunSpec], *, harness: AgentHarness,
             record["artifact_status"] = "missing"
         (result.harness_log.parent / "evaluation.json").write_text(
             json.dumps(record, indent=2) + "\n")
-        records.append(record)
+        return record
 
-    batch = {"schema_version": 1, "max_runs": max_runs, "runs": records}
+    workers = min(max_workers, len(specs)) if specs else 1
+    if workers <= 1:
+        records = [_run_one(spec) for spec in specs]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_run_one, spec) for spec in specs]
+            records = [future.result() for future in futures]
+
+    batch = {"schema_version": 1, "max_runs": max_runs, "max_workers": max_workers, "runs": records}
     batch_path.parent.mkdir(parents=True, exist_ok=True)
     batch_path.write_text(json.dumps(batch, indent=2) + "\n")
     return batch
@@ -121,7 +130,7 @@ def _api_call_counts(path: Path | None) -> tuple[int | None, int | None]:
                 event = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if isinstance(event, dict):
+            if isinstance(event, dict) and event.get("parent_call_id") is None:
                 calls += 1
                 errors += event.get("result_status") == "error"
     return calls, errors

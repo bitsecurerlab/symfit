@@ -2,10 +2,19 @@ from __future__ import annotations
 
 import importlib
 import os
+import time
+import uuid
 from pathlib import Path
 from typing import Any
 
+from dynamiq.errors import InvalidStateError
+from dynamiq.instrumentation.recording import (
+    RecordingBackend,
+    reset_parent_call_id,
+    set_parent_call_id,
+)
 from dynamiq.mcp_server import (
+    MCP_LOCKED_QEMU_PATH_ENV,
     InteractiveAnalysisMcpServer,
     ToolSpec,
     _install_shutdown_hooks,
@@ -47,19 +56,71 @@ class InterfaceMcpServer(InteractiveAnalysisMcpServer):
         fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
         os.close(fd)
 
+    def _default_extension_qemu_config(self) -> dict[str, Any]:
+        cfg: dict[str, Any] = {
+            "launch": True,
+            "instrumentation_rpc_timeout": self._rpc_timeout,
+        }
+        locked = os.getenv(MCP_LOCKED_QEMU_PATH_ENV) or os.getenv("DYNAMIQ_QEMU_USER")
+        if isinstance(locked, str) and locked.strip():
+            cfg["qemu_user_path"] = locked.strip()
+        return cfg
+
     def _call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name not in self._extension_names:
             return super()._call_tool(name, arguments)
+        session = self._ensure_session()
+        original_start = getattr(session, "start", None)
+        wrapped_start = callable(original_start)
+
+        if wrapped_start:
+            def _extension_start(target: str, args: list[str] | None = None,
+                                 cwd: str | None = None,
+                                 qemu_config: dict[str, Any] | None = None) -> dict[str, Any]:
+                merged = self._default_extension_qemu_config()
+                if isinstance(qemu_config, dict):
+                    merged.update(qemu_config)
+                locked = os.getenv(MCP_LOCKED_QEMU_PATH_ENV)
+                if isinstance(locked, str) and locked.strip():
+                    merged["qemu_user_path"] = locked.strip()
+                try:
+                    return original_start(target=target, args=args, cwd=cwd, qemu_config=merged)
+                except InvalidStateError as exc:
+                    if "session already started" not in str(exc):
+                        raise
+                    session.close()
+                    return original_start(target=target, args=args, cwd=cwd, qemu_config=merged)
+
+            session.start = _extension_start  # type: ignore[method-assign]
+        recorder = session.backend._recorder if isinstance(getattr(session, "backend", None), RecordingBackend) else None
+        ext_call_id = f"aci-{uuid.uuid4().hex[:12]}"
+        started = time.monotonic()
+        token = set_parent_call_id(ext_call_id)
         try:
-            session = self._ensure_session()
             result = self._interface_module.call_tool(name, arguments, session)
+            if recorder is not None:
+                recorder.reopen()
+                recorder.emit(name, (), arguments, started, result=result,
+                              layer="aci_extension", call_id=ext_call_id, parent_call_id=None)
             if isinstance(result, dict) and "content" in result:
                 return result
             return self._tool_ok(result if isinstance(result, dict) else {"result": result})
         except KeyError as exc:
+            if recorder is not None:
+                recorder.reopen()
+                recorder.emit(name, (), arguments, started, error=exc,
+                              layer="aci_extension", call_id=ext_call_id, parent_call_id=None)
             return self._tool_error(f"missing required argument: {exc.args[0]}")
         except Exception as exc:  # noqa: BLE001
+            if recorder is not None:
+                recorder.reopen()
+                recorder.emit(name, (), arguments, started, error=exc,
+                              layer="aci_extension", call_id=ext_call_id, parent_call_id=None)
             return self._tool_error(str(exc))
+        finally:
+            if wrapped_start:
+                session.start = original_start  # type: ignore[method-assign]
+            reset_parent_call_id(token)
 
 
 def main() -> int:

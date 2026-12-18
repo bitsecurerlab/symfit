@@ -16,6 +16,7 @@
   "token_budget": null,
   "repeats": 1,
   "final_repeats": 1,
+  "max_workers": 4,
   "splits": {
     "evolution": [
       {"task_id": "hard_0001", "family": "c/xcsp", "public_task": "/home/heng/aci-benchmark-hard-12/public/hard_0001"},

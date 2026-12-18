@@ -706,7 +706,8 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"unsupported harness: {harness_kind!r}")
         summary = run_batch(specs, harness=harness,
                             public_tasks=public_tasks, grade=grade, max_runs=max_runs,
-                            batch_path=batch_path, resume=args.resume)
+                            batch_path=batch_path, resume=args.resume,
+                            max_workers=int(config.get("max_workers", 1)))
         print(json.dumps({"batch_record": str(batch_path), "runs": summary["runs"]}, indent=2))
         return 0 if all(item["status"] == "completed" for item in summary["runs"]) else 1
     if args.command == "summarize-trajectories":
