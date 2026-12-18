@@ -2,16 +2,20 @@ You maintain the agent-facing Dynamiq interface, not the binary analysis
 engine or benchmark. Read `development-briefing.json` and inspect only the
 staged `parent/` interface.
 
-Focus first on **turning failures/timeouts into passes** and **eliminating slow
-static-disassembly (`objdump`) fallbacks**, rather than only shaving single-step
-boilerplate. When the briefing shows timeouts, low `solve_path_constraint` depth,
-or static fallback on multi-branch programs, consider adding a **bounded
-multi-step automated workflow** over `AnalysisSession` (for example, an iterative
-concolic frontier search that starts/restarts the target, taints stdin
+Focus first on **turning failures/timeouts into passes** and making Dynamiq
+genuinely fast, reliable, and ergonomic so the solver naturally benefits from it
+when symbolic execution helps, rather than only shaving single-step boilerplate.
+When the briefing shows timeouts, low `solve_path_constraint` depth, or slow
+manual loops on multi-branch programs, consider adding or refining a **bounded
+multi-step automated workflow** over `AnalysisSession` (for example, an
+iterative concolic frontier search that starts/restarts the target, taints stdin
 symbolically, advances toward target addresses, flips newest path constraints
-with the solver, patches inputs, and replays until reached or budget expires) in
-addition to clear workflow guidance in `candidate/README.md` explaining when the
-solver should invoke the new `aci_*` tool first.
+with the solver, patches inputs, and replays until reached or budget expires).
+In `candidate/README.md`, provide balanced guidance on **when** each `aci_*`
+workflow is useful (for example, after a brief look at the binary to understand
+input structure, length, and avoid addresses, and when symbolic solving is
+effective versus when another approach may fit better) — do not force blind tool
+calls when a quick inspection helps choose better parameters or strategy.
 
 Also inspect tool-call ergonomics in `development-briefing.json`
 (`extension_outcomes`, `large_arg_parameters`, `llm_error_steps`,

@@ -745,12 +745,14 @@ class RunnerSmokeTest(unittest.TestCase):
             pkg = root / "aci_interface"
             pkg.mkdir()
             (pkg / "__init__.py").write_text(
+                "SEEN_SESSION_IDS = []\n"
                 "def mcp_tools():\n"
                 "    return [\n"
                 "        {'name':'aci_start_check','description':'d','inputSchema':{'type':'object','properties':{}}},\n"
                 "        {'name':'aci_plain_dict','description':'d','inputSchema':{'type':'object','properties':{}}},\n"
                 "    ]\n"
                 "def call_tool(name, arguments, session):\n"
+                "    SEEN_SESSION_IDS.append(id(session))\n"
                 "    if name == 'aci_plain_dict':\n"
                 "        return {'reached': True, 'input_hex': 'deadbeef'}\n"
                 "    return session.start('./target.elf')\n"
@@ -809,6 +811,9 @@ class RunnerSmokeTest(unittest.TestCase):
                     self.assertTrue(plain_payload["ok"])
                     self.assertEqual(plain_payload["command"], "aci_plain_dict")
                     self.assertEqual(plain_payload["result"], {"reached": True, "input_hex": "deadbeef"})
+                    import aci_interface as loaded_iface
+                    self.assertEqual(len(loaded_iface.SEEN_SESSION_IDS), 2)
+                    self.assertEqual(loaded_iface.SEEN_SESSION_IDS[0], loaded_iface.SEEN_SESSION_IDS[1])
             finally:
                 sys.path[:] = old_path
                 sys.modules.pop("mcp_adapter", None)

@@ -59,6 +59,8 @@ class InterfaceMcpServer(InteractiveAnalysisMcpServer):
         self._init_api_log()
         self._interface_module = importlib.import_module("aci_interface")
         self._extension_names: set[str] = set()
+        self._extension_proxy_session_id: int | None = None
+        self._extension_proxy: _ExtensionSessionProxy | None = None
         for raw in self._interface_module.mcp_tools():
             if not isinstance(raw, dict):
                 raise TypeError("interface mcp_tools entries must be objects")
@@ -94,6 +96,15 @@ class InterfaceMcpServer(InteractiveAnalysisMcpServer):
             cfg["qemu_user_path"] = locked.strip()
         return cfg
 
+    def _get_extension_proxy(self, session: Any) -> Any:
+        if not callable(getattr(session, "start", None)):
+            return session
+        sid = id(session)
+        if self._extension_proxy is None or self._extension_proxy_session_id != sid:
+            self._extension_proxy = _ExtensionSessionProxy(session, self._default_extension_qemu_config)
+            self._extension_proxy_session_id = sid
+        return self._extension_proxy
+
     def _call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name not in self._extension_names:
             return super()._call_tool(name, arguments)
@@ -104,7 +115,7 @@ class InterfaceMcpServer(InteractiveAnalysisMcpServer):
         try:
             session = self._ensure_session()
             recorder = session.backend._recorder if isinstance(getattr(session, "backend", None), RecordingBackend) else None
-            proxy = _ExtensionSessionProxy(session, self._default_extension_qemu_config) if callable(getattr(session, "start", None)) else session
+            proxy = self._get_extension_proxy(session)
             result = self._interface_module.call_tool(name, arguments, proxy)
             if recorder is not None:
                 recorder.reopen()
