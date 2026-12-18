@@ -290,25 +290,11 @@ class InteractiveAnalysisMcpServer:
                     except InvalidStateError as exc:
                         if "process stopped before hitting any requested breakpoint" not in str(exc):
                             raise
-                        session = self._ensure_session()
-                        state = session.state.to_dict() if hasattr(session, "state") else {}
-                        stop_reason = (
-                            "termination_pending" if state.get("pending_termination")
-                            else state.get("stop_reason") or state.get("session_status") or "stopped"
+                        result = self._breakpoint_miss_result(
+                            session=self._ensure_session(),
+                            requested_addresses=until_any,
+                            message=str(exc),
                         )
-                        result = {
-                            "ok": True,
-                            "command": "advance",
-                            "state": state,
-                            "result": {
-                                "matched": False,
-                                "matched_pc": None,
-                                "pc": state.get("pc"),
-                                "requested_addresses": until_any,
-                                "stop_reason": stop_reason,
-                                "message": str(exc),
-                            },
-                        }
                         self._annotate_timeout_cap(result, requested_timeout=requested_timeout, effective_timeout=timeout)
                         return self._tool_ok(result)
                     except SessionTimeoutError as exc:
@@ -326,6 +312,18 @@ class InteractiveAnalysisMcpServer:
                     count = self._parse_int(arguments, "count", required=True, minimum=1)
                 try:
                     result = self._ensure_session().advance(mode=mode, count=count, timeout=timeout)
+                    self._annotate_timeout_cap(result, requested_timeout=requested_timeout, effective_timeout=timeout)
+                    return self._tool_ok(result)
+                except InvalidStateError as exc:
+                    if mode != "continue" or "process stopped before hitting any requested breakpoint" not in str(exc):
+                        raise
+                    session = self._ensure_session()
+                    armed_addrs = [hex(bp) for bp in getattr(session, "breakpoints", [])]
+                    result = self._breakpoint_miss_result(
+                        session=session,
+                        requested_addresses=armed_addrs,
+                        message=str(exc),
+                    )
                     self._annotate_timeout_cap(result, requested_timeout=requested_timeout, effective_timeout=timeout)
                     return self._tool_ok(result)
                 except SessionTimeoutError as exc:
@@ -873,19 +871,66 @@ class InteractiveAnalysisMcpServer:
         result["timeout_capped"] = True
 
     @staticmethod
-    def _tool_ok(payload: JSON) -> JSON:
-        # Always include machine-readable JSON for text-only clients.
+    def _breakpoint_miss_result(*, session: Any, requested_addresses: list[str], message: str) -> JSON:
+        state = session.state.to_dict() if hasattr(session, "state") else {}
+        stop_reason = (
+            "termination_pending" if state.get("pending_termination")
+            else state.get("stop_reason") or state.get("session_status") or "stopped"
+        )
+        return {
+            "ok": True,
+            "command": "advance",
+            "state": state,
+            "result": {
+                "matched": False,
+                "matched_pc": None,
+                "pc": state.get("pc"),
+                "requested_addresses": requested_addresses,
+                "stop_reason": stop_reason,
+                "message": message,
+            },
+        }
+
+    @staticmethod
+    def _compact_state(state: Any) -> Any:
+        if not isinstance(state, dict):
+            return state
+        compact_keys = (
+            "session_status",
+            "pc",
+            "stop_reason",
+            "pending_termination",
+            "termination_kind",
+            "exit_code",
+            "exit_signal",
+            "syscall",
+            "watchpoint",
+            "target",
+        )
+        compact: JSON = {}
+        for key in compact_keys:
+            if key in state and (state[key] is not None or key in ("session_status", "pc")):
+                compact[key] = state[key]
+        return compact
+
+    @classmethod
+    def _tool_ok(cls, payload: JSON) -> JSON:
+        # Always include machine-readable JSON for text-only clients, and keep
+        # structuredContent.state concise so per-call responses stay small.
+        structured = dict(payload)
+        if "state" in structured:
+            structured["state"] = cls._compact_state(structured["state"])
         text = json.dumps(
             {
-                "ok": bool(payload.get("ok", True)),
-                "command": payload.get("command", "tool"),
-                "result": payload.get("result", {}),
+                "ok": bool(structured.get("ok", True)),
+                "command": structured.get("command", "tool"),
+                "result": structured.get("result", {}),
             },
             sort_keys=True,
         )
         return {
             "content": [{"type": "text", "text": text}],
-            "structuredContent": payload,
+            "structuredContent": structured,
             "isError": False,
         }
 

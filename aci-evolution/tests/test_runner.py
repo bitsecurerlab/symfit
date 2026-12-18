@@ -433,25 +433,94 @@ class RunnerSmokeTest(unittest.TestCase):
                     def __init__(self) -> None:
                         self.seen = None
                         self.started_qemu_config = None
+                        self.breakpoints = [0x4011D6]
 
                     def start(self, target, args=None, cwd=None, qemu_config=None):
                         self.started_qemu_config = dict(qemu_config or {})
-                        return {"ok": True, "command": "start", "result": {"target": target}}
+                        return {
+                            "ok": True,
+                            "command": "start",
+                            "state": {
+                                "session_status": "paused",
+                                "pc": "0x401000",
+                                "rpc_capabilities": {"disassemble": True},
+                                "rpc_history": [{"method": "capabilities"}],
+                            },
+                            "result": {"target": target},
+                        }
 
                     def break_at_addresses(self, addresses, timeout=5.0):
                         self.seen = (list(addresses), timeout)
                         return {"ok": True, "command": "break_at_addresses", "result": {"matched": True, "matched_pc": addresses[0]}}
+
+                    def advance(self, mode, count=None, timeout=5.0):
+                        from dynamiq.errors import InvalidStateError
+                        raise InvalidStateError("process stopped before hitting any requested breakpoint")
 
                 fake_session = FakeBreakSession()
                 server._session = fake_session
                 started = server._call_tool("start", {"target": "./target.elf"})
                 self.assertFalse(started["isError"])
                 self.assertGreaterEqual(fake_session.started_qemu_config["instrumentation_rpc_timeout"], 30.0)
+                self.assertNotIn("rpc_capabilities", started["structuredContent"]["state"])
+                self.assertNotIn("rpc_history", started["structuredContent"]["state"])
+                self.assertEqual(started["structuredContent"]["state"]["session_status"], "paused")
                 adv = server._call_tool("advance", {"mode": "continue", "until_any_address": ["0x4011d6"], "timeout": 3.0})
                 self.assertFalse(adv["isError"])
                 self.assertEqual(fake_session.seen, (["0x4011d6"], 3.0))
+                miss = server._call_tool("advance", {"mode": "continue", "timeout": 3.0})
+                self.assertFalse(miss["isError"])
+                self.assertIs(miss["structuredContent"]["result"]["matched"], False)
                 bad_adv = server._call_tool("advance", {"mode": "insn", "until_any_address": ["0x4011d6"]})
                 self.assertTrue(bad_adv["isError"])
+
+                from dynamiq.errors import SessionTimeoutError
+                from dynamiq.instrumentation.rpc import InstrumentationRpcClient
+
+                connections = []
+
+                class FakeSock:
+                    def __init__(self, fail_once: bool) -> None:
+                        self.fail_once = fail_once
+                        self.closed = False
+
+                    def settimeout(self, timeout: float) -> None:
+                        pass
+
+                    def sendall(self, data: bytes) -> None:
+                        self._req = json.loads(data.decode())
+
+                    def makefile(self, mode: str, encoding: str = "utf-8"):
+                        sock = self
+
+                        class Reader:
+                            def readline(self) -> str:
+                                if sock.fail_once:
+                                    sock.fail_once = False
+                                    raise TimeoutError("timed out")
+                                return json.dumps({"id": sock._req["id"], "ok": True, "result": {"status": "paused"}}) + "\n"
+
+                            def close(self) -> None:
+                                pass
+
+                        return Reader()
+
+                    def close(self) -> None:
+                        self.closed = True
+
+                def connector(path: str, timeout: float):
+                    sock = FakeSock(fail_once=(len(connections) == 0))
+                    connections.append(sock)
+                    return sock
+
+                rpc = InstrumentationRpcClient("/tmp/fake.sock", timeout=1.0, connector=connector)
+                rpc.connect()
+                with self.assertRaises(SessionTimeoutError):
+                    rpc.request("query_status")
+                recovered = rpc.request("query_status")
+                self.assertEqual(recovered["status"], "paused")
+                self.assertEqual(len(connections), 2)
+                self.assertTrue(connections[0].closed)
 
                 from dynamiq.session import AnalysisSession
 

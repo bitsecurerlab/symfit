@@ -27,6 +27,7 @@ class InstrumentationRpcClient:
         self._socket: socket.socket | None = None
         self._reader = None
         self._next_id = 1
+        self._needs_reconnect = False
 
     def connect(self) -> None:
         if self._socket is not None:
@@ -54,6 +55,7 @@ class InstrumentationRpcClient:
                     time.sleep(0.05)
         self._socket = sock
         self._reader = sock.makefile("r", encoding="utf-8")
+        self._needs_reconnect = False
 
     def close(self) -> None:
         """Idempotently release the socket and reader.
@@ -65,6 +67,7 @@ class InstrumentationRpcClient:
         """
         reader, self._reader = self._reader, None
         sock, self._socket = self._socket, None
+        self._needs_reconnect = False
         if reader is not None:
             try:
                 reader.close()
@@ -101,6 +104,8 @@ class InstrumentationRpcClient:
         retry. After a timeout the local reader is stale; call reconnect()
         before reusing this client.
         """
+        if self._needs_reconnect:
+            self.reconnect()
         if self._socket is None or self._reader is None:
             raise InstrumentationRpcError("instrumentation RPC client is not connected")
         effective_timeout = self.timeout if timeout is None else float(timeout)
@@ -148,6 +153,7 @@ class InstrumentationRpcClient:
         try:
             line = self._reader.readline()
         except TimeoutError as exc:
+            self._needs_reconnect = True
             raise SessionTimeoutError("timed out waiting for instrumentation RPC response") from exc
         if not line:
             raise InstrumentationRpcError("instrumentation RPC connection closed")
