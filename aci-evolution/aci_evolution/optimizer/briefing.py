@@ -32,6 +32,9 @@ def summarize_trajectories(run_dirs: Sequence[Path], output_path: Path) -> dict[
         pairs.update(zip(operations, operations[1:]))
         errors = [event for event in events if event.get("result_status") == "error"]
         error_counts.update(str(event.get("error_type") or "unknown") for event in errors)
+        shell_cmds, static_cmds = _harness_shell_counts(run_dir / "harness.jsonl")
+        solve_calls = sum(1 for op in operations if op == "solve_path_constraint")
+        constraint_calls = sum(1 for op in operations if op == "recent_path_constraints")
         cases.append({
             "case": f"dev_{ordinal:03d}",
             "run_status": run_result.get("status", "missing"),
@@ -41,6 +44,10 @@ def summarize_trajectories(run_dirs: Sequence[Path], output_path: Path) -> dict[
             "script_primitive_calls": len(script_events),
             "primitive_calls": len(events),
             "error_calls": len(errors),
+            "solve_path_constraint_calls": solve_calls,
+            "recent_path_constraints_calls": constraint_calls,
+            "shell_command_count": shell_cmds,
+            "static_disassembly_commands": static_cmds,
             "wall_time_s": run_result.get("wall_time_s"),
             "input_tokens": run_result.get("input_tokens"),
             "output_tokens": run_result.get("output_tokens"),
@@ -55,8 +62,17 @@ def summarize_trajectories(run_dirs: Sequence[Path], output_path: Path) -> dict[
                 "elapsed_ms": event.get("elapsed_ms"),
             })
 
+    summary = {
+        "total_cases": len(cases),
+        "succeeded_cases": sum(1 for c in cases if c.get("grade_status") == "success"),
+        "failed_or_timed_out_cases": sum(1 for c in cases if c.get("grade_status") != "success"),
+        "timed_out_cases": sum(1 for c in cases if c.get("run_status") == "timeout"),
+        "static_disassembly_fallback_cases": sum(1 for c in cases if (c.get("static_disassembly_commands") or 0) > 0),
+        "total_solve_path_constraint_calls": sum(int(c.get("solve_path_constraint_calls") or 0) for c in cases),
+    }
     briefing = {
         "schema_version": 1,
+        "summary": summary,
         "cases": cases,
         "operation_counts": dict(sorted(operation_counts.items())),
         "error_counts": dict(sorted(error_counts.items())),
@@ -108,3 +124,31 @@ def _read_api_log(path: Path) -> list[dict[str, Any]]:
             if isinstance(event, dict):
                 events.append(event)
     return events
+
+
+_STATIC_DISASM_TOKENS = ("objdump", "readelf", "nm ", "strings ", "radare2", "r2 ", "gdb ")
+
+
+def _harness_shell_counts(path: Path) -> tuple[int, int]:
+    if not path.is_file():
+        return 0, 0
+    if path.stat().st_size > MAX_INPUT_LOG_BYTES:
+        return 0, 0
+    shell_cmds = static_cmds = 0
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            su = event.get("step_update")
+            if isinstance(su, dict) and su.get("state") == "DONE" and su.get("tool_name") == "run_command":
+                ti = su.get("tool_info")
+                params = ti.get("parameters") if isinstance(ti, dict) else None
+                cmd = str(params.get("CommandLine") if isinstance(params, dict) else "")
+                shell_cmds += 1
+                if any(tok in cmd for tok in _STATIC_DISASM_TOKENS):
+                    static_cmds += 1
+    return shell_cmds, static_cmds

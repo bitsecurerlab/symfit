@@ -112,7 +112,9 @@ class InterfaceMcpServer(InteractiveAnalysisMcpServer):
                               layer="aci_extension", call_id=ext_call_id, parent_call_id=None)
             if isinstance(result, dict) and "content" in result:
                 return result
-            return self._tool_ok(result if isinstance(result, dict) else {"result": result})
+            if isinstance(result, dict) and {"ok", "command", "result"}.issubset(result.keys()):
+                return self._tool_ok(result)
+            return self._tool_ok({"ok": True, "command": name, "result": result})
         except KeyError as exc:
             if recorder is not None:
                 recorder.reopen()

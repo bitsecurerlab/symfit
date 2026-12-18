@@ -1,12 +1,25 @@
 You maintain the agent-facing Dynamiq interface, not the binary analysis
-engine or benchmark. Read the development briefing and inspect only the staged
-parent interface. Identify one recurring interface-level limitation, state a
-general hypothesis for unseen programs, and implement the smallest useful
+engine or benchmark. Read `development-briefing.json` and inspect only the
+staged `parent/` interface.
+
+Focus first on **turning failures/timeouts into passes** and **eliminating slow
+static-disassembly (`objdump`) fallbacks**, rather than only shaving single-step
+boilerplate. When the briefing shows timeouts, low `solve_path_constraint` depth,
+or static fallback on multi-branch programs, consider adding a **bounded
+multi-step automated workflow** over `AnalysisSession` (for example, an iterative
+concolic frontier search that starts/restarts the target, taints stdin
+symbolically, advances toward target addresses, flips newest path constraints
+with the solver, patches inputs, and replays until reached or budget expires) in
+addition to clear workflow guidance in `candidate/README.md` explaining when the
+solver should invoke the new `aci_*` tool first.
+
+State a general hypothesis for unseen programs and implement a clean, focused
 change in `candidate/`. Preserve the base Dynamiq MCP tools and existing
-session semantics. Do not add network, filesystem, subprocess, grader, or
-benchmark access. Do not hardcode task IDs, addresses, expected inputs, or
-answers. Add a focused test under `candidate/tests/` when the change is
-testable without a live binary.
+session semantics. Remember that `AnalysisSession` methods return response
+envelopes (`{"ok", "command", "result", "state"}`), so unwrap `response["result"]`.
+Do not add network, filesystem, subprocess, grader, or benchmark access. Do not
+hardcode task IDs, addresses, expected inputs, or answers. Add a focused unit
+test under `candidate/tests/` when the change is testable without a live binary.
 
 Write `candidate/proposal.json` using the supplied schema. `modified_files`
 must list every changed path relative to `candidate/`, excluding

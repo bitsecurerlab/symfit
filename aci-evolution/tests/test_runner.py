@@ -746,8 +746,13 @@ class RunnerSmokeTest(unittest.TestCase):
             pkg.mkdir()
             (pkg / "__init__.py").write_text(
                 "def mcp_tools():\n"
-                "    return [{'name':'aci_start_check','description':'d','inputSchema':{'type':'object','properties':{}}}]\n"
+                "    return [\n"
+                "        {'name':'aci_start_check','description':'d','inputSchema':{'type':'object','properties':{}}},\n"
+                "        {'name':'aci_plain_dict','description':'d','inputSchema':{'type':'object','properties':{}}},\n"
+                "    ]\n"
                 "def call_tool(name, arguments, session):\n"
+                "    if name == 'aci_plain_dict':\n"
+                "        return {'reached': True, 'input_hex': 'deadbeef'}\n"
                 "    return session.start('./target.elf')\n"
             )
             api_log = root / "dynamiq.jsonl"
@@ -794,6 +799,16 @@ class RunnerSmokeTest(unittest.TestCase):
                     self.assertFalse(resp.get("isError"), resp)
                     self.assertTrue(seen_cfg.get("launch"))
                     self.assertEqual(seen_cfg.get("qemu_user_path"), "/fake/symfit")
+                    text_payload = json.loads(resp["content"][0]["text"])
+                    self.assertTrue(text_payload["ok"])
+                    self.assertEqual(text_payload["command"], "start")
+                    self.assertEqual(text_payload["result"]["target"], "./target.elf")
+                    plain_resp = server._call_tool("aci_plain_dict", {})
+                    self.assertFalse(plain_resp.get("isError"), plain_resp)
+                    plain_payload = json.loads(plain_resp["content"][0]["text"])
+                    self.assertTrue(plain_payload["ok"])
+                    self.assertEqual(plain_payload["command"], "aci_plain_dict")
+                    self.assertEqual(plain_payload["result"], {"reached": True, "input_hex": "deadbeef"})
             finally:
                 sys.path[:] = old_path
                 sys.modules.pop("mcp_adapter", None)
