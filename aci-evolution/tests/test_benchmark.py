@@ -115,6 +115,31 @@ class BenchmarkSmokeTest(unittest.TestCase):
             result = grade(public, answer, gdb=str(slow_gdb), timeout_s=0.05)
             self.assertEqual(result["status"], "timeout")
 
+    def test_hard_testcomp_catalog_builds_o2_and_rejects_zero_control(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aci-hard-test-") as temporary:
+            root = Path(temporary)
+            catalog_path = Path(__file__).resolve().parents[1] / "benchmark" / "hard_catalog.json"
+            catalog = json.loads(catalog_path.read_text())
+            self.assertEqual(len(catalog["tasks"]), 12)
+            self.assertEqual(len({task["task_id"] for task in catalog["tasks"]}), 12)
+            self.assertEqual(len({task["source_family"] for task in catalog["tasks"]}), 5)
+            for task in catalog["tasks"]:
+                with self.subTest(task=task["task_id"]):
+                    public = build_testcomp_task(root, task, catalog=catalog)
+                    private = root / "private" / task["private_id"]
+                    reference = json.loads((private / "reference.json").read_text())
+                    self.assertEqual(reference["build"]["optimization"], "O2")
+                    self.assertTrue(grade(public, private / "witness.bin")["success"])
+                    zero_file = private / "zero.bin"
+                    zero_bytes = sum(item["width_bits"] // 8 for item in task["nondeterministic_inputs"])
+                    zero_file.write_bytes(b"\x00" * zero_bytes)
+                    zero_verdict = grade(public, zero_file)
+                    self.assertFalse(zero_verdict["success"])
+                    public_strings = subprocess.run(["strings", str(public / "target.elf")], check=True,
+                                                    capture_output=True, text=True).stdout
+                    self.assertNotIn(Path(task["source_path"]).name, public_strings)
+                    self.assertNotIn("testcomp26", public_strings)
+
 
 if __name__ == "__main__":
     unittest.main()

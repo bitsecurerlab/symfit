@@ -98,6 +98,14 @@ def load_config(path: Path, *, benchmark_catalog: Path | None = None) -> tuple[d
     return config, hashlib.sha256(raw).hexdigest()
 
 
+def _resolve_catalog_path(config_path: Path, repo_root: Path) -> Path:
+    raw = json.loads(config_path.resolve(strict=True).read_text())
+    override = raw.get("benchmark_catalog") if isinstance(raw, dict) else None
+    if isinstance(override, str) and override.strip():
+        return _resolve(config_path.resolve().parent, override)
+    return repo_root / "aci-evolution" / "benchmark" / "catalog.json"
+
+
 def run_evolution(config_path: Path, *, repo_root: Path,
                   solver_harness: AgentHarness | None = None,
                   proposal_harness: Any | None = None,
@@ -105,7 +113,7 @@ def run_evolution(config_path: Path, *, repo_root: Path,
                   grade: Callable[[Path, Path], dict[str, Any]],
                   resume: bool = False) -> dict[str, Any]:
     repo_root = repo_root.resolve()
-    catalog_path = repo_root / "aci-evolution" / "benchmark" / "catalog.json"
+    catalog_path = _resolve_catalog_path(config_path, repo_root)
     config, config_hash = load_config(config_path, benchmark_catalog=catalog_path)
     base = config_path.resolve().parent
     resolve = lambda value: _resolve(base, value)
@@ -411,7 +419,7 @@ def run_final_evaluation(config_path: Path, state_path: Path, *, repo_root: Path
                          grade: Callable[[Path, Path], dict[str, Any]]) -> dict[str, Any]:
     """Run the separately gated held-out comparison once; it never selects an interface."""
     repo_root = repo_root.resolve()
-    catalog_path = repo_root / "aci-evolution" / "benchmark" / "catalog.json"
+    catalog_path = _resolve_catalog_path(config_path, repo_root)
     config, config_hash = load_config(config_path, benchmark_catalog=catalog_path)
     state_path = state_path.resolve(strict=True)
     state = json.loads(state_path.read_text())

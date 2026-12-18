@@ -204,6 +204,15 @@ class EvolutionControllerTest(unittest.TestCase):
             self.assertEqual(config["reasoning_effort"], "medium")
             self.assertEqual(config["outer_sandbox"]["kind"], "bubblewrap")
 
+    def test_hard_pilot_config_pins_all_12_tasks_into_family_disjoint_5_4_3_splits(self) -> None:
+        config_path = REPO_ROOT / "aci-evolution" / "configs" / "hard_pilot.example.json"
+        catalog_path = REPO_ROOT / "aci-evolution" / "benchmark" / "hard_catalog.json"
+        config, _ = load_config(config_path, benchmark_catalog=catalog_path)
+        self.assertEqual(config["harness"], "agy")
+        self.assertEqual(len(config["splits"]["evolution"]), 5)
+        self.assertEqual(len(config["splits"]["development_validation"]), 4)
+        self.assertEqual(len(config["splits"]["final_holdout"]), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "harness": "agy",
+  "model": "gemini-4-neon-medium",
+  "outer_sandbox": {
+    "kind": "agy_sandbox"
+  },
+  "qemu_user_path": "../../build/symfit/x86_64-linux-user/symfit-x86_64",
+  "benchmark_catalog": "../benchmark/hard_catalog.json",
+  "artifacts_dir": "/home/heng/aci-runs/hard-pilot-001",
+  "baseline_interface": "../interface/baseline",
+  "max_generations": 2,
+  "max_invocations": 40,
+  "final_max_invocations": 16,
+  "time_limit_s": 600,
+  "token_budget": null,
+  "repeats": 1,
+  "final_repeats": 1,
+  "splits": {
+    "evolution": [
+      {"task_id": "hard_0001", "family": "c/xcsp", "public_task": "/home/heng/aci-benchmark-hard-12/public/hard_0001"},
+      {"task_id": "hard_0002", "family": "c/xcsp", "public_task": "/home/heng/aci-benchmark-hard-12/public/hard_0002"},
+      {"task_id": "hard_0003", "family": "c/xcsp", "public_task": "/home/heng/aci-benchmark-hard-12/public/hard_0003"},
+      {"task_id": "hard_0004", "family": "c/bitvector", "public_task": "/home/heng/aci-benchmark-hard-12/public/hard_0004"},
+      {"task_id": "hard_0005", "family": "c/bitvector", "public_task": "/home/heng/aci-benchmark-hard-12/public/hard_0005"}
+    ],
+    "development_validation": [
+      {"task_id": "hard_0006", "family": "c/locks", "public_task": "/home/heng/aci-benchmark-hard-12/public/hard_0006"},
+      {"task_id": "hard_0007", "family": "c/product-lines", "public_task": "/home/heng/aci-benchmark-hard-12/public/hard_0007"},
+      {"task_id": "hard_0008", "family": "c/product-lines", "public_task": "/home/heng/aci-benchmark-hard-12/public/hard_0008"},
+      {"task_id": "hard_0009", "family": "c/product-lines", "public_task": "/home/heng/aci-benchmark-hard-12/public/hard_0009"}
+    ],
+    "final_holdout": [
+      {"task_id": "hard_0010", "family": "c/eca-rers2012", "public_task": "/home/heng/aci-benchmark-hard-12/public/hard_0010"},
+      {"task_id": "hard_0011", "family": "c/eca-rers2012", "public_task": "/home/heng/aci-benchmark-hard-12/public/hard_0011"},
+      {"task_id": "hard_0012", "family": "c/eca-rers2012", "public_task": "/home/heng/aci-benchmark-hard-12/public/hard_0012"}
+    ]
+  }
+}

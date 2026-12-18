@@ -32,12 +32,17 @@ REPO_ROOT = ROOT.parent.parent
 FIXTURE = ROOT / "fixture.c"
 TESTCOMP_ADAPTER = ROOT.parent / "benchmark" / "adapter_nondet.c"
 TESTCOMP_CATALOG = ROOT.parent / "benchmark" / "catalog.json"
+HARD_TESTCOMP_CATALOG = ROOT.parent / "benchmark" / "hard_catalog.json"
 TASK_ID = "case_0001"
 TESTCOMP_TASK_ID = "case_0042"
 MAGIC = 0x51A7C0DE
 REPLAY_TIMEOUT_S = 10.0
 TESTCOMP_BUILD_FLAGS = [
     "-std=gnu11", "-O0", "-g", "-DNDEBUG", "-fno-pie", "-no-pie", "-fno-omit-frame-pointer",
+]
+TESTCOMP_O2_BUILD_FLAGS = [
+    "-std=gnu11", "-O2", "-g", "-DNDEBUG", "-fno-pie", "-no-pie",
+    "-Wno-implicit-function-declaration", "-Wno-int-conversion",
 ]
 TESTCOMP_GCC_VERSION = "13.3.0"
 TESTCOMP_BINUTILS_VERSION = "2.42"
@@ -240,7 +245,14 @@ def build_testcomp_task(work_dir: Path, task_info: dict[str, object], *,
          "encoding": str(item["encoding"])}
         for index, item in enumerate(inputs)
     ]
-    _run(["gcc", *TESTCOMP_BUILD_FLAGS, str(adapted_source), str(TESTCOMP_ADAPTER),
+    optimization = str(task_info.get("optimization", "O0"))
+    if optimization == "O2":
+        build_flags = TESTCOMP_O2_BUILD_FLAGS
+    elif optimization == "O0":
+        build_flags = TESTCOMP_BUILD_FLAGS
+    else:
+        raise ValueError(f"unsupported optimization level: {optimization!r}")
+    _run(["gcc", *build_flags, str(adapted_source), str(TESTCOMP_ADAPTER),
           "-o", str(private_elf)])
     symbols = _run(["nm", "-n", str(private_elf)])
     target_names = ("reach_error", "aci_target_hit", "aci_target_miss") if task_info.get("symbolic_probe") == "assert_labels" else ("reach_error",)
@@ -262,7 +274,7 @@ def build_testcomp_task(work_dir: Path, task_info: dict[str, object], *,
         "adapted_source": str(adapted_source),
         "adapted_source_sha256": _sha256(adapted_source),
         "source_transforms": transforms,
-        "observation": "break at reach_error entry in this exact O0 build",
+        "observation": f"break at reach_error entry in this exact {optimization} build",
         "eof_behavior": "adapter exits with status 86 on EOF before a complete scalar; read error exits 87",
         "input_contract": {
             "channel": "stdin",
@@ -277,9 +289,9 @@ def build_testcomp_task(work_dir: Path, task_info: dict[str, object], *,
             "strip": _version("strip"),
             "toolchain_pin": {"gcc": TESTCOMP_GCC_VERSION,
                               "binutils": TESTCOMP_BINUTILS_VERSION},
-            "flags": TESTCOMP_BUILD_FLAGS,
+            "flags": build_flags,
             "target": "x86_64 Linux, LP64, non-PIE",
-            "optimization": "O0",
+            "optimization": optimization,
             "pie": False,
             "abi": "System V AMD64 LP64",
             "adapter_sha256": _sha256(TESTCOMP_ADAPTER),
@@ -495,6 +507,9 @@ def main(argv: list[str] | None = None) -> int:
     demo_parser.add_argument("--work-dir", type=Path, required=True)
     testcomp_parser = commands.add_parser("demo-testcomp")
     testcomp_parser.add_argument("--work-dir", type=Path, required=True)
+    hard_parser = commands.add_parser("build-hard")
+    hard_parser.add_argument("--work-dir", type=Path, required=True)
+    hard_parser.add_argument("--task-id", help="build a single task_id from hard_catalog.json")
     live_parser = commands.add_parser("dynamiq-smoke")
     live_parser.add_argument("--work-dir", type=Path, required=True)
     live_parser.add_argument("--qemu-user", help="instrumented symfit QEMU user binary")
@@ -583,6 +598,27 @@ def main(argv: list[str] | None = None) -> int:
                              args.testcomp_task_id)
     if args.command == "demo-testcomp":
         return demo_testcomp(args.work_dir)
+    if args.command == "build-hard":
+        catalog = json.loads(HARD_TESTCOMP_CATALOG.read_text())
+        selected = [
+            task for task in catalog["tasks"]
+            if args.task_id is None or task["task_id"] == args.task_id
+        ]
+        if not selected:
+            raise ValueError(f"unknown hard task_id: {args.task_id}")
+        results = []
+        for task_info in selected:
+            public_dir = build_testcomp_task(args.work_dir, task_info, catalog=catalog)
+            zero_file = args.work_dir / "private" / str(task_info["private_id"]) / "zero_control.bin"
+            zero_bytes = sum(int(item["width_bits"]) // 8 for item in task_info["nondeterministic_inputs"])
+            zero_file.write_bytes(b"\x00" * zero_bytes)
+            neg = grade(public_dir, zero_file)
+            if neg.get("success"):
+                raise RuntimeError(f"hard task {task_info['task_id']} unexpectedly passed on all-zero seed: {neg}")
+            results.append({"task_id": task_info["task_id"], "public_task": str(public_dir),
+                            "zero_control_status": neg.get("status")})
+        print(json.dumps({"built": len(results), "tasks": results}, indent=2))
+        return 0
     if args.command == "prepare-task":
         print(prepare_public_workspace(args.public_task, args.workspace,
                                        repo_root=args.repo_root.resolve(),

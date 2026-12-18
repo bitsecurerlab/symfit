@@ -38,6 +38,7 @@
       ]
     },
     "qemu_user_path": {"type": "string", "minLength": 1},
+    "benchmark_catalog": {"type": "string", "minLength": 1},
     "artifacts_dir": {"type": "string", "minLength": 1},
     "baseline_interface": {"type": "string"},
     "max_generations": {"type": "integer", "minimum": 1, "maximum": 3},
