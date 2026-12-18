@@ -122,7 +122,7 @@ class BenchmarkSmokeTest(unittest.TestCase):
             catalog = json.loads(catalog_path.read_text())
             self.assertEqual(len(catalog["tasks"]), 12)
             self.assertEqual(len({task["task_id"] for task in catalog["tasks"]}), 12)
-            self.assertEqual(len({task["source_family"] for task in catalog["tasks"]}), 5)
+            self.assertEqual(len({task["source_family"] for task in catalog["tasks"]}), 6)
             for task in catalog["tasks"]:
                 with self.subTest(task=task["task_id"]):
                     public = build_testcomp_task(root, task, catalog=catalog)
