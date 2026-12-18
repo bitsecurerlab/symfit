@@ -1216,7 +1216,8 @@ class InteractiveAnalysisMcpServer:
                         "count": {
                             "type": "integer",
                             "minimum": 1,
-                            "description": "Maximum number of instructions to decode.",
+                            "maximum": 64,
+                            "description": "Maximum number of instructions to decode (1..64).",
                             "default": 16,
                         },
                     },

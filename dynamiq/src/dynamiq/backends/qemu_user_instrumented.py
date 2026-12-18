@@ -342,13 +342,20 @@ class QemuUserInstrumentedBackend:
                 {"matched_address": current_pc.lower(), "status": "paused", "pc": current_pc.lower()},
                 refresh_live_status=False,
             )
-        result = self._rpc_request("resume_until_address", {"address": address}, timeout=timeout)
+        result = self._rpc_request(
+            "resume_until_address",
+            {"address": address, "timeout_ms": max(1, int(timeout * 1000))},
+            timeout=timeout + 2.0,
+        )
         status = result.get("status")
         if isinstance(status, str):
             self._state["session_status"] = status
         pc = result.get("pc")
         if isinstance(pc, str):
             self._state["pc"] = pc
+        if result.get("timed_out") is True:
+            self._record_stop_transition("run_until_address(timeout)", before_status, before_pc)
+            raise SessionTimeoutError(f"timed out waiting for target address {address}")
         if result.get("matched") is True:
             matched_pc = result.get("matched_pc")
             if isinstance(matched_pc, str):
@@ -373,7 +380,11 @@ class QemuUserInstrumentedBackend:
         before_status = self._state.get("session_status")
         before_pc = self._state.get("pc")
         try:
-            result = self._rpc_request("resume_until_any_address", {"addresses": normalized}, timeout=timeout)
+            result = self._rpc_request(
+                "resume_until_any_address",
+                {"addresses": normalized, "timeout_ms": max(1, int(timeout * 1000))},
+                timeout=timeout + 2.0,
+            )
         except Exception as exc:
             if "unknown instrumentation RPC method" in str(exc):
                 raise UnsupportedOperationError("backend RPC does not support resume_until_any_address") from exc
@@ -384,6 +395,9 @@ class QemuUserInstrumentedBackend:
         pc = result.get("pc")
         if isinstance(pc, str):
             self._state["pc"] = pc
+        if result.get("timed_out") is True:
+            self._record_stop_transition("break_at_addresses(timeout)", before_status, before_pc)
+            raise SessionTimeoutError("timed out waiting for requested breakpoint addresses")
         matched_pc = result.get("matched_pc")
         if isinstance(matched_pc, str):
             result["matched_address"] = matched_pc

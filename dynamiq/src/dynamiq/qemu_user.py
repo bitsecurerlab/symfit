@@ -227,7 +227,7 @@ class QemuUserProcessRunner:
             return
         _teardown_log(f"close start child_pid={self._process.pid} poll={self._process.poll()} sid={os.getsid(self._process.pid) if self._process.poll() is None else 'dead'}")
         if self._process.poll() is None:
-            self._terminate_process_group(self._process, signal.SIGTERM, timeout=2.0)
+            self._terminate_process_group(self._process, signal.SIGTERM, timeout=0.1)
             if self._process.poll() is None:
                 self._terminate_process_group(self._process, signal.SIGKILL, timeout=2.0)
         _teardown_log(f"close end child_pid={self._process.pid} poll={self._process.poll()}")

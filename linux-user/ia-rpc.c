@@ -2614,12 +2614,39 @@ static QDict *ia_handle_resume(int64_t id)
     return ia_make_ok_response(id, result);
 }
 
+static bool ia_cond_timedwait_deadline_locked(const struct timespec *deadline)
+{
+    int err;
+
+    assert(ia_state.cond.initialized);
+    err = pthread_cond_timedwait(&ia_state.cond.cond, &ia_state.lock.lock, deadline);
+    if (err == ETIMEDOUT) {
+        return false;
+    }
+    return true;
+}
+
+static struct timespec ia_deadline_from_ms(int64_t timeout_ms)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += timeout_ms / 1000;
+    ts.tv_nsec += (timeout_ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    return ts;
+}
+
 static QDict *ia_handle_pause(int64_t id)
 {
     QDict *result = qdict_new();
     const char *status = NULL;
     CPUState *cpu = NULL;
     bool request_exit = false;
+    bool timed_out = false;
 
     qemu_mutex_lock(&ia_state.lock);
     if (!ia_state.attached || !ia_state.current_cpu) {
@@ -2648,15 +2675,27 @@ static QDict *ia_handle_pause(int64_t id)
     }
 
     qemu_mutex_lock(&ia_state.lock);
-    while (ia_state.pause_pending &&
-           ia_state.exec_state != IA_EXEC_EXITED && 
-           !ia_state.shutting_down) {
-        qemu_cond_wait(&ia_state.cond, &ia_state.lock);
+    if (ia_state.pause_pending) {
+        struct timespec deadline = ia_deadline_from_ms(1000);
+        while (ia_state.pause_pending &&
+               ia_state.exec_state != IA_EXEC_EXITED &&
+               ia_state.exec_state != IA_EXEC_PAUSED &&
+               !ia_state.shutting_down) {
+            if (!ia_cond_timedwait_deadline_locked(&deadline)) {
+                timed_out = true;
+                ia_state.pause_pending = false;
+                ia_state.start_paused = false;
+                break;
+            }
+        }
     }
     status = ia_status_string_locked();
     qemu_mutex_unlock(&ia_state.lock);
 
     qdict_put_str(result, "status", status);
+    if (timed_out) {
+        qdict_put_bool(result, "timed_out", true);
+    }
     return ia_make_ok_response(id, result);
 }
 
@@ -2899,10 +2938,12 @@ static QDict *ia_handle_resume_until_address(int64_t id, QDict *params)
 {
     const char *addr_str;
     uint64_t address;
+    int64_t timeout_ms;
     uint64_t stop_pc;
     uint64_t last_insn_pc;
     uint64_t last_matched_pc;
     bool matched;
+    bool timed_out = false;
     const char *status;
     CPUState *cpu;
     g_autofree char *pc_hex = NULL;
@@ -2919,6 +2960,7 @@ static QDict *ia_handle_resume_until_address(int64_t id, QDict *params)
         qobject_unref(result);
         return ia_make_error_response(id, "invalid_params", "address must be a hex string");
     }
+    timeout_ms = qdict_get_try_int(params, "timeout_ms", 0);
 
     qemu_mutex_lock(&ia_state.lock);
     if (!ia_state.attached || !ia_state.current_cpu) {
@@ -2962,15 +3004,53 @@ static QDict *ia_handle_resume_until_address(int64_t id, QDict *params)
                 qemu_mutex_lock(&ia_state.lock);
             }
         }
-                qemu_cond_signal(&ia_state.cond);
+        qemu_cond_signal(&ia_state.cond);
     }
 
-    while (((ia_state.stop_address_enabled || ia_state.stop_address_set_enabled) || ia_state.pause_pending) &&
-           ia_state.exec_state != IA_EXEC_EXITED && ia_state.exec_state != IA_EXEC_PAUSED && 
-           !ia_state.shutting_down) {
-        qemu_cond_wait(&ia_state.cond, &ia_state.lock);
+    if (timeout_ms > 0) {
+        struct timespec deadline = ia_deadline_from_ms(timeout_ms);
+        while (((ia_state.stop_address_enabled || ia_state.stop_address_set_enabled) || ia_state.pause_pending) &&
+               ia_state.exec_state != IA_EXEC_EXITED && ia_state.exec_state != IA_EXEC_PAUSED &&
+               !ia_state.shutting_down) {
+            if (!ia_cond_timedwait_deadline_locked(&deadline)) {
+                timed_out = true;
+                ia_state.stop_address_enabled = false;
+                ia_state.stop_address_set_enabled = false;
+                ia_state.stop_address_count = 0;
+                ia_state.stop_address_matched = false;
+                ia_state.start_paused = true;
+                ia_state.run_requested = false;
+                ia_state.pause_pending = true;
+                ia_update_active_flag_locked();
+                cpu = ia_state.current_cpu;
+                qemu_mutex_unlock(&ia_state.lock);
+                if (cpu) {
+                    cpu_exit(cpu);
+                }
+                qemu_mutex_lock(&ia_state.lock);
+                {
+                    struct timespec grace = ia_deadline_from_ms(250);
+                    while (ia_state.pause_pending &&
+                           ia_state.exec_state != IA_EXEC_EXITED &&
+                           ia_state.exec_state != IA_EXEC_PAUSED &&
+                           !ia_state.shutting_down) {
+                        if (!ia_cond_timedwait_deadline_locked(&grace)) {
+                            ia_state.pause_pending = false;
+                            ia_state.start_paused = false;
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    } else {
+        while (((ia_state.stop_address_enabled || ia_state.stop_address_set_enabled) || ia_state.pause_pending) &&
+               ia_state.exec_state != IA_EXEC_EXITED && ia_state.exec_state != IA_EXEC_PAUSED &&
+               !ia_state.shutting_down) {
+            qemu_cond_wait(&ia_state.cond, &ia_state.lock);
+        }
     }
-
 
     stop_pc = ia_state.last_block_pc;
     last_insn_pc = ia_state.last_insn_pc;
@@ -2986,6 +3066,9 @@ static QDict *ia_handle_resume_until_address(int64_t id, QDict *params)
 
     qdict_put_str(result, "status", status);
     qdict_put_bool(result, "matched", matched);
+    if (timed_out) {
+        qdict_put_bool(result, "timed_out", true);
+    }
     pc_hex = g_strdup_printf("0x%" PRIx64, stop_pc);
     qdict_put_str(result, "pc", pc_hex);
     last_insn_hex = g_strdup_printf("0x%" PRIx64, last_insn_pc);
@@ -3000,10 +3083,12 @@ static QDict *ia_handle_resume_until_any_address(int64_t id, QDict *params)
     QList *addresses;
     const QListEntry *entry;
     size_t count = 0;
+    int64_t timeout_ms;
     uint64_t stop_pc;
     uint64_t last_insn_pc;
     uint64_t last_matched_pc;
     bool matched;
+    bool timed_out = false;
     const char *status;
     CPUState *cpu;
     g_autofree char *pc_hex = NULL;
@@ -3020,6 +3105,7 @@ static QDict *ia_handle_resume_until_any_address(int64_t id, QDict *params)
         qobject_unref(result);
         return ia_make_error_response(id, "invalid_params", "addresses must be a list");
     }
+    timeout_ms = qdict_get_try_int(params, "timeout_ms", 0);
 
     qemu_mutex_lock(&ia_state.lock);
     if (!ia_state.attached || !ia_state.current_cpu) {
@@ -3085,13 +3171,60 @@ static QDict *ia_handle_resume_until_any_address(int64_t id, QDict *params)
         ia_state.run_requested = true;
         ia_state.exec_state = IA_EXEC_RUNNING;
         ia_update_active_flag_locked();
+        if (atomic_read(&ia_instrumentation_active)) {
+            CPUState *flush_cpu = ia_state.current_cpu;
+            if (flush_cpu) {
+                qemu_mutex_unlock(&ia_state.lock);
+                tb_flush(flush_cpu);
+                qemu_mutex_lock(&ia_state.lock);
+            }
+        }
         qemu_cond_signal(&ia_state.cond);
     }
 
-    while (((ia_state.stop_address_enabled || ia_state.stop_address_set_enabled) || ia_state.pause_pending) &&
-           ia_state.exec_state != IA_EXEC_EXITED &&
-           !ia_state.shutting_down) {
-        qemu_cond_wait(&ia_state.cond, &ia_state.lock);
+    if (timeout_ms > 0) {
+        struct timespec deadline = ia_deadline_from_ms(timeout_ms);
+        while (((ia_state.stop_address_enabled || ia_state.stop_address_set_enabled) || ia_state.pause_pending) &&
+               ia_state.exec_state != IA_EXEC_EXITED && ia_state.exec_state != IA_EXEC_PAUSED &&
+               !ia_state.shutting_down) {
+            if (!ia_cond_timedwait_deadline_locked(&deadline)) {
+                timed_out = true;
+                ia_state.stop_address_enabled = false;
+                ia_state.stop_address_set_enabled = false;
+                ia_state.stop_address_count = 0;
+                ia_state.stop_address_matched = false;
+                ia_state.start_paused = true;
+                ia_state.run_requested = false;
+                ia_state.pause_pending = true;
+                ia_update_active_flag_locked();
+                cpu = ia_state.current_cpu;
+                qemu_mutex_unlock(&ia_state.lock);
+                if (cpu) {
+                    cpu_exit(cpu);
+                }
+                qemu_mutex_lock(&ia_state.lock);
+                {
+                    struct timespec grace = ia_deadline_from_ms(250);
+                    while (ia_state.pause_pending &&
+                           ia_state.exec_state != IA_EXEC_EXITED &&
+                           ia_state.exec_state != IA_EXEC_PAUSED &&
+                           !ia_state.shutting_down) {
+                        if (!ia_cond_timedwait_deadline_locked(&grace)) {
+                            ia_state.pause_pending = false;
+                            ia_state.start_paused = false;
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    } else {
+        while (((ia_state.stop_address_enabled || ia_state.stop_address_set_enabled) || ia_state.pause_pending) &&
+               ia_state.exec_state != IA_EXEC_EXITED && ia_state.exec_state != IA_EXEC_PAUSED &&
+               !ia_state.shutting_down) {
+            qemu_cond_wait(&ia_state.cond, &ia_state.lock);
+        }
     }
 
     stop_pc = ia_state.last_block_pc;
@@ -3108,6 +3241,9 @@ static QDict *ia_handle_resume_until_any_address(int64_t id, QDict *params)
 
     qdict_put_str(result, "status", status);
     qdict_put_bool(result, "matched", matched);
+    if (timed_out) {
+        qdict_put_bool(result, "timed_out", true);
+    }
     pc_hex = g_strdup_printf("0x%" PRIx64, stop_pc);
     qdict_put_str(result, "pc", pc_hex);
     last_insn_hex = g_strdup_printf("0x%" PRIx64, last_insn_pc);
@@ -3865,42 +4001,63 @@ static QDict *ia_handle_disassemble(int64_t id, QDict *params)
         g_autofree char *addr_hex = NULL;
         g_autofree char *bytes_hex = NULL;
         g_autofree char *text_repr = NULL;
+        uint64_t insn_addr = cur_pc;
+        size_t insn_size = 0;
+        const uint8_t *insn_bytes = buf;
 
         if (cpu_memory_rw_debug(cpu, cur_pc, buf, sizeof(buf), 0) != 0) {
-            if (i == 0) {
-                cs_free(insn, 1);
-                cs_close(&handle);
-                qobject_unref(instructions);
-                qobject_unref(result);
-                return ia_make_error_response(id, "invalid_address", "guest memory read failed during disassembly");
+            code_size = 0;
+            while (code_size < sizeof(buf) &&
+                   cpu_memory_rw_debug(cpu, cur_pc + code_size, buf + code_size, 1, 0) == 0) {
+                code_size++;
             }
-            break;
+            if (code_size == 0) {
+                if (i == 0) {
+                    cs_free(insn, 1);
+                    cs_close(&handle);
+                    qobject_unref(instructions);
+                    qobject_unref(result);
+                    return ia_make_error_response(id, "invalid_address", "guest memory read failed during disassembly");
+                }
+                break;
+            }
         }
-        if (!cs_disasm_iter(handle, &code, &code_size, &pc, insn)) {
-            if (i == 0) {
-                cs_free(insn, 1);
-                cs_close(&handle);
-                qobject_unref(instructions);
-                qobject_unref(result);
-                return ia_make_error_response(id, "invalid_address", "failed to disassemble requested address");
+        if (cs_disasm_iter(handle, &code, &code_size, &pc, insn)) {
+            insn_addr = insn->address;
+            insn_size = insn->size;
+            insn_bytes = insn->bytes;
+            if (insn->op_str[0] != '\0') {
+                text_repr = g_strdup_printf("%s %s", insn->mnemonic, insn->op_str);
+            } else {
+                text_repr = g_strdup(insn->mnemonic);
             }
-            break;
+        } else if (arch == CS_ARCH_X86 && code_size >= 4 &&
+                   buf[0] == 0xf3 && buf[1] == 0x0f && buf[2] == 0x1e &&
+                   (buf[3] == 0xfa || buf[3] == 0xfb)) {
+            /* Bundled Capstone predates Intel CET endbr64/endbr32 encodings. */
+            insn_addr = cur_pc;
+            insn_size = 4;
+            insn_bytes = buf;
+            text_repr = g_strdup(buf[3] == 0xfa ? "endbr64" : "endbr32");
+            pc = cur_pc + 4;
+        } else {
+            /* Readable memory with an unrecognized encoding: emit .byte like objdump. */
+            insn_addr = cur_pc;
+            insn_size = 1;
+            insn_bytes = buf;
+            text_repr = g_strdup_printf(".byte 0x%02x", buf[0]);
+            pc = cur_pc + 1;
         }
 
         entry = qdict_new();
-        addr_hex = g_strdup_printf("0x%" PRIx64, insn->address);
-        bytes_hex = g_malloc0((size_t)insn->size * 2 + 1);
-        for (size_t j = 0; j < insn->size; j++) {
-            sprintf(bytes_hex + (j * 2), "%02x", insn->bytes[j]);
-        }
-        if (insn->op_str[0] != '\0') {
-            text_repr = g_strdup_printf("%s %s", insn->mnemonic, insn->op_str);
-        } else {
-            text_repr = g_strdup(insn->mnemonic);
+        addr_hex = g_strdup_printf("0x%" PRIx64, insn_addr);
+        bytes_hex = g_malloc0(insn_size * 2 + 1);
+        for (size_t j = 0; j < insn_size; j++) {
+            sprintf(bytes_hex + (j * 2), "%02x", insn_bytes[j]);
         }
 
         qdict_put_str(entry, "address", addr_hex);
-        qdict_put_int(entry, "size", insn->size);
+        qdict_put_int(entry, "size", insn_size);
         qdict_put_str(entry, "bytes", bytes_hex);
         qdict_put_str(entry, "text", text_repr);
         qlist_append(instructions, entry);
