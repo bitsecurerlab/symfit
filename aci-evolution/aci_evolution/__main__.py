@@ -12,6 +12,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from .runner.agy import AgyHarness, AgyProposalHarness
 from .runner.codex import CodexHarness, CodexProposalHarness
 from .runner.contracts import RunSpec
 from .runner.batch import run_batch
@@ -651,11 +652,23 @@ def main(argv: list[str] | None = None) -> int:
             ))
             public_tasks[task_id] = config_path_value(str(entry["public_task"]))
         batch_path = artifacts / str(config.get("batch_record", "batch.json"))
-        summary = run_batch(specs, harness=CodexHarness(
-                                repo_root=args.repo_root,
-                                codex_executable=str(config.get("codex", "codex")),
-                                outer_sandbox=configured_outer_sandbox(
-                                    config.get("outer_sandbox"), base_dir=base)),
+        harness_kind = str(config.get("harness", "codex"))
+        outer_sandbox = configured_outer_sandbox(config.get("outer_sandbox"), base_dir=base)
+        if harness_kind == "agy":
+            harness: Any = AgyHarness(
+                repo_root=args.repo_root,
+                agy_executable=str(config.get("agy", "agy")),
+                outer_sandbox=outer_sandbox,
+            )
+        elif harness_kind == "codex":
+            harness = CodexHarness(
+                repo_root=args.repo_root,
+                codex_executable=str(config.get("codex", "codex")),
+                outer_sandbox=outer_sandbox,
+            )
+        else:
+            raise ValueError(f"unsupported harness: {harness_kind!r}")
+        summary = run_batch(specs, harness=harness,
                             public_tasks=public_tasks, grade=grade, max_runs=max_runs,
                             batch_path=batch_path, resume=args.resume)
         print(json.dumps({"batch_record": str(batch_path), "runs": summary["runs"]}, indent=2))

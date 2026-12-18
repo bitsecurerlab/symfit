@@ -3,9 +3,19 @@
   "properties": {
     "schema_version": {"const": 1},
     "model": {"type": "string", "minLength": 1},
+    "harness": {"enum": ["codex", "agy"]},
     "codex": {"type": "string"},
+    "agy": {"type": "string"},
     "outer_sandbox": {
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"const": "agy_sandbox"}
+          },
+          "required": ["kind"],
+          "additionalProperties": false
+        },
         {
           "type": "object",
           "properties": {

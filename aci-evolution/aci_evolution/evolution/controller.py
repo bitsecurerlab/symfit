@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Callable
 
+from ..runner.agy import AgyHarness, AgyProposalHarness
 from ..runner.batch import run_batch
 from ..runner.codex import CodexHarness, CodexProposalHarness
 from ..runner.contracts import AgentHarness, RunSpec
@@ -60,6 +61,9 @@ def load_config(path: Path, *, benchmark_catalog: Path | None = None) -> tuple[d
     if config.get("reasoning_effort") is not None and (
             not isinstance(config["reasoning_effort"], str) or not config["reasoning_effort"]):
         raise ValueError("reasoning_effort must be a non-empty string when provided")
+    harness_kind = config.get("harness", "codex")
+    if harness_kind not in ("codex", "agy"):
+        raise ValueError(f"unsupported harness: {harness_kind!r}")
     family_owner: dict[str, str] = {}
     task_owner: dict[str, str] = {}
     for split in SPLITS:
@@ -138,12 +142,24 @@ def run_evolution(config_path: Path, *, repo_root: Path,
         return state
     state["status"] = "running"
     _save_state(state_path, state)
-    solver_harness = solver_harness or CodexHarness(
-        repo_root=repo_root, codex_executable=str(config.get("codex", "codex")),
-        outer_sandbox=configured_outer_sandbox(config.get("outer_sandbox"), base_dir=base))
-    proposal_harness = proposal_harness or CodexProposalHarness(
-        codex_executable=str(config.get("codex", "codex")),
-        outer_sandbox=configured_outer_sandbox(config.get("outer_sandbox"), base_dir=base))
+    harness_kind = str(config.get("harness", "codex"))
+    outer_sandbox = configured_outer_sandbox(config.get("outer_sandbox"), base_dir=base)
+    if solver_harness is None:
+        solver_harness = (
+            AgyHarness(repo_root=repo_root, agy_executable=str(config.get("agy", "agy")),
+                       outer_sandbox=outer_sandbox)
+            if harness_kind == "agy" else
+            CodexHarness(repo_root=repo_root, codex_executable=str(config.get("codex", "codex")),
+                         outer_sandbox=outer_sandbox)
+        )
+    if proposal_harness is None:
+        proposal_harness = (
+            AgyProposalHarness(agy_executable=str(config.get("agy", "agy")),
+                               outer_sandbox=outer_sandbox)
+            if harness_kind == "agy" else
+            CodexProposalHarness(codex_executable=str(config.get("codex", "codex")),
+                                 outer_sandbox=outer_sandbox)
+        )
     runtime_validate = runtime_validate or validate_runtime_bundle
     qemu = resolve(config["qemu_user_path"])
     repeats = int(config.get("repeats", 1))
@@ -443,10 +459,17 @@ def run_final_evaluation(config_path: Path, state_path: Path, *, repo_root: Path
     evolved_specs, evolved_public = _prepare_specs(
         tasks, split="final-evolved", interface_dir=frozen_dir,
         interface_digest=frozen_hash, generation=0, **common)
-    solver_harness = solver_harness or CodexHarness(
-        repo_root=repo_root, codex_executable=str(config.get("codex", "codex")),
-        outer_sandbox=configured_outer_sandbox(
-            config.get("outer_sandbox"), base_dir=config_path.resolve().parent))
+    harness_kind = str(config.get("harness", "codex"))
+    outer_sandbox = configured_outer_sandbox(
+        config.get("outer_sandbox"), base_dir=config_path.resolve().parent)
+    if solver_harness is None:
+        solver_harness = (
+            AgyHarness(repo_root=repo_root, agy_executable=str(config.get("agy", "agy")),
+                       outer_sandbox=outer_sandbox)
+            if harness_kind == "agy" else
+            CodexHarness(repo_root=repo_root, codex_executable=str(config.get("codex", "codex")),
+                         outer_sandbox=outer_sandbox)
+        )
     baseline_path = artifacts / "final-evaluation" / "baseline-batch.json"
     evolved_path = artifacts / "final-evaluation" / "evolved-batch.json"
     baseline_batch = run_batch(baseline_specs, harness=solver_harness,

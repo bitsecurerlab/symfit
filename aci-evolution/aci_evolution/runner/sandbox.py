@@ -10,6 +10,11 @@ from typing import Any, Callable
 
 
 @dataclass(frozen=True)
+class AgySandbox:
+    """Built-in Antigravity CLI (--sandbox --no-server) command isolation."""
+
+
+@dataclass(frozen=True)
 class BubblewrapSandbox:
     controller_home: Path
 
@@ -77,10 +82,15 @@ class BubblewrapSandbox:
         return [*args, "--chdir", str(workspace), "--", str(codex), "exec", *profile_args, *command[2:]]
 
 
-def configured_outer_sandbox(config: dict[str, Any] | None, *, base_dir: Path) -> Callable[[list[str]], list[str]] | BubblewrapSandbox | None:
-    """Load a hash-pinned argv wrapper from benchmark-run configuration."""
+def configured_outer_sandbox(config: dict[str, Any] | None, *, base_dir: Path) -> Callable[[list[str]], list[str]] | BubblewrapSandbox | AgySandbox | None:
+    """Load a hash-pinned argv wrapper or built-in sandbox from configuration."""
     if config is None:
         return None
+    if config.get("kind") == "agy_sandbox":
+        unknown = set(config) - {"kind"}
+        if unknown:
+            raise ValueError(f"unsupported agy_sandbox outer_sandbox fields: {sorted(unknown)}")
+        return AgySandbox()
     if config.get("kind") == "bubblewrap":
         unknown = set(config) - {"kind", "controller_home"}
         if unknown:

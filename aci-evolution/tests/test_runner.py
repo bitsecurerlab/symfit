@@ -13,12 +13,13 @@ import sys
 from unittest import mock
 from pathlib import Path
 
+from aci_evolution.runner.agy import AgyHarness, AgyProposalHarness
 from aci_evolution.runner.codex import CodexHarness, CodexProposalHarness, build_codex_command
 from aci_evolution.runner.batch import run_batch
 from aci_evolution.runner.contracts import RunResult, RunSpec
 from aci_evolution.runner.interface import interface_hash, mcp_interface_hash
 from aci_evolution.runner.workspace import prepare_public_workspace
-from aci_evolution.runner.sandbox import BubblewrapSandbox, configured_outer_sandbox
+from aci_evolution.runner.sandbox import AgySandbox, BubblewrapSandbox, configured_outer_sandbox
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -631,6 +632,48 @@ class RunnerSmokeTest(unittest.TestCase):
             self.assertIn('"output_tokens":3', events)
             record = json.loads((artifacts / "mock-run" / "run-result.json").read_text())
             self.assertFalse(record["token_budget_enforced"])
+
+    def test_agy_harness_stages_mcp_plugin_and_captures_stream_json_without_model_call(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aci-agy-harness-") as temporary:
+            root = Path(temporary)
+            workspace = self._public_task(root)
+            (workspace / "answer").mkdir()
+            (workspace / "interface").mkdir()
+            artifacts = root / "artifacts"
+            artifacts.mkdir()
+            qemu = root / "symfit-x86_64"
+            qemu.write_bytes(b"qemu")
+            fake = root / "fake-agy"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "ws = pathlib.Path.cwd()\n"
+                "mcp = json.loads((ws / '.agents/plugins/dynamiq/mcp_config.json').read_text())\n"
+                "assert 'dynamiq' in mcp['mcpServers']\n"
+                "(ws / 'answer' / 'input.bin').write_bytes(b'Q')\n"
+                "print(json.dumps({'event':'step_update','step_update':{'step_type':'thought','text':'secret thought'}}))\n"
+                "print(json.dumps({'event':'step_update','step_update':{'step_type':'agent_response','state':'DONE','usage':{'input_tokens':100,'output_tokens':25}}}))\n"
+                "print(json.dumps({'event':'result','result':{'status':'SUCCESS','response':'{\"status\":\"artifact_written\",\"artifact_path\":\"answer/input.bin\",\"notes\":\"ok\"}'}}))\n"
+            )
+            fake.chmod(0o755)
+            baseline = Path(__file__).resolve().parents[1] / "interface" / "baseline"
+            spec = RunSpec("case_0001", interface_hash(REPO_ROOT, baseline), workspace, artifacts,
+                           "claude-opus-5-5-medium", "agy-mock", time_limit_s=30,
+                           qemu_user_path=qemu, interface_dir=baseline)
+            with self.assertRaisesRegex(RuntimeError, "outer_sandbox"):
+                AgyHarness(repo_root=REPO_ROOT, agy_executable=str(fake)).run(spec)
+            sandbox = configured_outer_sandbox({"kind": "agy_sandbox"}, base_dir=root)
+            self.assertIsInstance(sandbox, AgySandbox)
+            result = AgyHarness(repo_root=REPO_ROOT, agy_executable=str(fake),
+                                outer_sandbox=sandbox).run(spec)
+            self.assertEqual(result.status, "completed")
+            self.assertEqual(result.input_tokens, 100)
+            self.assertEqual(result.output_tokens, 25)
+            self.assertEqual(result.artifact_paths[0].read_bytes(), b"Q")
+            events = result.harness_log.read_text()
+            self.assertNotIn("secret thought", events)
+            self.assertIn('"input_tokens":100', events)
+            self.assertTrue((artifacts / "agy-mock" / "final-message.json").is_file())
 
 
 if __name__ == "__main__":
