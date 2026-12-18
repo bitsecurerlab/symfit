@@ -350,6 +350,14 @@ def workflow_tool_specs() -> list[dict[str, Any]]:
                         "default": True,
                         "description": "Whether to taint stdin bytes symbolically for SymFit.",
                     },
+                    "close_stdin": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": (
+                            "If true (default), close the target's stdin pipe after writing the "
+                            "seed buffer so programs reading until EOF do not block until timeout."
+                        ),
+                    },
                     "timeout": {
                         "type": "number",
                         "minimum": 0.5,
@@ -799,6 +807,15 @@ def _start_target(
         return session.start(target, **kwargs)
 
 
+def _safe_close_stdin(session: Any) -> None:
+    close_fn = getattr(session, "close_stdin", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
 def _safe_get_constraints(session: Any, limit: int) -> list[dict[str, Any]]:
     try:
         resp = session.recent_path_constraints(limit=limit)
@@ -843,6 +860,7 @@ def _run_probe_stdin(arguments: dict[str, Any], session: Any) -> dict[str, Any]:
     cwd = arguments.get("cwd")
     seed_bytes = _build_seed_bytes(arguments, session=session, target=target)
     symbolic = bool(arguments.get("symbolic", True))
+    close_stdin = bool(arguments.get("close_stdin", True))
     timeout = _clamp_float(arguments.get("timeout"), _DEFAULT_STEP_TIMEOUT, 0.5, _MAX_STEP_TIMEOUT)
     constraint_limit = _clamp_int(
         arguments.get("constraint_limit"),
@@ -855,6 +873,8 @@ def _run_probe_stdin(arguments: dict[str, Any], session: Any) -> dict[str, Any]:
 
     _start_target(session, target, target_args, cwd)
     session.write_stdin(seed_bytes, symbolic=symbolic)
+    if close_stdin:
+        _safe_close_stdin(session)
 
     matched = False
     matched_address: str | None = None
@@ -997,6 +1017,8 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
     solves = 0
     sat_solves = 0
     unsat_solves = 0
+    solve_errors = 0
+    last_solve_error: str | None = None
     timeouts = 0
     merged_candidates = 0
     continuations_queued = 0
@@ -1053,6 +1075,7 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
 
         _start_target(session, target, target_args, cwd)
         session.write_stdin(item.data, symbolic=True)
+        _safe_close_stdin(session)
 
         remaining = max(0.5, time_budget_s - (time.monotonic() - t0))
         run_timeout = min(step_timeout, remaining)
@@ -1086,6 +1109,7 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                         "solves": solves,
                         "sat_solves": sat_solves,
                         "unsat_solves": unsat_solves,
+                        "solve_errors": solve_errors,
                         "timeouts": timeouts,
                         "merged_candidates": merged_candidates,
                         "continuations_queued": continuations_queued,
@@ -1352,7 +1376,9 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                 solves += 1
                 try:
                     solve_resp = session.solve_path_constraint(str(label), negate=True)
-                except Exception:
+                except Exception as exc:
+                    solve_errors += 1
+                    last_solve_error = f"{type(exc).__name__}: {exc}"
                     unsat_solves += 1
                     pc_unsat_counts[pc_norm] = pc_unsat_counts.get(pc_norm, 0) + 1
                     solved_cache[solve_key] = None
@@ -1462,7 +1488,9 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                     solves += 1
                     try:
                         solve_resp = session.solve_path_constraint(str(l_label), negate=True)
-                    except Exception:
+                    except Exception as exc:
+                        solve_errors += 1
+                        last_solve_error = f"{type(exc).__name__}: {exc}"
                         unsat_solves += 1
                         pc_unsat_counts[l_pc] = pc_unsat_counts.get(l_pc, 0) + 1
                         solved_cache[l_solve_key] = None
@@ -1591,6 +1619,7 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
         "stop_reason": stop_reason,
         "last_run_stop_reason": last_stop_reason,
         "last_run_stop_error": last_stop_error,
+        "last_solve_error": last_solve_error,
         "best_input_hex": best_input.hex(),
         "best_input_utf8": best_input.decode("utf-8", errors="replace"),
         "best_input_length": len(best_input),
@@ -1602,6 +1631,7 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
             "solves": solves,
             "sat_solves": sat_solves,
             "unsat_solves": unsat_solves,
+            "solve_errors": solve_errors,
             "timeouts": timeouts,
             "merged_candidates": merged_candidates,
             "continuations_queued": continuations_queued,

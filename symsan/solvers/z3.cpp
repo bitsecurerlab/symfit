@@ -52,6 +52,7 @@ struct context_hash {
 };
 static std::unordered_map<trace_context, u16, context_hash> __branches;
 static const u16 MAX_BRANCH_COUNT = 16;
+static const u16 MAX_INTERACTIVE_BRANCH_COUNT = 4096;
 static const u64 MAX_GEP_INDEX = 0x10000;
 static std::unordered_set<uptr> __buffers;
 
@@ -1371,10 +1372,12 @@ __taint_trace_cmp(dfsan_label op1, dfsan_label op2, u32 size, u32 predicate,
     return 0;
 
   void *addr = __builtin_return_address(0);
+  const u16 branch_limit =
+      flags().solve_on_branch ? MAX_BRANCH_COUNT : MAX_INTERACTIVE_BRANCH_COUNT;
   auto itr = __branches.find({__taint_trace_callstack, cid});
   if (itr == __branches.end()) {
     itr = __branches.insert({{__taint_trace_callstack, cid}, 1}).first;
-  } else if (itr->second < MAX_BRANCH_COUNT) {
+  } else if (itr->second < branch_limit) {
     itr->second += 1;
   } else {
     return 0;
@@ -1400,10 +1403,12 @@ __taint_trace_cond(dfsan_label label, u8 r, u64 cid) {
     return;
 
   void *addr = __builtin_return_address(0);
+  const u16 branch_limit =
+      flags().solve_on_branch ? MAX_BRANCH_COUNT : MAX_INTERACTIVE_BRANCH_COUNT;
   auto itr = __branches.find({__taint_trace_callstack, cid});
   if (itr == __branches.end()) {
     itr = __branches.insert({{__taint_trace_callstack, cid}, 1}).first;
-  } else if (itr->second < MAX_BRANCH_COUNT) {
+  } else if (itr->second < branch_limit) {
     itr->second += 1;
   } else {
     return;

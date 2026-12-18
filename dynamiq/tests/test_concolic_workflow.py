@@ -733,6 +733,82 @@ class AciInterfaceTests(unittest.TestCase):
         self.assertEqual(bytes.fromhex(res["input_hex"])[:3], bytes([3, 5, 1]))
         self.assertGreater(res["stats"]["explore_pops"], 0)
 
+    def test_close_stdin_called_and_solve_errors_tracked(self) -> None:
+        class _CloseAndErrorSession:
+            def __init__(self) -> None:
+                self.close_stdin_calls = 0
+
+            def start(self, target: str, args=None, cwd=None) -> dict:
+                return {"ok": True, "command": "start", "result": {"target": target}, "state": {"status": "paused"}}
+
+            def close(self) -> dict:
+                return {"ok": True, "command": "close", "result": {}, "state": {"status": "closed"}}
+
+            def write_stdin(self, data: bytes, symbolic: bool = False) -> dict:
+                return {"ok": True, "command": "write_stdin", "result": {"written": len(data)}, "state": {"status": "paused"}}
+
+            def close_stdin(self) -> dict:
+                self.close_stdin_calls += 1
+                return {"ok": True, "command": "close_stdin", "result": {"closed": True}, "state": {"status": "paused"}}
+
+            def break_at_addresses(self, addresses, timeout: float = 5.0) -> dict:
+                return {
+                    "ok": True,
+                    "command": "break_at_addresses",
+                    "result": {"matched": False, "matched_address": None},
+                    "state": {"status": "paused", "pc": "0x401000"},
+                }
+
+            def recent_path_constraints(self, limit: int = 16) -> dict:
+                return {
+                    "ok": True,
+                    "command": "recent_path_constraints",
+                    "result": {
+                        "constraints": [
+                            {"label": "0x504", "pc": "0x401200", "taken": True, "expression": "(input(0) == 0)"}
+                        ]
+                    },
+                    "state": {"status": "paused"},
+                }
+
+            def solve_path_constraint(self, label: str, negate: bool = True) -> dict:
+                raise RuntimeError("solver_unknown: solver returned unknown")
+
+            def get_state(self) -> dict:
+                return {"ok": True, "command": "get_state", "result": {"status": "paused"}, "state": {"status": "paused"}}
+
+        session = _CloseAndErrorSession()
+        probe_default = call_tool(
+            "probe_stdin",
+            {"target": "/bin/mock_eof", "addresses": ["0x401999"], "input_length": 4},
+            session,
+        )
+        self.assertTrue(probe_default["ok"])
+        self.assertEqual(session.close_stdin_calls, 1)
+
+        call_tool(
+            "probe_stdin",
+            {"target": "/bin/mock_eof", "addresses": ["0x401999"], "input_length": 4, "close_stdin": False},
+            session,
+        )
+        self.assertEqual(session.close_stdin_calls, 1)
+
+        search_res = call_tool(
+            "concolic_search",
+            {
+                "target": "/bin/mock_eof",
+                "target_addresses": ["0x401999"],
+                "input_length": 4,
+                "max_iterations": 4,
+                "max_solves": 4,
+            },
+            session,
+        )
+        self.assertFalse(search_res["reached"])
+        self.assertGreaterEqual(session.close_stdin_calls, 2)
+        self.assertEqual(search_res["stats"]["solve_errors"], 1)
+        self.assertIn("solver returned unknown", search_res["last_solve_error"])
+
 
 if __name__ == "__main__":
     unittest.main()
