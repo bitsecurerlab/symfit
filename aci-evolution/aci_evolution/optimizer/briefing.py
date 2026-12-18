@@ -18,6 +18,7 @@ def summarize_trajectories(run_dirs: Sequence[Path], output_path: Path) -> dict[
     error_counts: Counter[str] = Counter()
     pairs: Counter[tuple[str, str]] = Counter()
     ext_outcomes: Counter[tuple[str, str, str]] = Counter()
+    large_args: dict[tuple[str, str], list[int]] = {}
     cases: list[dict[str, Any]] = []
     examples: list[dict[str, Any]] = []
 
@@ -35,6 +36,7 @@ def summarize_trajectories(run_dirs: Sequence[Path], output_path: Path) -> dict[
         pairs.update(zip(operations, operations[1:]))
         errors = [event for event in events if event.get("result_status") == "error"]
         error_counts.update(str(event.get("error_type") or "unknown") for event in errors)
+        max_ext_arg_chars = 0
         for event in events:
             if event.get("layer") == "aci_extension":
                 op_name = str(event.get("operation") or "aci_unknown")[:48]
@@ -44,7 +46,24 @@ def summarize_trajectories(run_dirs: Sequence[Path], output_path: Path) -> dict[
                 raw_stop = rs.get("stop_reason")
                 stop_tok = str(raw_stop) if isinstance(raw_stop, str) and _SAFE_TOKEN.match(raw_stop) else "none"
                 ext_outcomes[(op_name, reached_tok, stop_tok)] += 1
-        shell_cmds, static_cmds = _harness_shell_counts(run_dir / "harness.jsonl")
+                raw_args = event.get("args")
+                if isinstance(raw_args, dict):
+                    for param, val in raw_args.items():
+                        if param == "args" or not isinstance(param, str) or not _SAFE_TOKEN.match(param):
+                            continue
+                        if isinstance(val, str):
+                            vlen = len(val)
+                            if vlen > max_ext_arg_chars:
+                                max_ext_arg_chars = vlen
+                            if vlen >= 64:
+                                entry = large_args.setdefault((op_name, param), [0, 0])
+                                entry[0] += 1
+                                if vlen > entry[1]:
+                                    entry[1] = vlen
+        harness_metrics = _harness_metrics(run_dir / "harness.jsonl")
+        shell_cmds = harness_metrics["shell_command_count"]
+        static_cmds = harness_metrics["static_disassembly_commands"]
+        llm_errors = harness_metrics["llm_error_steps"]
         solve_calls = sum(1 for op in operations if op == "solve_path_constraint")
         constraint_calls = sum(1 for op in operations if op == "recent_path_constraints")
         cases.append({
@@ -60,6 +79,8 @@ def summarize_trajectories(run_dirs: Sequence[Path], output_path: Path) -> dict[
             "recent_path_constraints_calls": constraint_calls,
             "shell_command_count": shell_cmds,
             "static_disassembly_commands": static_cmds,
+            "llm_error_steps": llm_errors,
+            "max_extension_arg_chars": max_ext_arg_chars,
             "wall_time_s": run_result.get("wall_time_s"),
             "input_tokens": run_result.get("input_tokens"),
             "output_tokens": run_result.get("output_tokens"),
@@ -79,8 +100,13 @@ def summarize_trajectories(run_dirs: Sequence[Path], output_path: Path) -> dict[
         "succeeded_cases": sum(1 for c in cases if c.get("grade_status") == "success"),
         "failed_or_timed_out_cases": sum(1 for c in cases if c.get("grade_status") != "success"),
         "timed_out_cases": sum(1 for c in cases if c.get("run_status") == "timeout"),
+        "zero_api_call_timeouts": sum(
+            1 for c in cases if c.get("run_status") == "timeout" and (c.get("primitive_calls") or 0) == 0
+        ),
         "static_disassembly_fallback_cases": sum(1 for c in cases if (c.get("static_disassembly_commands") or 0) > 0),
         "total_solve_path_constraint_calls": sum(int(c.get("solve_path_constraint_calls") or 0) for c in cases),
+        "total_llm_error_steps": sum(int(c.get("llm_error_steps") or 0) for c in cases),
+        "cases_with_large_extension_args": sum(1 for c in cases if (c.get("max_extension_arg_chars") or 0) >= 128),
     }
     briefing = {
         "schema_version": 1,
@@ -95,6 +121,10 @@ def summarize_trajectories(run_dirs: Sequence[Path], output_path: Path) -> dict[
         "extension_outcomes": [
             {"operation": op, "reached": reached, "stop_reason": reason, "count": count}
             for (op, reached, reason), count in sorted(ext_outcomes.items(), key=lambda item: (-item[1], item[0]))[:20]
+        ],
+        "large_arg_parameters": [
+            {"operation": op, "parameter": param, "count": stats[0], "max_chars": stats[1]}
+            for (op, param), stats in sorted(large_args.items(), key=lambda item: (-item[1][1], -item[1][0], item[0]))[:20]
         ],
         "error_examples": examples[:20],
         "data_policy": "No answer bytes, binary contents, task source, private task IDs, or raw tool arguments included.",
@@ -145,12 +175,16 @@ def _read_api_log(path: Path) -> list[dict[str, Any]]:
 _STATIC_DISASM_TOKENS = ("objdump", "readelf", "nm ", "strings ", "radare2", "r2 ", "gdb ")
 
 
-def _harness_shell_counts(path: Path) -> tuple[int, int]:
+def _harness_metrics(path: Path) -> dict[str, int]:
+    metrics = {
+        "shell_command_count": 0,
+        "static_disassembly_commands": 0,
+        "llm_error_steps": 0,
+    }
     if not path.is_file():
-        return 0, 0
+        return metrics
     if path.stat().st_size > MAX_INPUT_LOG_BYTES:
-        return 0, 0
-    shell_cmds = static_cmds = 0
+        return metrics
     with path.open(encoding="utf-8") as stream:
         for line in stream:
             try:
@@ -160,11 +194,15 @@ def _harness_shell_counts(path: Path) -> tuple[int, int]:
             if not isinstance(event, dict):
                 continue
             su = event.get("step_update")
-            if isinstance(su, dict) and su.get("state") == "DONE" and su.get("tool_name") == "run_command":
+            if not isinstance(su, dict):
+                continue
+            if su.get("state") == "ERROR" and su.get("step_type") == "agent_response":
+                metrics["llm_error_steps"] += 1
+            elif su.get("state") == "DONE" and su.get("tool_name") == "run_command":
                 ti = su.get("tool_info")
                 params = ti.get("parameters") if isinstance(ti, dict) else None
                 cmd = str(params.get("CommandLine") if isinstance(params, dict) else "")
-                shell_cmds += 1
+                metrics["shell_command_count"] += 1
                 if any(tok in cmd for tok in _STATIC_DISASM_TOKENS):
-                    static_cmds += 1
-    return shell_cmds, static_cmds
+                    metrics["static_disassembly_commands"] += 1
+    return metrics

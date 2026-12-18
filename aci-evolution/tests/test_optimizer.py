@@ -71,6 +71,7 @@ class OptimizerPreparationTest(unittest.TestCase):
                     "layer": "aci_extension",
                     "operation": "aci_concolic_search",
                     "result_status": "ok",
+                    "args": {"args": [], "seed_hex": "ab" * 100, "target": "./target.elf"},
                     "result_summary": {
                         "reached": False,
                         "stop_reason": "max_iterations",
@@ -81,11 +82,16 @@ class OptimizerPreparationTest(unittest.TestCase):
                     "layer": "aci_extension",
                     "operation": "aci_concolic_search",
                     "result_status": "ok",
+                    "args": {"args": [], "seed_hex": "cd" * 40, "unsafe param": "z" * 200},
                     "result_summary": {
                         "reached": True,
                         "stop_reason": "unsafe secret value with spaces",
                     },
                 }),
+            ]) + "\n")
+            (run_dir / "harness.jsonl").write_text("\n".join([
+                json.dumps({"event": "step_update", "step_update": {"state": "ERROR", "step_type": "agent_response"}}),
+                json.dumps({"event": "step_update", "step_update": {"state": "ERROR", "step_type": "agent_response"}}),
             ]) + "\n")
             output = root / "briefing.json"
             result = summarize_trajectories([run_dir], output)
@@ -93,8 +99,17 @@ class OptimizerPreparationTest(unittest.TestCase):
                 {"operation": "aci_concolic_search", "reached": "false", "stop_reason": "max_iterations", "count": 1},
                 {"operation": "aci_concolic_search", "reached": "true", "stop_reason": "none", "count": 1},
             ])
+            self.assertEqual(result["large_arg_parameters"], [
+                {"operation": "aci_concolic_search", "parameter": "seed_hex", "count": 2, "max_chars": 200},
+            ])
+            self.assertEqual(result["cases"][0]["llm_error_steps"], 2)
+            self.assertEqual(result["cases"][0]["max_extension_arg_chars"], 200)
+            self.assertEqual(result["summary"]["total_llm_error_steps"], 2)
+            self.assertEqual(result["summary"]["cases_with_large_extension_args"], 1)
             rendered = output.read_text()
             self.assertNotIn("deadbeef", rendered)
+            self.assertNotIn("abababab", rendered)
+            self.assertNotIn("unsafe param", rendered)
             self.assertNotIn("unsafe secret value", rendered)
 
     def test_optimizer_workspace_contains_only_curated_inputs(self) -> None:
