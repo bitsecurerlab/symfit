@@ -18,6 +18,7 @@ def summarize_trajectories(run_dirs: Sequence[Path], output_path: Path) -> dict[
     error_counts: Counter[str] = Counter()
     pairs: Counter[tuple[str, str]] = Counter()
     ext_outcomes: Counter[tuple[str, str, str]] = Counter()
+    ext_stats: dict[str, dict[str, int]] = {}
     large_args: dict[tuple[str, str], list[int]] = {}
     cases: list[dict[str, Any]] = []
     examples: list[dict[str, Any]] = []
@@ -47,6 +48,34 @@ def summarize_trajectories(run_dirs: Sequence[Path], output_path: Path) -> dict[
                 stop_tok = str(raw_stop) if isinstance(raw_stop, str) and _SAFE_TOKEN.match(raw_stop) else "none"
                 ext_outcomes[(op_name, reached_tok, stop_tok)] += 1
                 raw_args = event.get("args")
+                stats_obj = rs.get("stats") if isinstance(rs.get("stats"), dict) else {}
+                agg = ext_stats.setdefault(op_name, {
+                    "calls": 0,
+                    "reached_count": 0,
+                    "total_iterations": 0,
+                    "total_solves": 0,
+                    "total_unsat_solves": 0,
+                    "max_constraint_depth_observed": 0,
+                    "saturated_depth_calls": 0,
+                })
+                agg["calls"] += 1
+                if reached is True:
+                    agg["reached_count"] += 1
+                if isinstance(stats_obj.get("iterations"), int):
+                    agg["total_iterations"] += stats_obj["iterations"]
+                if isinstance(stats_obj.get("solves"), int):
+                    agg["total_solves"] += stats_obj["solves"]
+                if isinstance(stats_obj.get("unsat_solves"), int):
+                    agg["total_unsat_solves"] += stats_obj["unsat_solves"]
+                obs_depth = stats_obj.get("max_constraint_depth")
+                if not isinstance(obs_depth, int):
+                    obs_depth = rs.get("best_constraint_depth") if isinstance(rs.get("best_constraint_depth"), int) else 0
+                if obs_depth > agg["max_constraint_depth_observed"]:
+                    agg["max_constraint_depth_observed"] = obs_depth
+                clim = raw_args.get("constraint_limit") if isinstance(raw_args, dict) else None
+                eff_limit = clim if isinstance(clim, int) and clim > 0 else 64
+                if reached is False and obs_depth >= eff_limit:
+                    agg["saturated_depth_calls"] += 1
                 if isinstance(raw_args, dict):
                     for param, val in raw_args.items():
                         if param == "args" or not isinstance(param, str) or not _SAFE_TOKEN.match(param):
@@ -122,6 +151,7 @@ def summarize_trajectories(run_dirs: Sequence[Path], output_path: Path) -> dict[
             {"operation": op, "reached": reached, "stop_reason": reason, "count": count}
             for (op, reached, reason), count in sorted(ext_outcomes.items(), key=lambda item: (-item[1], item[0]))[:20]
         ],
+        "extension_stats": dict(sorted(ext_stats.items())),
         "large_arg_parameters": [
             {"operation": op, "parameter": param, "count": stats[0], "max_chars": stats[1]}
             for (op, param), stats in sorted(large_args.items(), key=lambda item: (-item[1][1], -item[1][0], item[0]))[:20]

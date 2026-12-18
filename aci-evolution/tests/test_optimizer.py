@@ -71,11 +71,12 @@ class OptimizerPreparationTest(unittest.TestCase):
                     "layer": "aci_extension",
                     "operation": "aci_concolic_search",
                     "result_status": "ok",
-                    "args": {"args": [], "seed_hex": "ab" * 100, "target": "./target.elf"},
+                    "args": {"args": [], "seed_hex": "ab" * 100, "target": "./target.elf", "constraint_limit": 64},
                     "result_summary": {
                         "reached": False,
                         "stop_reason": "max_iterations",
                         "best_input_hex": "deadbeef",
+                        "stats": {"iterations": 40, "solves": 80, "unsat_solves": 2, "max_constraint_depth": 64},
                     },
                 }),
                 json.dumps({
@@ -102,6 +103,17 @@ class OptimizerPreparationTest(unittest.TestCase):
             self.assertEqual(result["large_arg_parameters"], [
                 {"operation": "aci_concolic_search", "parameter": "seed_hex", "count": 2, "max_chars": 200},
             ])
+            self.assertEqual(result["extension_stats"], {
+                "aci_concolic_search": {
+                    "calls": 2,
+                    "reached_count": 1,
+                    "total_iterations": 40,
+                    "total_solves": 80,
+                    "total_unsat_solves": 2,
+                    "max_constraint_depth_observed": 64,
+                    "saturated_depth_calls": 1,
+                },
+            })
             self.assertEqual(result["cases"][0]["llm_error_steps"], 2)
             self.assertEqual(result["cases"][0]["max_extension_arg_chars"], 200)
             self.assertEqual(result["summary"]["total_llm_error_steps"], 2)

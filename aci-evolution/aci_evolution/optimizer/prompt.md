@@ -17,13 +17,17 @@ input structure, length, and avoid addresses, and when symbolic solving is
 effective versus when another approach may fit better) — do not force blind tool
 calls when a quick inspection helps choose better parameters or strategy.
 
-Also inspect tool-call ergonomics in `development-briefing.json`
-(`extension_outcomes`, `large_arg_parameters`, `llm_error_steps`,
+Also inspect tool-call ergonomics and search progress in `development-briefing.json`
+(`extension_outcomes`, `extension_stats`, `large_arg_parameters`, `llm_error_steps`,
 `max_extension_arg_chars`, `zero_api_call_timeouts`). Avoid forcing the LLM to
 synthesize large literal hex/byte buffers in tool arguments (which wastes
 tokens, invites byte-count mistakes, and can stall model generation) when
 compact declarative parameters (such as exact byte length, fill byte / binary
-zero default, or concise seed options) can express the same seed cleanly.
+zero default, or concise seed options) can express the same seed cleanly. When
+`extension_outcomes` and `extension_stats` show search stopping at `max_solves`
+or `max_iterations` with `saturated_depth_calls > 0` (constraint depth hitting
+`constraint_limit`), improve frontier prioritization and branching so search
+keeps making forward progress even when the newest-constraint window saturates.
 
 State a general hypothesis for unseen programs and implement a clean, focused
 change in `candidate/`. Preserve the base Dynamiq MCP tools and existing
