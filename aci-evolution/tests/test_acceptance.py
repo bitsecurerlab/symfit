@@ -61,6 +61,22 @@ class AcceptancePolicyTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different model"):
             decide_candidate(incumbent, candidate)
 
+    def test_defers_on_mcp_transport_error_and_rejects_dynamiq_skip(self) -> None:
+        incumbent = _batch("a" * 64, [True], wall=100)
+        candidate = _batch("b" * 64, [True], wall=50)
+        candidate["runs"][0]["mcp_transport_error_count"] = 2
+        res = decide_candidate(incumbent, candidate)
+        self.assertEqual(res["decision"], "defer")
+        self.assertTrue(any("mcp_transport_error" in item for item in res["infrastructure_errors"]))
+
+        incumbent2 = _batch("a" * 64, [True], wall=100)
+        incumbent2["runs"][0]["dynamiq_used"] = True
+        candidate2 = _batch("b" * 64, [True], wall=50)
+        candidate2["runs"][0]["dynamiq_used"] = False
+        res2 = decide_candidate(incumbent2, candidate2)
+        self.assertEqual(res2["decision"], "reject")
+        self.assertIn("skipped Dynamiq", res2["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

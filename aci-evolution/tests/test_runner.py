@@ -737,6 +737,68 @@ class RunnerSmokeTest(unittest.TestCase):
                 self.assertEqual(r["api_error_count"], 0)
                 self.assertTrue(r["dynamiq_used"])
 
+    def test_mcp_adapter_proxy_works_on_slotted_session_and_detects_transport_errors(self) -> None:
+        from aci_evolution.runner.batch import _api_call_counts, _combine_api_counts, _harness_mcp_transport_errors
+
+        with tempfile.TemporaryDirectory(prefix="aci-slotted-proxy-") as temporary:
+            root = Path(temporary)
+            pkg = root / "aci_interface"
+            pkg.mkdir()
+            (pkg / "__init__.py").write_text(
+                "def mcp_tools():\n"
+                "    return [{'name':'aci_start_check','description':'d','inputSchema':{'type':'object','properties':{}}}]\n"
+                "def call_tool(name, arguments, session):\n"
+                "    return session.start('./target.elf')\n"
+            )
+            api_log = root / "dynamiq.jsonl"
+            hlog = root / "harness.jsonl"
+            hlog.write_text(
+                json.dumps({"event": "step_update", "step_update": {
+                    "state": "ERROR", "tool_name": "call_mcp_tool",
+                    "tool_info": {"error": {"message": "connection closed: calling \"tools/call\": EOF"}},
+                }}) + "\n"
+            )
+            self.assertEqual(_harness_mcp_transport_errors(hlog), 1)
+            close_only = root / "close-only.jsonl"
+            close_only.write_text(json.dumps({"operation": "close", "parent_call_id": None, "result_status": "ok"}) + "\n")
+            c, e, a = _api_call_counts(close_only)
+            _, _, used = _combine_api_counts(c, e, None, None, mcp_active=a)
+            self.assertFalse(used)
+
+            adapter_dir = REPO_ROOT / "aci-evolution" / "aci_evolution" / "runner"
+            dynamiq_src = REPO_ROOT / "dynamiq" / "src"
+            old_path = list(sys.path)
+            sys.path[:0] = [str(adapter_dir), str(dynamiq_src), str(root)]
+            try:
+                sys.modules.pop("mcp_adapter", None)
+                sys.modules.pop("aci_interface", None)
+                with mock.patch.dict(os.environ, {"DYNAMIQ_API_LOG": str(api_log), "DYNAMIQ_QEMU_USER": "/fake/symfit"}):
+                    import mcp_adapter
+                    from dynamiq.session import AnalysisSession
+
+                    seen_cfg = {}
+
+                    class FakeBackend:
+                        def start(self, target, args, cwd, qemu_config):
+                            seen_cfg.update(qemu_config or {})
+                        def capabilities(self):
+                            return {}
+                        def get_state(self):
+                            return {"session_status": "paused"}
+                        def close(self):
+                            pass
+
+                    server = mcp_adapter.InterfaceMcpServer()
+                    server._session = AnalysisSession(backend=FakeBackend())
+                    resp = server._call_tool("aci_start_check", {})
+                    self.assertFalse(resp.get("isError"), resp)
+                    self.assertTrue(seen_cfg.get("launch"))
+                    self.assertEqual(seen_cfg.get("qemu_user_path"), "/fake/symfit")
+            finally:
+                sys.path[:] = old_path
+                sys.modules.pop("mcp_adapter", None)
+                sys.modules.pop("aci_interface", None)
+
 
 if __name__ == "__main__":
     unittest.main()

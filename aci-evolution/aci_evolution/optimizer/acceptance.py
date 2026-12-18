@@ -36,6 +36,7 @@ def decide_candidate(incumbent_batch: dict[str, Any],
     token_observed = True
     api_calls_observed = api_errors_observed = True
 
+    skipped_dynamiq: list[str] = []
     for task_id in sorted(incumbent):
         left_runs = sorted(incumbent[task_id], key=lambda item: item["run_id"])
         right_runs = sorted(candidate[task_id], key=lambda item: item["run_id"])
@@ -47,6 +48,10 @@ def decide_candidate(incumbent_batch: dict[str, Any],
                     infra.append(f"{arm}:{run.get('run_id')}:{run.get('status')}")
                 if isinstance(run.get("grade"), dict) and run["grade"].get("status") == "infrastructure_error":
                     infra.append(f"{arm}:{run.get('run_id')}:grader_infrastructure_error")
+                if (run.get("mcp_transport_error_count") or 0) > 0:
+                    infra.append(f"{arm}:{run.get('run_id')}:mcp_transport_error")
+            if left.get("dynamiq_used") is True and right.get("dynamiq_used") is False:
+                skipped_dynamiq.append(task_id)
             left_ok = _success(left)
             right_ok = _success(right)
             baseline_successes += left_ok
@@ -82,6 +87,8 @@ def decide_candidate(incumbent_batch: dict[str, Any],
         decision, reason = "accept", "candidate improved reachability success without regression"
     elif candidate_successes < baseline_successes:
         decision, reason = "reject", "candidate solved fewer paired attempts"
+    elif skipped_dynamiq:
+        decision, reason = "reject", "candidate skipped Dynamiq on a paired task where incumbent used it"
     elif _reduced(baseline_wall, candidate_wall, 0.10) \
             and (not api_calls_observed or _within_regression(baseline_api, candidate_api, 0.10)) \
             and (not api_errors_observed or _within_regression(baseline_api_errors, candidate_api_errors, 0.10)) \

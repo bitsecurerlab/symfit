@@ -77,12 +77,16 @@ def run_batch(specs: Sequence[RunSpec], *, harness: AgentHarness,
         record["token_budget"] = spec.token_budget
         record["binary_sha256"] = binary_hash
         record["task_manifest_sha256"] = manifest_hash
-        mcp_calls, mcp_errors = _api_call_counts(result.api_log)
-        script_calls, script_errors = _api_call_counts(result.script_api_log)
+        mcp_calls, mcp_errors, mcp_active = _api_call_counts(result.api_log)
+        script_calls, script_errors, script_active = _api_call_counts(result.script_api_log)
+        transport_errors = _harness_mcp_transport_errors(result.harness_log)
         total_calls, total_errors, dynamiq_used = _combine_api_counts(
-            mcp_calls, mcp_errors, script_calls, script_errors)
+            mcp_calls, mcp_errors, script_calls, script_errors,
+            mcp_active=mcp_active, script_active=script_active,
+            transport_errors=transport_errors)
         record["mcp_api_call_count"] = mcp_calls
         record["mcp_api_error_count"] = mcp_errors
+        record["mcp_transport_error_count"] = transport_errors
         record["script_api_call_count"] = script_calls
         record["script_api_error_count"] = script_errors
         record["api_call_count"] = total_calls
@@ -112,18 +116,25 @@ def run_batch(specs: Sequence[RunSpec], *, harness: AgentHarness,
 
 def _combine_api_counts(mcp_calls: int | None, mcp_errors: int | None,
                         script_calls: int | None,
-                        script_errors: int | None) -> tuple[int | None, int | None, bool | None]:
+                        script_errors: int | None,
+                        *, mcp_active: int | None = None,
+                        script_active: int | None = None,
+                        transport_errors: int = 0) -> tuple[int | None, int | None, bool | None]:
     if mcp_calls is None and script_calls is None:
         return None, None, None
     total_calls = (mcp_calls or 0) + (script_calls or 0)
-    total_errors = (mcp_errors or 0) + (script_errors or 0)
-    return total_calls, total_errors, total_calls > 0
+    total_errors = (mcp_errors or 0) + (script_errors or 0) + transport_errors
+    active_calls = (
+        (mcp_active if mcp_active is not None else (mcp_calls or 0))
+        + (script_active if script_active is not None else (script_calls or 0))
+    )
+    return total_calls, total_errors, active_calls > 0
 
 
-def _api_call_counts(path: Path | None) -> tuple[int | None, int | None]:
+def _api_call_counts(path: Path | None) -> tuple[int | None, int | None, int | None]:
     if path is None or not path.is_file():
-        return None, None
-    calls = errors = 0
+        return None, None, None
+    calls = errors = active = 0
     with path.open(encoding="utf-8") as stream:
         for line in stream:
             try:
@@ -133,7 +144,40 @@ def _api_call_counts(path: Path | None) -> tuple[int | None, int | None]:
             if isinstance(event, dict) and event.get("parent_call_id") is None:
                 calls += 1
                 errors += event.get("result_status") == "error"
-    return calls, errors
+                if event.get("operation") != "close":
+                    active += 1
+    return calls, errors, active
+
+
+_MCP_TRANSPORT_MARKERS = (
+    "connection closed",
+    "failed to load",
+    "transport closed",
+    "broken pipe",
+    "calling \"tools/call\": eof",
+)
+
+
+def _harness_mcp_transport_errors(path: Path | None) -> int:
+    if path is None or not path.is_file():
+        return 0
+    count = 0
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            su = event.get("step_update")
+            if isinstance(su, dict) and su.get("state") == "ERROR" and su.get("tool_name") == "call_mcp_tool":
+                ti = su.get("tool_info")
+                err = ti.get("error") if isinstance(ti, dict) else None
+                msg = str(err.get("message") if isinstance(err, dict) else err or "").lower()
+                if any(marker in msg for marker in _MCP_TRANSPORT_MARKERS):
+                    count += 1
+    return count
 
 
 def _public_binary_hash(public_task: Path) -> str:
@@ -172,10 +216,14 @@ def _reconstruct_completed_run(spec: RunSpec, public_task: Path,
     answer = spec.public_workspace / "answer" / "input.bin"
     api_log = run_dir / "dynamiq.jsonl"
     script_log = run_dir / "dynamiq-script.jsonl"
-    mcp_calls, mcp_errors = _api_call_counts(api_log)
-    script_calls, script_errors = _api_call_counts(script_log)
+    harness_log = run_dir / "harness.jsonl"
+    mcp_calls, mcp_errors, mcp_active = _api_call_counts(api_log)
+    script_calls, script_errors, script_active = _api_call_counts(script_log)
+    transport_errors = _harness_mcp_transport_errors(harness_log)
     total_calls, total_errors, dynamiq_used = _combine_api_counts(
-        mcp_calls, mcp_errors, script_calls, script_errors)
+        mcp_calls, mcp_errors, script_calls, script_errors,
+        mcp_active=mcp_active, script_active=script_active,
+        transport_errors=transport_errors)
     record: dict[str, Any] = {
         "run_id": spec.run_id,
         "task_id": spec.task_id,
@@ -186,7 +234,7 @@ def _reconstruct_completed_run(spec: RunSpec, public_task: Path,
         "output_tokens": result.get("output_tokens"),
         "error": result.get("error"),
         "artifact_paths": [str(answer)] if answer.is_file() else [],
-        "harness_log": str(run_dir / "harness.jsonl"),
+        "harness_log": str(harness_log),
         "api_log": str(api_log),
         "script_api_log": str(script_log) if script_log.is_file() else None,
         "model": spec.model,
@@ -197,6 +245,7 @@ def _reconstruct_completed_run(spec: RunSpec, public_task: Path,
         "run_specification_fingerprint": fingerprint,
         "mcp_api_call_count": mcp_calls,
         "mcp_api_error_count": mcp_errors,
+        "mcp_transport_error_count": transport_errors,
         "script_api_call_count": script_calls,
         "script_api_error_count": script_errors,
         "api_call_count": total_calls,

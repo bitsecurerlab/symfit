@@ -23,6 +23,34 @@ from dynamiq.mcp_server import (
 )
 
 
+class _ExtensionSessionProxy:
+    """Transparent proxy around slotted AnalysisSession injecting MCP qemu_config."""
+
+    def __init__(self, session: Any, default_qemu_config: Any) -> None:
+        self._session = session
+        self._default_qemu_config = default_qemu_config
+
+    def start(self, target: str, args: list[str] | None = None,
+              cwd: str | None = None,
+              qemu_config: dict[str, Any] | None = None) -> dict[str, Any]:
+        merged = self._default_qemu_config()
+        if isinstance(qemu_config, dict):
+            merged.update(qemu_config)
+        locked = os.getenv(MCP_LOCKED_QEMU_PATH_ENV)
+        if isinstance(locked, str) and locked.strip():
+            merged["qemu_user_path"] = locked.strip()
+        try:
+            return self._session.start(target=target, args=args, cwd=cwd, qemu_config=merged)
+        except InvalidStateError as exc:
+            if "session already started" not in str(exc):
+                raise
+            self._session.close()
+            return self._session.start(target=target, args=args, cwd=cwd, qemu_config=merged)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session, name)
+
+
 class InterfaceMcpServer(InteractiveAnalysisMcpServer):
     """Dynamiq's base MCP server with one read-only versioned extension bundle."""
 
@@ -69,35 +97,15 @@ class InterfaceMcpServer(InteractiveAnalysisMcpServer):
     def _call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name not in self._extension_names:
             return super()._call_tool(name, arguments)
-        session = self._ensure_session()
-        original_start = getattr(session, "start", None)
-        wrapped_start = callable(original_start)
-
-        if wrapped_start:
-            def _extension_start(target: str, args: list[str] | None = None,
-                                 cwd: str | None = None,
-                                 qemu_config: dict[str, Any] | None = None) -> dict[str, Any]:
-                merged = self._default_extension_qemu_config()
-                if isinstance(qemu_config, dict):
-                    merged.update(qemu_config)
-                locked = os.getenv(MCP_LOCKED_QEMU_PATH_ENV)
-                if isinstance(locked, str) and locked.strip():
-                    merged["qemu_user_path"] = locked.strip()
-                try:
-                    return original_start(target=target, args=args, cwd=cwd, qemu_config=merged)
-                except InvalidStateError as exc:
-                    if "session already started" not in str(exc):
-                        raise
-                    session.close()
-                    return original_start(target=target, args=args, cwd=cwd, qemu_config=merged)
-
-            session.start = _extension_start  # type: ignore[method-assign]
-        recorder = session.backend._recorder if isinstance(getattr(session, "backend", None), RecordingBackend) else None
+        recorder = None
         ext_call_id = f"aci-{uuid.uuid4().hex[:12]}"
         started = time.monotonic()
         token = set_parent_call_id(ext_call_id)
         try:
-            result = self._interface_module.call_tool(name, arguments, session)
+            session = self._ensure_session()
+            recorder = session.backend._recorder if isinstance(getattr(session, "backend", None), RecordingBackend) else None
+            proxy = _ExtensionSessionProxy(session, self._default_extension_qemu_config) if callable(getattr(session, "start", None)) else session
+            result = self._interface_module.call_tool(name, arguments, proxy)
             if recorder is not None:
                 recorder.reopen()
                 recorder.emit(name, (), arguments, started, result=result,
@@ -118,8 +126,6 @@ class InterfaceMcpServer(InteractiveAnalysisMcpServer):
                               layer="aci_extension", call_id=ext_call_id, parent_call_id=None)
             return self._tool_error(str(exc))
         finally:
-            if wrapped_start:
-                session.start = original_start  # type: ignore[method-assign]
             reset_parent_call_id(token)
 
 
