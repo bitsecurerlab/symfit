@@ -80,6 +80,17 @@ not assume this will result in unmanageably slow execution speed.
 4. `stderr`
 5. `state`
 
+### Automated concolic reachability & single-run probing (`concolic_search`, `probe_stdin`)
+
+For stdin-driven reachability targets, when `concolic_search` and `probe_stdin` are exposed by the server (enabled by default unless `DYNAMIQ_MCP_PRIMITIVES_ONLY=1`), they sit alongside the base primitives:
+
+1. **Take a brief look at the binary first** (when helpful) to see how stdin is read (fixed-size binary `read`/`fread` vs. newline-terminated `fgets`/`getline`/`scanf`), approximate input length, goal `target_addresses`, and failure/exit `avoid_addresses`.
+2. **`concolic_search`**: useful when multi-branch validation, bit/byte arithmetic, or coupled constraints make manual stepping slow. In a single bounded call, it runs iterative SymFit concolic exploration with adaptive branching, local-window deduplication, edge-novelty prioritization past deep constraint windows, and disjoint-patch merging.
+   - Pass compact declarative seeds instead of large inline hex buffers: `input_length` + `fill_byte` (default `0` for binary zeros, or `65` + `append_newline: true` for line-buffered ASCII), optional short `seed_hex`/`seed_utf8` prefix, `seed_patches`, or `use_last_best: true` to resume.
+   - Pass known failure/exit `avoid_addresses` to stop failing paths immediately and avoid timeout stalls.
+   - If the target relies on non-symbolic logic (e.g., cryptographic hashes or opaque checks) or `concolic_search` returns `no_constraints` / `frontier_exhausted` at low depth, switch to `probe_stdin`, base primitives, or direct analysis rather than repeating blind searches.
+3. **`probe_stdin`**: runs a single bounded concrete (`symbolic: false`) or symbolic (`symbolic: true`) probe and returns `matched`, `matched_address`, `state`, newest `constraints`, and optional `registers` / `disassembly` in one call — ideal for quick diagnostics or verifying a candidate witness (`use_last_best: true` or `seed_hex`).
+
 ### System-mode VM loop
 
 1. `start_system {"arch":"x86_64", "qemu_args":["-machine","pc","-display","none","-S"]}`

@@ -54,6 +54,13 @@ class _ExtensionSessionProxy:
 class InterfaceMcpServer(InteractiveAnalysisMcpServer):
     """Dynamiq's base MCP server with one read-only versioned extension bundle."""
 
+    @staticmethod
+    def _primitives_only_enabled() -> bool:
+        # ACI Evolution controls higher-level workflow tools strictly via the
+        # versioned `aci_interface` bundle so baseline stays pure primitives
+        # and evolved bundles never duplicate promoted Dynamiq workflows.
+        return True
+
     def __init__(self) -> None:
         super().__init__()
         self._init_api_log()

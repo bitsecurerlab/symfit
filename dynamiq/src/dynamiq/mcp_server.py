@@ -17,6 +17,7 @@ from typing import Any
 from .backends.qemu_user_instrumented import QemuUserInstrumentedBackend
 from .errors import InvalidStateError, SessionTimeoutError
 from .session import AnalysisSession
+from .workflows import call_workflow_tool, workflow_tool_specs
 
 
 JSON = dict[str, Any]
@@ -25,6 +26,7 @@ MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "dynamiq"
 SERVER_VERSION = "0.1.0"
 MCP_LOCKED_QEMU_PATH_ENV = "DYNAMIQ_MCP_QEMU_USER_PATH"
+MCP_PRIMITIVES_ONLY_ENV = "DYNAMIQ_MCP_PRIMITIVES_ONLY"
 MCP_MAX_ADVANCE_TIMEOUT_ENV = "DYNAMIQ_MCP_MAX_ADVANCE_TIMEOUT"
 DEFAULT_MCP_MAX_ADVANCE_TIMEOUT = 20.0
 MCP_RPC_TIMEOUT_ENV = "DYNAMIQ_MCP_RPC_TIMEOUT"
@@ -66,6 +68,35 @@ class ToolSpec:
         }
 
 
+class _WorkflowSessionProxy:
+    """Session wrapper injecting MCP launch/QEMU config for built-in workflow tools."""
+
+    def __init__(self, session: AnalysisSession, default_qemu_config: Callable[[], dict[str, Any]]) -> None:
+        self._session = session
+        self._default_qemu_config = default_qemu_config
+
+    def start(
+        self,
+        target: str,
+        args: list[str] | None = None,
+        cwd: str | None = None,
+        qemu_config: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        merged = self._default_qemu_config()
+        if isinstance(qemu_config, dict):
+            merged.update(qemu_config)
+        try:
+            return self._session.start(target=target, args=args, cwd=cwd, qemu_config=merged)
+        except InvalidStateError as exc:
+            if "session already started" not in str(exc):
+                raise
+            self._session.close()
+            return self._session.start(target=target, args=args, cwd=cwd, qemu_config=merged)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session, name)
+
+
 class InteractiveAnalysisMcpServer:
     def __init__(self, session_factory: Callable[[], AnalysisSession] | None = None) -> None:
         # If a custom session_factory is provided, use it; otherwise create lazy factory
@@ -76,11 +107,19 @@ class InteractiveAnalysisMcpServer:
             self._session_factory = None  # Will be created on demand based on mode
             self._lazy_factory = True
         self._session: AnalysisSession | None = None
+        self._workflow_proxy: _WorkflowSessionProxy | None = None
+        self._workflow_proxy_session_id: int | None = None
         self._stdout_cursor = 0
         self._stderr_cursor = 0
         self._max_advance_timeout = self._read_max_advance_timeout()
         self._rpc_timeout = self._read_rpc_timeout()
+        self._workflow_tool_names: set[str] = set()
         self._tools: dict[str, ToolSpec] = {tool.name: tool for tool in self._build_tools()}
+        if not self._primitives_only_enabled():
+            for raw in workflow_tool_specs():
+                spec = ToolSpec(raw["name"], raw["description"], raw["inputSchema"])
+                self._tools[spec.name] = spec
+                self._workflow_tool_names.add(spec.name)
 
     def handle_request(self, request: JSON) -> JSON | None:
         method = request.get("method")
@@ -616,6 +655,11 @@ class InteractiveAnalysisMcpServer:
                     if isinstance(cursor, int) and cursor >= 0:
                         self._stderr_cursor = cursor
                 return self._tool_ok(result)
+            if name in self._workflow_tool_names:
+                session = self._ensure_session()
+                proxy = self._get_workflow_proxy(session)
+                workflow_result = call_workflow_tool(name, arguments, proxy)
+                return self._tool_ok({"ok": True, "command": name, "result": workflow_result})
             return self._tool_error(f"tool not implemented: {name}")
         except KeyError as exc:
             _debug_log(f"tool error name={name} missing_arg={exc.args[0]!r}")
@@ -635,8 +679,34 @@ class InteractiveAnalysisMcpServer:
         except Exception as exc:
             _teardown_log(f"shutdown session.close raised {exc!r}")
         self._session = None
+        self._workflow_proxy = None
+        self._workflow_proxy_session_id = None
         self._reset_stream_cursors()
         _teardown_log("shutdown done")
+
+    @staticmethod
+    def _primitives_only_enabled() -> bool:
+        raw = os.getenv(MCP_PRIMITIVES_ONLY_ENV, "").strip().lower()
+        return raw in {"1", "true", "yes", "on"}
+
+    def _default_workflow_qemu_config(self) -> dict[str, Any]:
+        cfg: dict[str, Any] = {
+            "launch": True,
+            "instrumentation_rpc_timeout": self._rpc_timeout,
+        }
+        locked = os.getenv(MCP_LOCKED_QEMU_PATH_ENV) or os.getenv("DYNAMIQ_QEMU_USER")
+        if isinstance(locked, str) and locked.strip():
+            cfg["qemu_user_path"] = locked.strip()
+        return cfg
+
+    def _get_workflow_proxy(self, session: AnalysisSession) -> Any:
+        if not callable(getattr(session, "start", None)):
+            return session
+        sid = id(session)
+        if self._workflow_proxy is None or self._workflow_proxy_session_id != sid:
+            self._workflow_proxy = _WorkflowSessionProxy(session, self._default_workflow_qemu_config)
+            self._workflow_proxy_session_id = sid
+        return self._workflow_proxy
 
     def _reset_stream_cursors(self) -> None:
         self._stdout_cursor = 0

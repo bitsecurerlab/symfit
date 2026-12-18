@@ -584,7 +584,7 @@ def test_mcp_tool_call_start_defaults_launch_true() -> None:
     )
     assert response is not None
     assert response["result"]["isError"] is False
-    assert fake.last_qemu_config == {"launch": True}
+    assert fake.last_qemu_config == {"launch": True, "instrumentation_rpc_timeout": 30.0}
 
 
 def test_mcp_tool_call_start_accepts_qemu_launch_config() -> None:
@@ -618,6 +618,7 @@ def test_mcp_tool_call_start_accepts_qemu_launch_config() -> None:
     assert fake.last_cwd == "/tmp/android_root"
     assert fake.last_qemu_config == {
         "launch": True,
+        "instrumentation_rpc_timeout": 30.0,
         "qemu_user_path": "/opt/symfit/symfit-aarch64",
         "qemu_args": ["-L", "."],
         "env": {
@@ -655,6 +656,7 @@ def test_mcp_tool_call_start_system_accepts_vm_launch_config() -> None:
     assert fake.last_cwd == "/tmp/vm"
     assert fake.last_qemu_config == {
         "launch": True,
+        "instrumentation_rpc_timeout": 30.0,
         "mode": "system",
         "arch": "aarch64",
         "qemu_system_path": "/opt/symfit/symfit-system-aarch64",
@@ -681,7 +683,11 @@ def test_mcp_tool_call_start_uses_server_locked_qemu_path(monkeypatch) -> None: 
     )
     assert response is not None
     assert response["result"]["isError"] is False
-    assert fake.last_qemu_config == {"launch": True, "qemu_user_path": "/opt/symfit/symfit-x86_64"}
+    assert fake.last_qemu_config == {
+        "launch": True,
+        "instrumentation_rpc_timeout": 30.0,
+        "qemu_user_path": "/opt/symfit/symfit-x86_64",
+    }
 
 
 def test_mcp_tool_call_start_auto_restarts_existing_session() -> None:
@@ -1404,3 +1410,108 @@ def test_mcp_bp_add_includes_json_text_for_text_only_clients() -> None:
     assert text_payload["command"] == "bp_add"
     assert text_payload["ok"] is True
     assert text_payload["result"]["address"] == "0x401000"
+
+
+def test_mcp_exposes_promoted_workflows_and_respects_primitives_only(monkeypatch) -> None:  # noqa: ANN001
+    server = _server()
+    listed = server.handle_request({"jsonrpc": "2.0", "id": 905, "method": "tools/list", "params": {}})
+    assert listed is not None
+    names = {item["name"] for item in listed["result"]["tools"]}
+    assert "concolic_search" in names
+    assert "probe_stdin" in names
+
+    monkeypatch.setenv("DYNAMIQ_MCP_PRIMITIVES_ONLY", "1")
+    prim_server = _server()
+    prim_listed = prim_server.handle_request({"jsonrpc": "2.0", "id": 906, "method": "tools/list", "params": {}})
+    assert prim_listed is not None
+    prim_names = {item["name"] for item in prim_listed["result"]["tools"]}
+    assert "concolic_search" not in prim_names
+    assert "probe_stdin" not in prim_names
+
+
+def test_mcp_concolic_search_and_probe_stdin_preserve_proxy_cache() -> None:
+    class _ConcolicFakeSession(FakeSession):
+        def __init__(self) -> None:
+            super().__init__()
+            self.last_stdin = b""
+
+        def write_stdin(self, data: bytes | str, symbolic: bool = False) -> dict[str, Any]:
+            self.last_stdin = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+            return super().write_stdin(data, symbolic=symbolic)
+
+        def break_at_addresses(self, addresses: list[str], timeout: float = 5.0) -> dict[str, Any]:
+            if self.last_stdin[:2] == b"OK":
+                return {
+                    "ok": True,
+                    "command": "break_at_addresses",
+                    "result": {"matched": True, "matched_address": addresses[0]},
+                    "state": {"session_status": "paused", "pc": addresses[0]},
+                }
+            return {
+                "ok": True,
+                "command": "break_at_addresses",
+                "result": {"matched": False, "matched_address": None},
+                "state": {"session_status": "paused", "pc": "0x401010"},
+            }
+
+        def recent_path_constraints(self, limit: int = 16) -> dict[str, Any]:
+            if self.last_stdin[:2] == b"OK":
+                return {"ok": True, "command": "recent_path_constraints", "result": {"constraints": []}}
+            return {
+                "ok": True,
+                "command": "recent_path_constraints",
+                "result": {
+                    "constraints": [
+                        {"label": "0x1", "pc": "0x401008", "taken": False, "expression": "input(0)==0x4f && input(1)==0x4b"}
+                    ]
+                },
+            }
+
+        def solve_path_constraint(self, label: str, negate: bool = True) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "command": "solve_path_constraint",
+                "result": {
+                    "status": "sat",
+                    "assignments": [{"offset": 0, "value": 0x4F}, {"offset": 1, "value": 0x4B}],
+                },
+            }
+
+    fake = _ConcolicFakeSession()
+    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake)
+    search_resp = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 907,
+            "method": "tools/call",
+            "params": {
+                "name": "concolic_search",
+                "arguments": {"target": "./target.elf", "target_addresses": ["0x401200"], "input_length": 2},
+            },
+        }
+    )
+    assert search_resp is not None and search_resp["result"]["isError"] is False
+    search_payload = json.loads(search_resp["result"]["content"][0]["text"])
+    assert search_payload["result"]["reached"] is True
+    assert search_payload["result"]["input_hex"] == "4f4b"
+
+    probe_resp = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 908,
+            "method": "tools/call",
+            "params": {
+                "name": "probe_stdin",
+                "arguments": {
+                    "target": "./target.elf",
+                    "addresses": ["0x401200"],
+                    "use_last_best": True,
+                    "symbolic": False,
+                },
+            },
+        }
+    )
+    assert probe_resp is not None and probe_resp["result"]["isError"] is False
+    probe_payload = json.loads(probe_resp["result"]["content"][0]["text"])
+    assert probe_payload["result"]["matched"] is True
+    assert probe_payload["result"]["input_hex"] == "4f4b"

@@ -15,7 +15,8 @@ This playbook defines the required operating pattern for LLM-driven analysis ses
 
 3. Keep the interaction loop tight.
 - Interactive CLI target: `start` -> `advance {"mode":"continue"}` -> `stdout`/`stderr` -> `send_line`/`send_bytes` -> `advance {"mode":"continue"}` -> repeat.
-- Symbolic reachability target: `start {"target":"./target.elf"}` -> `send_bytes {"data_hex":"...", "symbolic":true}` -> `advance {"mode":"continue", "until_any_address":["<target_pc>"], "timeout":10}` -> if `matched` is false, `recent_path_constraints {"limit":32}` -> `solve_path_constraint {"label":"...", "negate":true}` (walk earlier labels if `constraints[0]` is `unsat`) -> replay patched bytes with `start` + `send_bytes` + `advance` to verify `matched: true`.
+- Multi-branch stdin reachability target (when `concolic_search` / `probe_stdin` are exposed by the server): briefly inspect the binary (when helpful) for input format, approximate byte length, goal `target_addresses`, and failure/exit `avoid_addresses`, then use `concolic_search` with compact declarative seeds (`input_length`, `fill_byte`, optional `avoid_addresses` / `append_newline`) instead of manually looping primitives or synthesizing large inline hex strings. Use `probe_stdin` for fast single-run symbolic probes or concrete verification (`symbolic: false`, `use_last_best: true`).
+- Manual symbolic loop (when custom per-step control fits better): `start {"target":"./target.elf"}` -> `send_bytes {"data_hex":"...", "symbolic":true}` -> `advance {"mode":"continue", "until_any_address":["<target_pc>"], "timeout":10}` -> if `matched` is false, `recent_path_constraints {"limit":32}` -> `solve_path_constraint {"label":"...", "negate":true}` (walk earlier labels if `constraints[0]` is `unsat`) -> replay patched bytes with `start` + `send_bytes` + `advance` to verify `matched: true`.
 
 4. Use the right input tool.
 - `send_line` for menu/prompt-driven interaction.

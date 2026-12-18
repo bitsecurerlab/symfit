@@ -50,16 +50,17 @@ Live agent runs exposed real bugs in SymFit and Dynamiq that we tracked down and
   - Both arms solved **4/4** with zero infrastructure errors, while the evolved interface cut total tokens by **22%** and top-level tool calls by **70%**.
   - On the `AllInterval` puzzles, the baseline could not make progress with raw Dynamiq tools and fell back to `objdump` on **all 4/4** tasks. In contrast, the evolved interface solved **both** `AllInterval` challenges purely with SymFit + Dynamiq (**zero `objdump`**), finishing **20–41% faster** and using **43–58% fewer tokens**.
   - On the deep interactive `eca-rers2012` state machines, blind concolic search explored for ~70–95s before handing back to the agent to finish — highlighting where future symbolic guidance (such as state-aware or target-directed search) can push further.
+- **Realistic Schema-Free & Neutral-Prompt Evaluation + Autonomous Generation 4 (Accepted)**:
+  - We stripped input-length and field-type hints from `task.json` (`exact_bytes: null`) and switched to neutral prompts that let the agent inspect the binary first and decide freely whether to use Dynamiq.
+  - Under neutral prompts, the agent skipped raw Baseline Dynamiq on **3/4** tasks (and timed out on the 1 task where it tried it). With **Autonomous Generation 4** — which independently introduced local-window branch deduplication, edge-novelty prioritization past deep constraint windows, adaptive single-flip branching, cached SAT reuse, and balanced "inspect briefly first, then pick the best workflow" guidance — the validation pass rate rose from **3/4 to 4/4 (100%, 0 timeouts, 0 errors)**, total wall time dropped **35%** vs. Gen 3 (**402s** vs. **555s** for Baseline — **28% faster than `objdump` + Python Z3**), and total tokens dropped **25%** vs. Baseline (`382k → 285k`). On `aim-200`, the agent inspected the binary for ~3 seconds to find the 800-byte input length and failure address, then solved the entire $2^{200}$ puzzle in **one 20-second `aci_concolic_search` call**.
 
-### 4. Uncovered (and Fixed) a Classic Agent-Interface Ergonomics Lesson
-Auditing why the largest validation puzzles (800-byte binary inputs) timed out in Gen 2 revealed a striking human-like usability problem:
-- The Gen 1/2 search tool defaulted to generating text-style seeds (`'A'` characters plus a newline) rather than binary zeros.
-- To test binary inputs, the AI agent tried to type 1,600 `"0"` characters by hand into a hex argument — which worked for short inputs, caused miscounts on medium inputs, and caused the model to stall on long inputs before ever calling the tool.
-- Adding high-level, leak-free telemetry flagging oversized tool arguments and model retries let Generation 3 diagnose and fix this usability trap on its own, immediately unlocking both 800-byte `aim-200` tasks.
+### 4. Promoted into Dynamiq
+- Archived the verified Generation 4 evolved bundle in `aci-evolution/interface/evolved-gen4/`.
+- Promoted `concolic_search` and `probe_stdin` directly into Dynamiq's core MCP server (`dynamiq/src/dynamiq/workflows/concolic.py` and `mcp_server.py`, with `DYNAMIQ_MCP_PRIMITIVES_ONLY=1` opt-out for pure-primitive experiments) and updated `SKILL.md` and `LLM_PLAYBOOK.md` with balanced workflow guidance.
 
 ---
 
 ## What's Next
 
-1. **Test neutral, strategy-free prompting in future generations**: We updated the solver and optimizer prompts so Dynamiq is presented as an available tool rather than a mandate — allowing the agent to briefly inspect a binary first and naturally pick whichever strategy (static, symbolic, or hybrid) fits best — and fixed the session proxy identity quirk so `use_last_best` caches across calls.
+1. **Test on harder real-world binaries** — multi-function, pointer-heavy, hashing, or obfuscated programs where lifting `objdump` into a short Python script doesn't work.
 2. **Explore target-directed / state-aware concolic heuristics** for deep interactive state machines like `eca-rers2012` where blind frontier search still falls back.

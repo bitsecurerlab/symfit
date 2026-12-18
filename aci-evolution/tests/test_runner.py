@@ -796,6 +796,9 @@ class RunnerSmokeTest(unittest.TestCase):
                             pass
 
                     server = mcp_adapter.InterfaceMcpServer()
+                    self.assertNotIn("concolic_search", server._tools)
+                    self.assertNotIn("probe_stdin", server._tools)
+                    self.assertIn("aci_start_check", server._tools)
                     server._session = AnalysisSession(backend=FakeBackend())
                     resp = server._call_tool("aci_start_check", {})
                     self.assertFalse(resp.get("isError"), resp)
