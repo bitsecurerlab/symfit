@@ -37,6 +37,9 @@ Live agent runs exposed real bugs in SymFit and Dynamiq that we tracked down and
 - **Reliable extension plumbing**: Fixed tool result formatting, session wrapping, parallel task execution, and automatic safeguards that reject broken or bypassed tool interfaces.
 - **Eliminated duplicate Z3 solves in SymFit**: Found and fixed a bug in SymFit's RPC handler (`linux-user/ia-rpc.c` and `symsan/solvers/z3.cpp`) that was invoking Z3 **twice** on every path-constraint solve (even on UNSAT queries) and skipping assumption copying on UNSAT. Pre-allocating a result buffer eliminated ~50% of redundant solver work across the board.
 - **Small-value Z3 model refinement**: Added bounded `push()`/`pop()` small-model refinement in `symsan/solvers/z3.cpp` (`try_minimize_small_model`, opt-out via `SYMFIT_DISABLE_SMALL_MODEL=1`) so when Z3 solves variable-length or struct-size constraints (e.g., `0 < len < 200` or `malloc(size)`), it prefers compact counts (`1`–`4`) rather than arbitrary large integers (`136`, `160`, `8192`, `0x8000000000000000`).
+- **Interactive branch-recording cap in Symsan (`54c44dec04`)**: Found that Symsan's `__taint_trace_cond` / `__taint_trace_cmp` stopped recording branch directions after `MAX_BRANCH_COUNT = 16` hits per PC even in interactive mode (`solve_on_branch == false`), while QEMU still pushed those branches into the constraint ring buffer—causing every loop or recursive state machine (>16 visits) to fail with `failed to recover branch direction for label`. Raising the interactive recording cap to `4096` turned the 928-function Fuzzle 30×30 maze from **0/12 SAT (100% errors, 2 edges)** into **128/128 SAT (0 errors, 35 edges)**.
+- **Stdin EOF handling & error telemetry in concolic workflows (`54c44dec04`)**: `concolic_search` and `probe_stdin` previously left the target's stdin pipe open after writing the seed buffer, causing programs that read until EOF or past `input_length` (BusyBox, Fuzzle, AWS) to stall for the full `step_timeout` (3–5s) every iteration. Closing stdin after `write_stdin` cut per-iteration runtime **29×–73×** (`2.80s → 0.096s` on Fuzzle 30×30; `5.0s → 0.068s` on AWS), and separating `solve_errors` from `unsat_solves` stopped engine errors from being silently masked as UNSAT.
+- **Sound symbolic `movcond` (`cmov*`) lowering in SymFit (`24412045a2`)**: Found that `tcg/tcg-op.c`'s `tcg_gen_movcond_i32` / `tcg_gen_movcond_i64` concretely picked symbolic operand labels (dropping branchless `-O2` `cmov` conditions like `abs()`/`min()`/`max()`) and even zero-extended signed 32-bit comparisons. Lowering symbolic-mode `movcond` to a branchless bitwise select (`mask = -setcond(cond, c1, c2); ret = (v1 & mask) | (v2 & ~mask)`) preserves exact symbolic `ITE` semantics with zero extra path splitting—turning NP-hard XCSP `AllInterval-007` and `AllInterval-009` from **0% (35s timeout / 200 iters)** into **4.23s (22/22 SAT)** and **6.78s (34/34 SAT, 0 UNSAT)** while keeping Hard Suite v2 at **12/12 in 53.47s**.
 
 ### 2. Built the End-to-End Automated Evolution Loop
 - Integrated the Antigravity CLI agent harness with isolated sandboxes, parallel evaluation across tasks, hierarchical tool-call logging, and strict anti-leak reporting.
@@ -69,9 +72,22 @@ Live agent runs exposed real bugs in SymFit and Dynamiq that we tracked down and
 - Combined **SymFit's Z3 small-model refinement** with a **dual-queue Exploit + Shallow-Explore scheduler** (interleaving shallow deferred continuations, lifting shorter branches that discover genuinely new CFG edges, prioritizing unseen opposite branch outcomes, and soft-deprioritizing never-SAT PCs).
   - **Result**: Deterministic zero-seed blind solving across all **12 real-world `-O2` stripped binaries** jumped from **6/12 (Gen 4) → 8/12 (Gen 5) → 12/12 (100%!)** using default budgets — solving all **6/6 GNU Coreutils v9.5** units (`0.60s–5.21s`), all **4/4 155–252-function Amazon AWS C** harnesses (`0.62s–13.4s`, turning `aws_array_list_copy` from a 302s timeout into a fast blind solve), and both **2/2 6,100-instruction `eca-rers2012/Problem02`** state machines (`12.2s` and `14.1s`)!
 
+### 6. Real-World Hybrid Hard Suite v3 (`eedec7b0b7`) & Live Hybrid A/B Evaluation
+- Curated a 6-family, stripped `-O2`, schema-free Test-Comp 2026 **Hybrid Hard Suite v3** (`realworld_hard_v3_catalog.json`, 6/6 GDB-verified witnesses, 0/6 zero-control, 0/60 random-control, 0 string leaks) spanning 6 distinct real-world regimes where blind concolic alone fails on 5/6:
+  - `xcsp/AllInterval-009` (NP-hard `cmov` CSP; solved by SymFit in **6.78s** after the `movcond` fix),
+  - `coreutils-v9.5/relpath_bof` (hybrid length framing),
+  - `busybox-1.22.0/od-3` (77 functions, 22 KB `.text`, real `strchr("FDL", '\0')` out-of-bounds bug),
+  - `fuzzle-programs/01_fuzzle_30x30` (928 functions, 136 KB `.text` call-graph maze),
+  - `eca-rers2018/Problem12` (260 functions, 293 KB `.text` reactive state machine),
+  - `floats-cdfpl/newton_1_4` (IEEE-754 SSE2 floating-point, where SymFit currently emits `0` constraints).
+- **Live Paired Head-to-Head Evaluation (`baseline` vs. `dynamiq-v3`, neutral prompts, `gemini-4-neon-medium`)**:
+  - Both arms solved **5/6** (each hit 1 transient provider `exit 3` filter error on different tasks; **10/10** completed runs passed, including `dynamiq-v3` solving the 77-function stripped BusyBox `od-3` binary).
+  - `dynamiq-v3` used **4.7% less total wall time** (`744.7s` vs. `781.1s`), **6.3% fewer total tokens** (`530.3k` vs. `566.1k`, including **-8.6%** on `relpath_bof` and **-20.0%** on `newton_1_4`), and achieved **2× higher voluntary Dynamiq adoption** (`4/6` vs. `2/6`, with `baseline` performing `0` symbolic solves while `dynamiq-v3` combined static framing analysis with `aci_concolic_search` — 121 runs / 88 Z3 solves on `Problem12` — and single-call `aci_probe_stdin` verification).
+
 ---
 
 ## What's Next
 
-1. **Test on even larger real-world programs** (e.g., BusyBox applets, cryptographic/checksum-mixed parsers, pointer-heavy kernel drivers) and keep tightening SymFit/Dynamiq on real failure modes.
-2. **Explore lightweight static CFG distance hints** (optional target-directed weighting when a caller passes disassembly/CFG hints) for even deeper multi-step state machines.
+1. **SSE2 / IEEE-754 floating-point symbolic propagation in SymFit**: `floats-cdfpl/newton_1_4` confirmed SymFit currently drops symbolic taint across x86-64 SSE2 floating-point instructions (`comiss`, `addss`, `divss`, `cvtss2sd`), emitting 0 constraints.
+2. **Target-directed / CFG-guided concolic prioritization**: Lightweight static CFG distance hints (from `objdump` call graphs) would let `concolic_search` directly navigate 900+ function mazes like `fuzzle-programs` and 260-function reactive state machines like `eca-rers2018/Problem12`.
+3. **Harder cryptographic/checksum-mixed & multi-stage binary benchmarks** where neither pure static pattern recognition nor blind concolic alone suffices.
