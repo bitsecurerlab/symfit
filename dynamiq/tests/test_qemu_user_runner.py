@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -235,3 +236,32 @@ def test_qemu_user_process_runner_forces_kill_after_sigkill_timeout(monkeypatch)
     assert process.kill_calls == 1
     assert process.poll() == -signal.SIGKILL
     assert process.wait_timeouts == [0.01, 0.1]
+
+
+def test_qemu_user_process_runner_drains_large_stdout_and_stderr_without_deadlock() -> None:
+    runner = QemuUserProcessRunner()
+    # Emit >128KB to both stdout (PTY) and stderr (64KB pipe) without calling read_stdout/read_stderr
+    # until after the child finishes; background draining must prevent pipe-full deadlocks.
+    config = QemuUserLaunchConfig(
+        qemu_user_path=sys.executable,
+        target="-c",
+        args=[
+            "import sys; "
+            "sys.stdout.write('O' * 131072 + 'OUT_END'); sys.stdout.flush(); "
+            "sys.stderr.write('E' * 131072 + 'ERR_END'); sys.stderr.flush()"
+        ],
+        cwd=None,
+    )
+    process = runner.start(config)
+    try:
+        rc = process.wait(timeout=5.0)
+        assert rc == 0
+        time.sleep(0.05)
+        out = runner.read_stdout(cursor=0, max_chars=200000)
+        err = runner.read_stderr(cursor=0, max_chars=200000)
+        assert out["data"].endswith("OUT_END")
+        assert err["data"].endswith("ERR_END")
+        assert len(out["data"]) >= 131072
+        assert len(err["data"]) >= 131072
+    finally:
+        runner.close()

@@ -550,6 +550,11 @@ dfsan_is_constraint_pc_filtered(u64 pc) {
   return 0;
 }
 
+static bool symsan_diag_enabled() {
+  static const bool enabled = (__sanitizer::GetEnv("SYMSAN_DIAG") != nullptr);
+  return enabled;
+}
+
 static bool collect_recorded_constraint_context(
     dfsan_label label, std::unordered_set<u32> &inputs,
     std::vector<dfsan_label> &labels, std::vector<uint8_t> *directions = nullptr,
@@ -585,11 +590,13 @@ static bool collect_recorded_constraint_context(
     directions->clear();
   }
 
-  fprintf(stderr, "[COLLECT-ENTRY] label=%u slice=%.1fms "
-          "expanded_inputs=%zu recorded_branches=%zu "
-          "root_trace_idx=%lld\n",
-          label, slice_ms, inputs.size(),
-          __recorded_branches.size(), (long long)root_trace_index);
+  if (symsan_diag_enabled()) {
+    fprintf(stderr, "[COLLECT-ENTRY] label=%u slice=%.1fms "
+            "expanded_inputs=%zu recorded_branches=%zu "
+            "root_trace_idx=%lld\n",
+            label, slice_ms, inputs.size(),
+            __recorded_branches.size(), (long long)root_trace_index);
+  }
 
   size_t loop_iters = 0;
   size_t get_inputs_calls = 0;
@@ -646,7 +653,7 @@ static bool collect_recorded_constraint_context(
   clock_gettime(CLOCK_MONOTONIC, &ts_cc1);
   double total_ms = (ts_cc1.tv_sec - ts_cc0.tv_sec) * 1000.0 +
                     (ts_cc1.tv_nsec - ts_cc0.tv_nsec) / 1e6;
-  if (total_ms > 100.0) {
+  if (symsan_diag_enabled() && total_ms > 100.0) {
     fprintf(stderr, "[COLLECT-DIAG] label=%u total=%.1fms "
             "input_slice=%.1fms expanded_inputs=%zu "
             "recorded_branches=%zu loop_iters=%zu "
@@ -735,21 +742,27 @@ static size_t assert_recorded_path_constraints(dfsan_label label,
   struct timespec ts_ap0, ts_ap1;
   clock_gettime(CLOCK_MONOTONIC, &ts_ap0);
 
-  fprintf(stderr, "[ASSERT-PC] label=%u enter recorded_branches=%zu\n",
-          label, __recorded_branches.size());
+  if (symsan_diag_enabled()) {
+    fprintf(stderr, "[ASSERT-PC] label=%u enter recorded_branches=%zu\n",
+            label, __recorded_branches.size());
+  }
 
   if (!collect_recorded_constraint_context(label, inputs, cond_labels,
                                            &cond_taken, require_branch_root)) {
-    fprintf(stderr, "[ASSERT-PC] label=%u collect returned false\n", label);
+    if (symsan_diag_enabled()) {
+      fprintf(stderr, "[ASSERT-PC] label=%u collect returned false\n", label);
+    }
     return 0;
   }
 
   clock_gettime(CLOCK_MONOTONIC, &ts_ap1);
   double collect_ms = (ts_ap1.tv_sec - ts_ap0.tv_sec) * 1000.0 +
                       (ts_ap1.tv_nsec - ts_ap0.tv_nsec) / 1e6;
-  fprintf(stderr, "[ASSERT-PC] label=%u collect=%.1fms cond_labels=%zu "
-          "inputs=%zu\n",
-          label, collect_ms, cond_labels.size(), inputs.size());
+  if (symsan_diag_enabled()) {
+    fprintf(stderr, "[ASSERT-PC] label=%u collect=%.1fms cond_labels=%zu "
+            "inputs=%zu\n",
+            label, collect_ms, cond_labels.size(), inputs.size());
+  }
 
   for (auto off : inputs) {
     auto deps = get_branch_dep(off);
@@ -787,7 +800,7 @@ static size_t assert_recorded_path_constraints(dfsan_label label,
     clock_gettime(CLOCK_MONOTONIC, &ts_ser1);
     double ser_ms = (ts_ser1.tv_sec - ts_ser0.tv_sec) * 1000.0 +
                     (ts_ser1.tv_nsec - ts_ser0.tv_nsec) / 1e6;
-    if (ser_ms > 50.0) {
+    if (symsan_diag_enabled() && ser_ms > 50.0) {
       fprintf(stderr, "[ASSERT-PC] label=%u nested[%zu]=%u "
               "serialize(Solve)=%.1fms\n",
               label, i, cond_labels[i], ser_ms);
@@ -797,8 +810,10 @@ static size_t assert_recorded_path_constraints(dfsan_label label,
   clock_gettime(CLOCK_MONOTONIC, &ts_ap1);
   double total_ms = (ts_ap1.tv_sec - ts_ap0.tv_sec) * 1000.0 +
                     (ts_ap1.tv_nsec - ts_ap0.tv_nsec) / 1e6;
-  fprintf(stderr, "[ASSERT-PC] label=%u done=%.1fms asserted=%zu\n",
-          label, total_ms, asserted);
+  if (symsan_diag_enabled()) {
+    fprintf(stderr, "[ASSERT-PC] label=%u done=%.1fms asserted=%zu\n",
+            label, total_ms, asserted);
+  }
 
   return asserted;
 }

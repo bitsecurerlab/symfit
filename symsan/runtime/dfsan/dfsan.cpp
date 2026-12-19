@@ -519,7 +519,8 @@ __taint_union(dfsan_label l1, dfsan_label l2, u16 op, u16 size,
   const char* op_name = get_op_name(op & 0xff, (op >> 8));
   //AOUT("%u = (%u, %u, %u, %u, %llu, %llu)\n", label, l1, l2, op, size, op1, op2);
   AOUT("%u = (%u, %u, %s, %u, %llu, %llu, 0x%llx)\n", label, l1, l2, op_name, size, op1, op2, pc);
-  if (((op & 0xff) == Load && l2 == 0) || (pc == 0)) {
+  static const bool diag_load_l2 = (__sanitizer::GetEnv("SYMSAN_DIAG") != nullptr);
+  if (diag_load_l2 && (((op & 0xff) == Load && l2 == 0) || (pc == 0))) {
     fprintf(stderr, "[DIAG-LOAD-L2-ZERO] label=%u l1=%u l2=%u size=%u op1=%llu op2=%llu pc=0x%llx caller=%p\n",
             label, l1, l2, size, (unsigned long long)op1, (unsigned long long)op2,
             (unsigned long long)pc, __builtin_return_address(0));

@@ -3,9 +3,11 @@ from __future__ import annotations
 import fcntl
 import os
 import pty
+import select
 import shutil
 import signal
 import subprocess
+import threading
 import tty
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -167,12 +169,19 @@ class QemuUserLaunchConfig:
         }
 
 
+_MAX_OUTPUT_BUFFER_CHARS = 1024 * 1024
+
+
 class QemuUserProcessRunner:
     def __init__(self) -> None:
         self._process: subprocess.Popen[bytes] | None = None
         self._config: QemuUserLaunchConfig | None = None
         self._stdout_buffer = ""
         self._stderr_buffer = ""
+        self._output_lock = threading.Lock()
+        self._drain_stop_r: int | None = None
+        self._drain_stop_w: int | None = None
+        self._drain_thread: threading.Thread | None = None
         self._stdout_master_fd: int | None = None
         self._stdout_slave_fd: int | None = None
 
@@ -191,9 +200,11 @@ class QemuUserProcessRunner:
     def start(self, config: QemuUserLaunchConfig) -> subprocess.Popen[bytes]:
         if self.running:
             raise RuntimeError("qemu-user process is already running")
+        self._stop_drain_thread()
         self._config = config
-        self._stdout_buffer = ""
-        self._stderr_buffer = ""
+        with self._output_lock:
+            self._stdout_buffer = ""
+            self._stderr_buffer = ""
         self._close_stdout_pty()
         stdout_master, stdout_slave = pty.openpty()
         tty.setraw(stdout_master)
@@ -219,10 +230,12 @@ class QemuUserProcessRunner:
             self._set_nonblocking(self._stdout_master_fd)
         if self._process.stderr is not None:
             self._set_nonblocking(self._process.stderr.fileno())
+        self._start_drain_thread()
         return self._process
 
     def close(self) -> None:
         if self._process is None:
+            self._stop_drain_thread()
             _teardown_log("close no-process")
             return
         _teardown_log(f"close start child_pid={self._process.pid} poll={self._process.poll()} sid={os.getsid(self._process.pid) if self._process.poll() is None else 'dead'}")
@@ -231,7 +244,14 @@ class QemuUserProcessRunner:
             if self._process.poll() is None:
                 self._terminate_process_group(self._process, signal.SIGKILL, timeout=2.0)
         _teardown_log(f"close end child_pid={self._process.pid} poll={self._process.poll()}")
+        self._stop_drain_thread()
+        self._drain_available_output()
         self._close_stdout_pty()
+        if self._process.stderr is not None:
+            try:
+                self._process.stderr.close()
+            except OSError:
+                pass
         self._process = None
         self._config = None
 
@@ -280,8 +300,9 @@ class QemuUserProcessRunner:
         if returncode is None:
             return None
         self._drain_available_output()
-        stderr = self._stderr_buffer.strip()
-        stdout = self._stdout_buffer.strip()
+        with self._output_lock:
+            stderr = self._stderr_buffer.strip()
+            stdout = self._stdout_buffer.strip()
         parts = [f"qemu-user exited with code {returncode}"]
         if stderr:
             parts.append(f"stderr: {stderr}")
@@ -289,39 +310,122 @@ class QemuUserProcessRunner:
             parts.append(f"stdout: {stdout}")
         return "; ".join(parts)
 
+    def _start_drain_thread(self) -> None:
+        stdout_fd = self._stdout_master_fd
+        stderr_fd = (
+            self._process.stderr.fileno()
+            if self._process is not None and self._process.stderr is not None
+            else None
+        )
+        if stdout_fd is None and stderr_fd is None:
+            return
+        stop_r, stop_w = os.pipe()
+        self._set_nonblocking(stop_r)
+        self._drain_stop_r = stop_r
+        self._drain_stop_w = stop_w
+
+        def _loop() -> None:
+            watch: dict[int, str] = {}
+            if stdout_fd is not None:
+                watch[stdout_fd] = "stdout"
+            if stderr_fd is not None:
+                watch[stderr_fd] = "stderr"
+            while watch:
+                try:
+                    ready, _, _ = select.select([stop_r, *watch.keys()], [], [], 0.25)
+                except (OSError, ValueError):
+                    break
+                if stop_r in ready:
+                    break
+                for fd in list(ready):
+                    stream_name = watch.get(fd)
+                    if stream_name is None:
+                        continue
+                    eof = self._drain_stream_fd(fd, stream_name)
+                    if eof:
+                        watch.pop(fd, None)
+
+        thread = threading.Thread(target=_loop, name="dynamiq-qemu-drain", daemon=True)
+        self._drain_thread = thread
+        thread.start()
+
+    def _stop_drain_thread(self) -> None:
+        stop_w = self._drain_stop_w
+        self._drain_stop_w = None
+        if stop_w is not None:
+            try:
+                os.write(stop_w, b"x")
+            except OSError:
+                pass
+            try:
+                os.close(stop_w)
+            except OSError:
+                pass
+        thread = self._drain_thread
+        self._drain_thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=0.5)
+        stop_r = self._drain_stop_r
+        self._drain_stop_r = None
+        if stop_r is not None:
+            try:
+                os.close(stop_r)
+            except OSError:
+                pass
+
     def _drain_available_output(self) -> None:
         if self._process is None:
             return
         if self._stdout_master_fd is not None:
             self._drain_stream_fd(self._stdout_master_fd, "stdout")
-        if self._process.stderr is not None:
-            self._drain_stream_fd(self._process.stderr.fileno(), "stderr")
+        if self._process.stderr is not None and not self._process.stderr.closed:
+            try:
+                stderr_fd = self._process.stderr.fileno()
+            except ValueError:
+                stderr_fd = None
+            if stderr_fd is not None:
+                self._drain_stream_fd(stderr_fd, "stderr")
 
-    def _drain_stream_fd(self, fd: int, stream_name: str) -> None:
+    def _drain_stream_fd(self, fd: int, stream_name: str) -> bool:
+        eof = False
+        chunks: list[str] = []
         while True:
             try:
                 raw = os.read(fd, 4096)
             except BlockingIOError:
-                return
+                break
             except OSError:
-                return
+                eof = True
+                break
             if not raw:
-                return
-            chunk = raw.decode("utf-8", errors="replace")
-            if stream_name == "stdout":
-                self._stdout_buffer += chunk
-            else:
-                self._stderr_buffer += chunk
+                eof = True
+                break
+            chunks.append(raw.decode("utf-8", errors="replace"))
+        if chunks:
+            joined = "".join(chunks)
+            with self._output_lock:
+                if stream_name == "stdout":
+                    buf = self._stdout_buffer + joined
+                    if len(buf) > _MAX_OUTPUT_BUFFER_CHARS:
+                        buf = buf[-_MAX_OUTPUT_BUFFER_CHARS:]
+                    self._stdout_buffer = buf
+                else:
+                    buf = self._stderr_buffer + joined
+                    if len(buf) > _MAX_OUTPUT_BUFFER_CHARS:
+                        buf = buf[-_MAX_OUTPUT_BUFFER_CHARS:]
+                    self._stderr_buffer = buf
+        return eof
 
     def _read_stream(self, stream_name: str, cursor: int, max_chars: int) -> dict[str, Any]:
         if cursor < 0:
             raise ValueError("cursor must be >= 0")
         if max_chars < 1:
             raise ValueError("max_chars must be >= 1")
-        if stream_name == "stdout":
-            payload = self._stdout_buffer
-        else:
-            payload = self._stderr_buffer
+        with self._output_lock:
+            if stream_name == "stdout":
+                payload = self._stdout_buffer
+            else:
+                payload = self._stderr_buffer
         if cursor > len(payload):
             cursor = len(payload)
         end = min(len(payload), cursor + max_chars)
