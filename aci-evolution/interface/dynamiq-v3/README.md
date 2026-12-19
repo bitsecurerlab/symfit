@@ -13,24 +13,36 @@ while exposing the promoted bounded workflow tools (`aci_concolic_search` and
    a targeted `seed_hex` / `seed_patches` / `input_length` lets SymFit focus on the
    hard constraints instead of rediscovering framing or length fields from scratch.
 2. **When `aci_concolic_search` is most effective**: use it for multi-branch input
-   validation, coupled arithmetic/comparison/CSP constraints, state machines, and
-   struct/buffer validation where SymFit's SMT solver can systematically invert
+   validation, coupled arithmetic/comparison/CSP constraints, SSE2 IEEE-754
+   floating-point checks, state machines, large call-graph mazes (`cfg_guidance: true`
+   builds a static CFG edge-distance map automatically from `target_addresses`),
+   and struct/buffer validation where SymFit's SMT solver can systematically invert
    branches. In a single call, it starts/restarts the target, taints stdin
    symbolically, closes stdin EOF cleanly so EOF-sensitive targets do not stall,
    filters shared-library/tautology/duplicate-label constraints, balances exploit
    and shallow-explore frontiers, and replays until reached or budget expires.
-3. **When hybrid static + dynamic or direct static analysis fits better**:
+3. **Mid-execution intermediate-buffer symbolization (checksums, decompression,
+   and decoded inputs)**: when raw stdin passes through a checksum (CRC32/Adler32),
+   decompression (`zlib` `uncompress`/`inflate`), Base64/hex decoding, or decryption
+   before reaching the core logic, do not try to invert the decoder through stdin
+   taint. Instead, feed a valid concrete envelope in `seed_hex`/`seed_utf8`, set
+   `symbolize_at_address` to the post-decode PC, and pass `symbolize_buffer_address`
+   (or `symbolize_buffer_register`, e.g. `"rdi"`, `"rbp-0x40"`) + `symbolize_length`.
+   `aci_concolic_search` runs concretely to `symbolize_at_address`, mutates and
+   symbolizes the intermediate guest buffer, solves the inner logic, and returns
+   `solved_buffer_hex` so you can re-encode or re-checksum it into the final witness.
+4. **When hybrid static + dynamic or direct static analysis fits better**:
    - Use `aci_probe_stdin` once to test a concrete/symbolic seed and inspect
      `app_constraint_count`, `constraints`, `state`, and optional `registers` /
      `disassembly`.
    - If `aci_probe_stdin` or `aci_concolic_search` reports `0` symbolic constraints
-     (e.g., SSE2 floating-point code or opaque external checks), switch immediately
-     to static analysis (`objdump` + Python) rather than repeating blind searches.
-   - On very large call-graph mazes or multi-stage CLI parsers, combine static
-     analysis (e.g., extracting the call graph or CLI option layout with Python)
+     or solver `unknown` on opaque/nonlinear checks, switch immediately to static
+     analysis (`objdump` + Python) rather than repeating blind searches.
+   - On very large multi-stage CLI parsers or state machines, combine static
+     analysis (e.g., extracting CLI option layout or decoder format with Python)
      with `aci_probe_stdin` / `aci_concolic_search` (`seed_hex`, `seed_patches`,
-     `use_last_best: true`) rather than relying on blind zero-seed search alone.
-4. **Use compact declarative seeds**:
+     `symbolize_at_address`, `use_last_best: true`).
+5. **Use compact declarative seeds**:
    - Prefer `input_length: N`, `fill_byte`, `seed_patches: [{"offset": ..., "value": ...}]`,
      or short `seed_hex` / `seed_utf8` prefixes over long literal hex strings.
    - Resume from partial progress with `use_last_best: true` instead of copying

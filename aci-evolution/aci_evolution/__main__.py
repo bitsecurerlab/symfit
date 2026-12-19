@@ -32,10 +32,14 @@ REPO_ROOT = ROOT.parent.parent
 FIXTURE = ROOT / "fixture.c"
 TESTCOMP_ADAPTER = ROOT.parent / "benchmark" / "adapter_nondet.c"
 TESTCOMP_EXT_ADAPTER = ROOT.parent / "benchmark" / "adapter_nondet_ext.c"
+TESTCOMP_CRC32_ADAPTER = ROOT.parent / "benchmark" / "adapter_nondet_crc32.c"
+TESTCOMP_ZLIB_ADAPTER = ROOT.parent / "benchmark" / "adapter_nondet_zlib.c"
+TESTCOMP_BASE64_ADAPTER = ROOT.parent / "benchmark" / "adapter_nondet_base64.c"
 TESTCOMP_CATALOG = ROOT.parent / "benchmark" / "catalog.json"
 HARD_TESTCOMP_CATALOG = ROOT.parent / "benchmark" / "hard_catalog.json"
 REALWORLD_HARD_CATALOG = ROOT.parent / "benchmark" / "realworld_hard_catalog.json"
 REALWORLD_HARD_V3_CATALOG = ROOT.parent / "benchmark" / "realworld_hard_v3_catalog.json"
+REALWORLD_HARD_V4_CATALOG = ROOT.parent / "benchmark" / "realworld_hard_v4_catalog.json"
 TASK_ID = "case_0001"
 TESTCOMP_TASK_ID = "case_0042"
 MAGIC = 0x51A7C0DE
@@ -270,14 +274,33 @@ def build_testcomp_task(work_dir: Path, task_info: dict[str, object], *,
         build_flags = list(TESTCOMP_BUILD_FLAGS)
     else:
         raise ValueError(f"unsupported optimization level: {optimization!r}")
-    use_ext_adapter = task_info.get("adapter") == "ext"
-    adapter_path = TESTCOMP_EXT_ADAPTER if use_ext_adapter else TESTCOMP_ADAPTER
+    adapter_kind = str(task_info.get("adapter", "default"))
+    adapter_map = {
+        "default": TESTCOMP_ADAPTER,
+        "ext": TESTCOMP_EXT_ADAPTER,
+        "crc32": TESTCOMP_CRC32_ADAPTER,
+        "zlib": TESTCOMP_ZLIB_ADAPTER,
+        "base64": TESTCOMP_BASE64_ADAPTER,
+    }
+    if adapter_kind not in adapter_map:
+        raise ValueError(f"unsupported adapter kind: {adapter_kind!r}")
+    adapter_path = adapter_map[adapter_kind]
     extra_link: list[str] = []
-    if use_ext_adapter:
+    if adapter_kind != "default":
         build_flags.extend(["-Wno-incompatible-pointer-types", "-Wno-builtin-declaration-mismatch"])
         extra_link.append("-lm")
-    _run(["gcc", *build_flags, str(adapted_source), str(adapter_path),
-          *extra_link, "-o", str(private_elf)])
+    if adapter_kind in {"crc32", "zlib"}:
+        extra_link.append("-lz")
+    if adapter_kind in {"crc32", "zlib", "base64"}:
+        program_obj = private_dir / "program.o"
+        _run(["gcc", *build_flags, "-c", str(adapted_source),
+              "-o", str(program_obj)])
+        _run(["objcopy", "--redefine-sym", "main=target_main", str(program_obj)])
+        _run(["gcc", *build_flags, str(program_obj), str(adapter_path),
+              *extra_link, "-o", str(private_elf)])
+    else:
+        _run(["gcc", *build_flags, str(adapted_source), str(adapter_path),
+              *extra_link, "-o", str(private_elf)])
     symbols = _run(["nm", "-n", str(private_elf)])
     target_symbol = str(task_info.get("target_symbol", "reach_error"))
     target_names = (target_symbol, "aci_target_hit", "aci_target_miss") if task_info.get("symbolic_probe") == "assert_labels" else (target_symbol,)
@@ -549,7 +572,7 @@ def main(argv: list[str] | None = None) -> int:
     hard_parser.add_argument("--work-dir", type=Path, required=True)
     hard_parser.add_argument("--task-id", help="build a single task_id from the selected catalog")
     hard_parser.add_argument("--catalog", default="hard",
-                             help="catalog preset ('hard', 'realworld', or 'realworld-v3') or path to catalog JSON")
+                             help="catalog preset ('hard', 'realworld', 'realworld-v3', or 'realworld-v4') or path to catalog JSON")
     live_parser = commands.add_parser("dynamiq-smoke")
     live_parser.add_argument("--work-dir", type=Path, required=True)
     live_parser.add_argument("--qemu-user", help="instrumented symfit QEMU user binary")
@@ -645,6 +668,8 @@ def main(argv: list[str] | None = None) -> int:
             cat_path = REALWORLD_HARD_CATALOG
         elif args.catalog == "realworld-v3":
             cat_path = REALWORLD_HARD_V3_CATALOG
+        elif args.catalog == "realworld-v4":
+            cat_path = REALWORLD_HARD_V4_CATALOG
         else:
             cat_path = Path(args.catalog)
         catalog = json.loads(cat_path.read_text())

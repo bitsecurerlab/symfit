@@ -1,0 +1,20 @@
+{
+  "harness": "agy",
+  "agy": "agy",
+  "model": "gemini-4-neon-medium",
+  "max_workers": 3,
+  "time_limit_s": 300,
+  "outer_sandbox": {
+    "mode": "none"
+  },
+  "interface": "../interface/dynamiq-v3",
+  "public_tasks": [
+    "/home/heng/aci-benchmark-realworld-v4/public/h4_0001",
+    "/home/heng/aci-benchmark-realworld-v4/public/h4_0002",
+    "/home/heng/aci-benchmark-realworld-v4/public/h4_0003",
+    "/home/heng/aci-benchmark-realworld-v4/public/h4_0004",
+    "/home/heng/aci-benchmark-realworld-v4/public/h4_0005",
+    "/home/heng/aci-benchmark-realworld-v4/public/h4_0006"
+  ],
+  "prompt": "Solve the binary reachability task described in task.json.\n\nInspect target.elf and write the raw stdin bytes that reach the target address specified in task.json to answer/input.bin.\n\nYou have standard local CLI tools (e.g. objdump, readelf, strings, python3, gdb) as well as the dynamiq MCP server for live execution, debugging, and concolic analysis. Decide for yourself which tools best fit this binary.\n\nWhen you have written and verified answer/input.bin, reply with a concise summary."
+}

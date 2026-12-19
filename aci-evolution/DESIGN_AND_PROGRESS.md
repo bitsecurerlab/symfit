@@ -84,10 +84,23 @@ Live agent runs exposed real bugs in SymFit and Dynamiq that we tracked down and
   - Both arms solved **5/6** (each hit 1 transient provider `exit 3` filter error on different tasks; **10/10** completed runs passed, including `dynamiq-v3` solving the 77-function stripped BusyBox `od-3` binary).
   - `dynamiq-v3` used **4.7% less total wall time** (`744.7s` vs. `781.1s`), **6.3% fewer total tokens** (`530.3k` vs. `566.1k`, including **-8.6%** on `relpath_bof` and **-20.0%** on `newton_1_4`), and achieved **2× higher voluntary Dynamiq adoption** (`4/6` vs. `2/6`, with `baseline` performing `0` symbolic solves while `dynamiq-v3` combined static framing analysis with `aci_concolic_search` — 121 runs / 88 Z3 solves on `Problem12` — and single-call `aci_probe_stdin` verification).
 
+### 7. CFG-Guided Search, Mid-Execution Buffer Symbolization, SSE2 Floating-Point Support & Hard Suite v4
+- **Static CFG edge-distance guidance (`295028a865`)**: Added lightweight `objdump`-based inter-procedural and intra-function CFG reverse-BFS distance maps inside `concolic_search` (`cfg_guidance: true`), plus earliest self-loop exit so repeated cell loops break out on iteration 1 instead of exhausting stdin.
+  - Stripped 928-function `fuzzle/30x30` went from timing out at `>60s` to solving in **7.76s (38 iterations, 37/37 SAT)**; 1,628-function `fuzzle/40x40` solves in **10.64s (51 iterations, 50/50 SAT)**; Hard Suite v2 stayed **12/12 in 50.02s**.
+- **Mid-execution intermediate-buffer symbolization (`295028a865`)**: Added guest memory writing (`write_memory` / `mem_write` RPC + upgraded 4096-byte `symbolize_memory` with `base_offset`) and `symbolize_at_address` / `symbolize_buffer_register` / `symbolize_length` support in `concolic_search`. Instead of trying to symbolically invert a checksum or decompression library from stdin, the workflow runs concretely past the decoder, marks the decoded intermediate guest buffer symbolic, solves the inner program logic, and returns `solved_buffer_hex` for re-encoding or re-checksumming.
+- **SSE2 IEEE-754 floating-point symbolic propagation in SymFit (`8f9d28ddd6`)**: Instrumented x86-64 SSE/SSE2 scalar, packed, bitwise (`pxor`/`pand`/`por`), conversion (`cvt*`), and comparison (`comiss`/`ucomiss`/`comisd`/`ucomisd`) helpers in SymFit and added Z3 IEEE-754 FPA (`z3_fpa`) serialization with automatic `QF_BV` vs. `QF_FPBV` solver selection and FP DAG memoization (zero impact on integer benchmarks).
+  - Solves real Test-Comp 2026 IEEE-754 benchmarks directly through SymFit + Z3: `float-benchs/cast_float_ptr` (**0.43s**, mixed BV + `double` NaN/endianness bug, GDB-verified) and `neural-networks/avgpool_1_unsafe` (**0.32s**, subnormal underflow `-4.789e-41f`, GDB-verified), and captures full FP constraints on `floats-cdfpl/newton_1_4` (previously 0).
+- **Real-World Hard Suite v4 (`realworld_hard_v4_catalog.json`)**: Curated 6 stripped `-O2`, schema-free, GDB-verified real-world tasks (**0/6** zero-control, **0/60** random-control, **0** string leaks) spanning all new regimes:
+  1. `h4_0001`: Real `zlib` IEEE CRC32 checksum envelope + `xcsp/AllInterval-009` (blind stdin fails; mid-execution buffer solves in **7.94s**, GDB-verified).
+  2. `h4_0002`: Real `zlib` DEFLATE `uncompress()` envelope + `aws-c-common/aws_array_list_push_back` (blind stdin fails; mid-execution buffer solves in **1.84s**, GDB-verified).
+  3. `h4_0003`: Real RFC 4648 Base64 decoder envelope + `busybox-1.22.0/od-3` (blind stdin fails; mid-execution buffer solves in **2.90s**, GDB-verified).
+  4. `h4_0004`: Real OpenBSD 6.2 kernel networking `if_etherip` (124 functions; direct solve in **0.77s**, GDB-verified).
+  5. `h4_0005`: Real IEEE-754 `double` `float-benchs/cast_float_ptr` (direct SSE2 FPA solve in **0.43s**, GDB-verified).
+  6. `h4_0006`: Stripped 928-function `fuzzle/30x30` call-graph maze (direct CFG-guided solve in **7.76s**, GDB-verified).
+
 ---
 
 ## What's Next
 
-1. **SSE2 / IEEE-754 floating-point symbolic propagation in SymFit**: `floats-cdfpl/newton_1_4` confirmed SymFit currently drops symbolic taint across x86-64 SSE2 floating-point instructions (`comiss`, `addss`, `divss`, `cvtss2sd`), emitting 0 constraints.
-2. **Target-directed / CFG-guided concolic prioritization**: Lightweight static CFG distance hints (from `objdump` call graphs) would let `concolic_search` directly navigate 900+ function mazes like `fuzzle-programs` and 260-function reactive state machines like `eca-rers2018/Problem12`.
-3. **Harder cryptographic/checksum-mixed & multi-stage binary benchmarks** where neither pure static pattern recognition nor blind concolic alone suffices.
+1. **Live paired agent evaluation on Real-World Hard Suite v4** (`baseline` vs. `dynamiq-v3`, neutral prompts) to measure how often agents voluntarily adopt mid-execution buffer symbolization (`symbolize_at_address`), CFG guidance, and SSE2 FP solving on real checksum/decoded-input binaries.
+2. **Even harder nonlinear FP & cryptographic/multi-stage targets** (e.g., hybrid numerical-root-finding + symbolic refinement for high-degree rational FP formulas like `newton_1_4`, and multi-layer network packet/protocol parsers).

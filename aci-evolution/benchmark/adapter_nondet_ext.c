@@ -51,3 +51,5 @@ loff_t __VERIFIER_nondet_loff_t(void) { uint64_t v = read_le(sizeof(loff_t)); lo
 void *__VERIFIER_nondet_pointer(void) { return (void *)(uintptr_t)read_le(sizeof(void *)); }
 float __VERIFIER_nondet_float(void) { uint32_t v = (uint32_t)read_le(4); float r; memcpy(&r, &v, 4); return r; }
 double __VERIFIER_nondet_double(void) { uint64_t v = read_le(8); double r; memcpy(&r, &v, 8); return r; }
+
+__attribute__((weak)) void reach_error(void) { abort(); }
