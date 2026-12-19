@@ -391,8 +391,58 @@ SSE_HELPER_W(helper_paddsw, FADDSW)
 SSE_HELPER_W(helper_psubusw, FSUBUW)
 SSE_HELPER_W(helper_psubsw, FSUBSW)
 
+#if SHIFT == 0
 SSE_HELPER_B(helper_pminub, FMINUB)
 SSE_HELPER_B(helper_pmaxub, FMAXUB)
+#else
+static inline void sse_sym_minmax_ub_xmm(CPUX86State *env, Reg *d, Reg *s, uint16_t pred)
+{
+    int i;
+    uint64_t pc;
+    if (!dfsan_shadow_exists()) {
+        return;
+    }
+    pc = env->eip ? (uint64_t)env->eip : 1ULL;
+    for (i = 0; i < 16; i++) {
+        uint8_t dv = d->B(i);
+        uint8_t sv = s->B(i);
+        dfsan_label l1 = dfsan_read_label(&d->B(i), 1);
+        dfsan_label l2 = dfsan_read_label(&s->B(i), 1);
+        if (l1 == 0 && l2 == 0) {
+            dfsan_store_label(0, &d->B(i), 1, pc);
+            continue;
+        }
+        if (l1 != 0) l1 = dfsan_union(l1, 0, Trunc, 8, 0, 0, pc);
+        if (l2 != 0) l2 = dfsan_union(l2, 0, Trunc, 8, 0, 0, pc);
+        dfsan_label cmp = dfsan_union(l1, l2, (pred << 8) | ICmp, 8, dv, sv, pc);
+        dfsan_label itev = dfsan_union(cmp, 0, Ite, 8, 0, 0, pc);
+        dfsan_label mask = dfsan_union(0, itev, Sub, 8, 0, 0, pc);
+        dfsan_label nmask = dfsan_union(0, mask, Not, 8, 0, 0, pc);
+        dfsan_label t1 = dfsan_union(l1, mask, And, 8, dv, 0, pc);
+        dfsan_label t2 = dfsan_union(l2, nmask, And, 8, sv, 0, pc);
+        dfsan_label out = dfsan_union(t1, t2, Or, 8, 0, 0, pc);
+        dfsan_store_label(out, &d->B(i), 1, pc);
+    }
+}
+
+void helper_pminub_xmm(CPUX86State *env, Reg *d, Reg *s)
+{
+    int i;
+    sse_sym_minmax_ub_xmm(env, d, s, bvult);
+    for (i = 0; i < 16; i++) {
+        d->B(i) = FMINUB(d->B(i), s->B(i));
+    }
+}
+
+void helper_pmaxub_xmm(CPUX86State *env, Reg *d, Reg *s)
+{
+    int i;
+    sse_sym_minmax_ub_xmm(env, d, s, bvugt);
+    for (i = 0; i < 16; i++) {
+        d->B(i) = FMAXUB(d->B(i), s->B(i));
+    }
+}
+#endif
 
 SSE_HELPER_W(helper_pminsw, FMINSW)
 SSE_HELPER_W(helper_pmaxsw, FMAXSW)
@@ -489,6 +539,7 @@ void helper_pxor_xmm(CPUX86State *env, Reg *d, Reg *s)
 }
 #endif
 
+#if SHIFT == 0
 SSE_HELPER_B(helper_pcmpgtb, FCMPGTB)
 SSE_HELPER_W(helper_pcmpgtw, FCMPGTW)
 SSE_HELPER_L(helper_pcmpgtl, FCMPGTL)
@@ -496,6 +547,133 @@ SSE_HELPER_L(helper_pcmpgtl, FCMPGTL)
 SSE_HELPER_B(helper_pcmpeqb, FCMPEQ)
 SSE_HELPER_W(helper_pcmpeqw, FCMPEQ)
 SSE_HELPER_L(helper_pcmpeql, FCMPEQ)
+#else
+static inline void sse_sym_pcmp_b_xmm(CPUX86State *env, Reg *d, Reg *s, uint16_t pred, bool self_const)
+{
+    int i;
+    uint64_t pc;
+    if (!dfsan_shadow_exists()) {
+        return;
+    }
+    pc = sse_sym_pc(env);
+    if (self_const && d == s) {
+        dfsan_store_label(0, d, sizeof(Reg), pc);
+        return;
+    }
+    for (i = 0; i < 16; i++) {
+        uint8_t dv = d->B(i);
+        uint8_t sv = s->B(i);
+        dfsan_label l1 = sse_sym_norm_width(dfsan_read_label(&d->B(i), 1), 8, pc);
+        dfsan_label l2 = sse_sym_norm_width(dfsan_read_label(&s->B(i), 1), 8, pc);
+        if (l1 == 0 && l2 == 0) {
+            dfsan_store_label(0, &d->B(i), 1, pc);
+            continue;
+        }
+        dfsan_label cmp = dfsan_union(l1, l2, (pred << 8) | ICmp, 8, dv, sv, pc);
+        dfsan_label itev = dfsan_union(cmp, 0, Ite, 8, 0, 0, pc);
+        dfsan_label mask = dfsan_union(0, itev, Sub, 8, 0, 0, pc);
+        dfsan_store_label(mask, &d->B(i), 1, pc);
+    }
+}
+
+static inline void sse_sym_pcmp_w_xmm(CPUX86State *env, Reg *d, Reg *s, uint16_t pred, bool self_const)
+{
+    int i;
+    uint64_t pc;
+    if (!dfsan_shadow_exists()) {
+        return;
+    }
+    pc = sse_sym_pc(env);
+    if (self_const && d == s) {
+        dfsan_store_label(0, d, sizeof(Reg), pc);
+        return;
+    }
+    for (i = 0; i < 8; i++) {
+        uint16_t dv = d->W(i);
+        uint16_t sv = s->W(i);
+        dfsan_label l1 = sse_sym_norm_width(dfsan_read_label(&d->W(i), 2), 16, pc);
+        dfsan_label l2 = sse_sym_norm_width(dfsan_read_label(&s->W(i), 2), 16, pc);
+        if (l1 == 0 && l2 == 0) {
+            dfsan_store_label(0, &d->W(i), 2, pc);
+            continue;
+        }
+        dfsan_label cmp = dfsan_union(l1, l2, (pred << 8) | ICmp, 16, dv, sv, pc);
+        dfsan_label itev = dfsan_union(cmp, 0, Ite, 16, 0, 0, pc);
+        dfsan_label mask = dfsan_union(0, itev, Sub, 16, 0, 0, pc);
+        dfsan_store_label(mask, &d->W(i), 2, pc);
+    }
+}
+
+static inline void sse_sym_pcmp_l_xmm(CPUX86State *env, Reg *d, Reg *s, uint16_t pred, bool self_const)
+{
+    int i;
+    uint64_t pc;
+    if (!dfsan_shadow_exists()) {
+        return;
+    }
+    pc = sse_sym_pc(env);
+    if (self_const && d == s) {
+        dfsan_store_label(0, d, sizeof(Reg), pc);
+        return;
+    }
+    for (i = 0; i < 4; i++) {
+        uint32_t dv = d->L(i);
+        uint32_t sv = s->L(i);
+        dfsan_label l1 = sse_sym_norm_width(dfsan_read_label(&d->L(i), 4), 32, pc);
+        dfsan_label l2 = sse_sym_norm_width(dfsan_read_label(&s->L(i), 4), 32, pc);
+        if (l1 == 0 && l2 == 0) {
+            dfsan_store_label(0, &d->L(i), 4, pc);
+            continue;
+        }
+        dfsan_label cmp = dfsan_union(l1, l2, (pred << 8) | ICmp, 32, dv, sv, pc);
+        dfsan_label itev = dfsan_union(cmp, 0, Ite, 32, 0, 0, pc);
+        dfsan_label mask = dfsan_union(0, itev, Sub, 32, 0, 0, pc);
+        dfsan_store_label(mask, &d->L(i), 4, pc);
+    }
+}
+
+void helper_pcmpgtb_xmm(CPUX86State *env, Reg *d, Reg *s)
+{
+    int i;
+    sse_sym_pcmp_b_xmm(env, d, s, bvsgt, true);
+    for (i = 0; i < 16; i++) d->B(i) = FCMPGTB(d->B(i), s->B(i));
+}
+
+void helper_pcmpgtw_xmm(CPUX86State *env, Reg *d, Reg *s)
+{
+    int i;
+    sse_sym_pcmp_w_xmm(env, d, s, bvsgt, true);
+    for (i = 0; i < 8; i++) d->W(i) = FCMPGTW(d->W(i), s->W(i));
+}
+
+void helper_pcmpgtl_xmm(CPUX86State *env, Reg *d, Reg *s)
+{
+    int i;
+    sse_sym_pcmp_l_xmm(env, d, s, bvsgt, true);
+    for (i = 0; i < 4; i++) d->L(i) = FCMPGTL(d->L(i), s->L(i));
+}
+
+void helper_pcmpeqb_xmm(CPUX86State *env, Reg *d, Reg *s)
+{
+    int i;
+    sse_sym_pcmp_b_xmm(env, d, s, bveq, true);
+    for (i = 0; i < 16; i++) d->B(i) = FCMPEQ(d->B(i), s->B(i));
+}
+
+void helper_pcmpeqw_xmm(CPUX86State *env, Reg *d, Reg *s)
+{
+    int i;
+    sse_sym_pcmp_w_xmm(env, d, s, bveq, true);
+    for (i = 0; i < 8; i++) d->W(i) = FCMPEQ(d->W(i), s->W(i));
+}
+
+void helper_pcmpeql_xmm(CPUX86State *env, Reg *d, Reg *s)
+{
+    int i;
+    sse_sym_pcmp_l_xmm(env, d, s, bveq, true);
+    for (i = 0; i < 4; i++) d->L(i) = FCMPEQ(d->L(i), s->L(i));
+}
+#endif
 
 SSE_HELPER_W(helper_pmullw, FMULLW)
 #if SHIFT == 0
@@ -629,6 +807,17 @@ void helper_shufpd(Reg *d, Reg *s, int order)
 void glue(helper_pshufd, SUFFIX)(Reg *d, Reg *s, int order)
 {
     Reg r;
+    if (dfsan_shadow_exists()) {
+        dfsan_label lbls[4];
+        lbls[0] = dfsan_read_label(&s->L(order & 3), 4);
+        lbls[1] = dfsan_read_label(&s->L((order >> 2) & 3), 4);
+        lbls[2] = dfsan_read_label(&s->L((order >> 4) & 3), 4);
+        lbls[3] = dfsan_read_label(&s->L((order >> 6) & 3), 4);
+        dfsan_store_label(lbls[0], &d->L(0), 4, 1ULL);
+        dfsan_store_label(lbls[1], &d->L(1), 4, 1ULL);
+        dfsan_store_label(lbls[2], &d->L(2), 4, 1ULL);
+        dfsan_store_label(lbls[3], &d->L(3), 4, 1ULL);
+    }
 
     r.L(0) = s->L(order & 3);
     r.L(1) = s->L((order >> 2) & 3);
@@ -1376,6 +1565,35 @@ uint32_t glue(helper_pmovmskb, SUFFIX)(CPUX86State *env, Reg *s)
     val |= (s->B(13) << 6) & 0x2000;
     val |= (s->B(14) << 7) & 0x4000;
     val |= (s->B(15) << 8) & 0x8000;
+    env->xmm_t0.ZMM_L(0) = val;
+    if (dfsan_shadow_exists()) {
+        int i;
+        uint64_t pc = sse_sym_pc(env);
+        dfsan_label acc = 0;
+        uint32_t conc_bits = 0;
+        for (i = 0; i < 16; i++) {
+            dfsan_label lb = dfsan_read_label(&s->B(i), 1);
+            if (lb == 0) {
+                conc_bits |= ((uint32_t)(s->B(i) >> 7) << i);
+            } else {
+                dfsan_label b8 = sse_sym_norm_width(lb, 8, pc);
+                dfsan_label msb = dfsan_union(b8, 0, LShr, 8, s->B(i), 7, pc);
+                dfsan_label b32 = dfsan_union(msb, 0, ZExt, 32, 0, 0, pc);
+                if (i > 0) {
+                    b32 = dfsan_union(b32, 0, Shl, 32, 0, (uint64_t)i, pc);
+                }
+                if (acc == 0) {
+                    acc = b32;
+                } else {
+                    acc = dfsan_union(acc, b32, Or, 32, 0, 0, pc);
+                }
+            }
+        }
+        if (acc != 0 && conc_bits != 0) {
+            acc = dfsan_union(acc, 0, Or, 32, 0, conc_bits, pc);
+        }
+        dfsan_store_label(acc, &env->xmm_t0.ZMM_L(0), 4, pc);
+    }
 #endif
     return val;
 }
@@ -1459,6 +1677,20 @@ void glue(helper_packssdw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
                                                         Reg *d, Reg *s) \
     {                                                                   \
         Reg r;                                                          \
+        XMM_ONLY(                                                       \
+            if (dfsan_shadow_exists()) {                                \
+                dfsan_label lb[16];                                     \
+                int i;                                                  \
+                uint64_t pc = sse_sym_pc(env);                          \
+                for (i = 0; i < 8; i++) {                               \
+                    lb[2 * i] = dfsan_read_label(&d->B((base << 3) + i), 1); \
+                    lb[2 * i + 1] = dfsan_read_label(&s->B((base << 3) + i), 1); \
+                }                                                       \
+                for (i = 0; i < 16; i++) {                              \
+                    dfsan_store_label(lb[i], &d->B(i), 1, pc);          \
+                }                                                       \
+            }                                                           \
+        )                                                               \
                                                                         \
         r.B(0) = d->B((base << (SHIFT + 2)) + 0);                       \
         r.B(1) = s->B((base << (SHIFT + 2)) + 0);                       \
@@ -1485,6 +1717,20 @@ void glue(helper_packssdw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
                                                         Reg *d, Reg *s) \
     {                                                                   \
         Reg r;                                                          \
+        XMM_ONLY(                                                       \
+            if (dfsan_shadow_exists()) {                                \
+                dfsan_label lw[8];                                      \
+                int i;                                                  \
+                uint64_t pc = sse_sym_pc(env);                          \
+                for (i = 0; i < 4; i++) {                               \
+                    lw[2 * i] = dfsan_read_label(&d->W((base << 2) + i), 2); \
+                    lw[2 * i + 1] = dfsan_read_label(&s->W((base << 2) + i), 2); \
+                }                                                       \
+                for (i = 0; i < 8; i++) {                               \
+                    dfsan_store_label(lw[i], &d->W(i), 2, pc);          \
+                }                                                       \
+            }                                                           \
+        )                                                               \
                                                                         \
         r.W(0) = d->W((base << (SHIFT + 1)) + 0);                       \
         r.W(1) = s->W((base << (SHIFT + 1)) + 0);                       \
@@ -1503,6 +1749,20 @@ void glue(helper_packssdw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
                                                         Reg *d, Reg *s) \
     {                                                                   \
         Reg r;                                                          \
+        XMM_ONLY(                                                       \
+            if (dfsan_shadow_exists()) {                                \
+                dfsan_label ll[4];                                      \
+                int i;                                                  \
+                uint64_t pc = sse_sym_pc(env);                          \
+                for (i = 0; i < 2; i++) {                               \
+                    ll[2 * i] = dfsan_read_label(&d->L((base << 1) + i), 4); \
+                    ll[2 * i + 1] = dfsan_read_label(&s->L((base << 1) + i), 4); \
+                }                                                       \
+                for (i = 0; i < 4; i++) {                               \
+                    dfsan_store_label(ll[i], &d->L(i), 4, pc);          \
+                }                                                       \
+            }                                                           \
+        )                                                               \
                                                                         \
         r.L(0) = d->L((base << SHIFT) + 0);                             \
         r.L(1) = s->L((base << SHIFT) + 0);                             \
@@ -1520,6 +1780,13 @@ void glue(helper_packssdw, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
                                                                   Reg *s) \
              {                                                          \
                  Reg r;                                                 \
+                 if (dfsan_shadow_exists()) {                           \
+                     uint64_t pc = sse_sym_pc(env);                     \
+                     dfsan_label q0 = dfsan_read_label(&d->Q(base), 8); \
+                     dfsan_label q1 = dfsan_read_label(&s->Q(base), 8); \
+                     dfsan_store_label(q0, &d->Q(0), 8, pc);            \
+                     dfsan_store_label(q1, &d->Q(1), 8, pc);            \
+                 }                                                      \
                                                                         \
                  r.Q(0) = d->Q(base);                                   \
                  r.Q(1) = s->Q(base);                                   \
@@ -1684,6 +1951,18 @@ void glue(helper_pshufb, SUFFIX)(CPUX86State *env, Reg *d, Reg *s)
 {
     int i;
     Reg r;
+#if SHIFT == 1
+    if (dfsan_shadow_exists()) {
+        dfsan_label out[16];
+        uint64_t pc = sse_sym_pc(env);
+        for (i = 0; i < 16; i++) {
+            out[i] = (s->B(i) & 0x80) ? 0 : dfsan_read_label(&d->B(s->B(i) & 15), 1);
+        }
+        for (i = 0; i < 16; i++) {
+            dfsan_store_label(out[i], &d->B(i), 1, pc);
+        }
+    }
+#endif
 
     for (i = 0; i < (8 << SHIFT); i++) {
         r.B(i) = (s->B(i) & 0x80) ? 0 : (d->B(s->B(i) & ((8 << SHIFT) - 1)));

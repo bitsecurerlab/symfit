@@ -1107,6 +1107,36 @@ static z3::expr serialize(dfsan_label label, std::unordered_set<u32> &deps,
                               __z3_context.bv_val(1, info->size),
                               __z3_context.bv_val(0, info->size)),
                       deps, mode);
+  } else if (info->op == Ctz) {
+    u32 bits = info->size;
+    z3::expr x = (info->l1 >= CONST_OFFSET)
+                     ? serialize(info->l1, deps, mode).simplify()
+                     : __z3_context.bv_val(static_cast<uint64_t>(info->op1.i), bits);
+    if (x.is_bool()) {
+      x = z3::ite(x, __z3_context.bv_val(1, 1), __z3_context.bv_val(0, 1));
+    }
+    u32 xw = x.get_sort().bv_size();
+    if (xw > bits) x = x.extract(bits - 1, 0);
+    else if (xw < bits) x = z3::zext(x, bits - xw);
+
+    z3::expr fb = (info->l2 >= CONST_OFFSET)
+                      ? serialize(info->l2, deps, mode).simplify()
+                      : __z3_context.bv_val(static_cast<uint64_t>(info->op2.i), bits);
+    if (fb.is_bool()) {
+      fb = z3::ite(fb, __z3_context.bv_val(1, 1), __z3_context.bv_val(0, 1));
+    }
+    u32 fbw = fb.get_sort().bv_size();
+    if (fbw > bits) fb = fb.extract(bits - 1, 0);
+    else if (fbw < bits) fb = z3::zext(fb, bits - fbw);
+
+    z3::expr res = fb;
+    z3::expr one1 = __z3_context.bv_val(1, 1);
+    for (int b = static_cast<int>(bits) - 1; b >= 0; --b) {
+      res = z3::ite(x.extract(b, b) == one1,
+                    __z3_context.bv_val(static_cast<uint64_t>(b), bits), res);
+    }
+    tsize_cache[label] = tsize_cache[info->l1] + tsize_cache[info->l2];
+    return cache_expr(label, res, deps, mode);
   } else if (info->op == FAdd || info->op == FSub || info->op == FMul ||
              info->op == FDiv || info->op == FSqrt || info->op == FMin ||
              info->op == FMax || info->op == FPExt || info->op == FPTrunc ||

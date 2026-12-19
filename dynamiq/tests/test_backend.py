@@ -520,12 +520,12 @@ def test_backend_run_until_address_uses_rpc_in_rpc_only_mode() -> None:
 
     result = backend.run_until_address("0x401000", timeout=1.0)
 
-    assert rpc.requests[-1] == ("resume_until_address", {"address": "0x401000"})
-    assert rpc.request_timeouts[-1] == ("resume_until_address", 1.0)
+    assert rpc.requests[-1] == ("resume_until_address", {"address": "0x401000", "timeout_ms": 1000})
+    assert rpc.request_timeouts[-1] == ("resume_until_address", 3.0)
     assert result["result"]["matched_address"] == "0x401000"
     assert result["state"]["pc"] == "0x401000"
     assert result["state"]["last_rpc_method"] == "resume_until_address"
-    assert result["state"]["last_rpc_timeout"] == 1.0
+    assert result["state"]["last_rpc_timeout"] == 3.0
     assert result["state"]["last_stop_transition"]["reason"] == "run_until_address"
 
 
@@ -582,7 +582,7 @@ def test_backend_break_at_addresses_uses_rpc_method() -> None:
 
     result = backend.break_at_addresses(["0x401000", "0x401010"], timeout=1.0, max_steps=10)
 
-    assert rpc.requests[-1] == ("resume_until_any_address", {"addresses": ["0x401000", "0x401010"]})
+    assert rpc.requests[-1] == ("resume_until_any_address", {"addresses": ["0x401000", "0x401010"], "timeout_ms": 1000})
     assert result["result"]["matched_address"] == "0x401000"
     assert result["state"]["pc"] == "0x401000"
     assert result["state"]["last_stop_transition"]["reason"] == "break_at_addresses"

@@ -663,6 +663,10 @@ void tcg_gen_clzi_i32(TCGv_i32 ret, TCGv_i32 arg1, uint32_t arg2)
 void tcg_gen_ctz_i32(TCGv_i32 ret, TCGv_i32 arg1, TCGv_i32 arg2)
 {
     if (TCG_TARGET_HAS_ctz_i32) {
+        if (second_ccache_flag) {
+            gen_helper_symsan_ctz_i32(shadow_i32(ret), arg1, shadow_i32(arg1),
+                                      arg2, shadow_i32(arg2));
+        }
         tcg_gen_op3_i32(INDEX_op_ctz_i32, ret, arg1, arg2);
     } else if (TCG_TARGET_HAS_ctz_i64) {
         TCGv_i64 t1 = tcg_temp_new_i64();
@@ -2391,6 +2395,10 @@ void tcg_gen_clzi_i64(TCGv_i64 ret, TCGv_i64 arg1, uint64_t arg2)
 void tcg_gen_ctz_i64(TCGv_i64 ret, TCGv_i64 arg1, TCGv_i64 arg2)
 {
     if (TCG_TARGET_HAS_ctz_i64) {
+        if (second_ccache_flag) {
+            gen_helper_symsan_ctz_i64(shadow_i64(ret), arg1, shadow_i64(arg1),
+                                      arg2, shadow_i64(arg2));
+        }
         tcg_gen_op3_i64(INDEX_op_ctz_i64, ret, arg1, arg2);
     } else if (TCG_TARGET_HAS_ctpop_i64 || TCG_TARGET_HAS_clz_i64) {
         TCGv_i64 z, t = tcg_temp_new_i64();

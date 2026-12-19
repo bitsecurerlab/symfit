@@ -395,6 +395,7 @@ DEF_HELPER_BINARY(xor, Xor, 32)
 DEF_HELPER_BINARY(shift_right, LShr, 32)
 DEF_HELPER_BINARY(arithmetic_shift_right, AShr, 32)
 DEF_HELPER_BINARY(shift_left, Shl, 32)
+DEF_HELPER_BINARY(ctz, Ctz, 32)
 
 DEF_HELPER_BINARY(add, Add, 64)
 DEF_HELPER_BINARY(sub, Sub, 64)
@@ -409,6 +410,7 @@ DEF_HELPER_BINARY(xor, Xor, 64)
 DEF_HELPER_BINARY(shift_right, LShr, 64)
 DEF_HELPER_BINARY(arithmetic_shift_right, AShr, 64)
 DEF_HELPER_BINARY(shift_left, Shl, 64)
+DEF_HELPER_BINARY(ctz, Ctz, 64)
 
 DECL_HELPER_BINARY(rotate_left, 32)
 {

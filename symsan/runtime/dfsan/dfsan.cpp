@@ -255,6 +255,7 @@ const char* get_op_name(u16 op, u64 pred) {
         case FComi32: return "FComi32";
         case FComi64: return "FComi64";
         case FPToSITrunc: return "FPToSITrunc";
+        case Ctz:     return "Ctz";
         //case Equal:   return "Equal"; // This opcode was eliminated from this branch
         case fmemcmp: return "memcmp_func";
         case Arg:     return "Function_Arg";

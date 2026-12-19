@@ -53,6 +53,7 @@ enum operators {
   FComi32     = last_llvm_op + 14,
   FComi64     = last_llvm_op + 15,
   FPToSITrunc = last_llvm_op + 16,
+  Ctz         = last_llvm_op + 17,
 };
 
 enum predicate {

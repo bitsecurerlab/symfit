@@ -414,6 +414,7 @@ static const char *ia_label_op_name(uint16_t op)
     case FPToUI: return "FPToUI";
     case FComi32: return "FComi32";
     case FComi64: return "FComi64";
+    case Ctz: return "Ctz";
     default: return "Unknown";
     }
 }
