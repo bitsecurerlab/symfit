@@ -38,7 +38,6 @@ def prepare_public_workspace(task_dir: Path, destination: Path,
     docs = destination / "docs"
     docs.mkdir()
     for source, name in (
-        (repo_root / "dynamiq" / "docs" / "LLM_PLAYBOOK.md", "dynamiq-playbook.md"),
         (repo_root / "dynamiq" / "skills" / "dynamiq-mcp" / "SKILL.md", "dynamiq-mcp.md"),
         (repo_root / "dynamiq" / "skills" / "dynamiq-scripting" / "SKILL.md", "dynamiq-scripting.md"),
     ):

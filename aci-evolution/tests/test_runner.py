@@ -137,7 +137,7 @@ class RunnerSmokeTest(unittest.TestCase):
             workspace = prepare_public_workspace(task, root / "solver", repo_root=Path(__file__).resolve().parents[2])
             self.assertEqual((workspace / "target.elf").stat().st_mode & 0o777, 0o555)
             self.assertTrue((workspace / "target.elf").exists())
-            self.assertTrue((workspace / "docs" / "dynamiq-playbook.md").exists())
+            self.assertTrue((workspace / "docs" / "dynamiq-mcp.md").exists())
             self.assertTrue((workspace / "interface" / "aci_interface" / "__init__.py").exists())
             self.assertFalse((workspace / "private").exists())
             self.assertFalse(list(workspace.rglob("reference.json")))
@@ -147,7 +147,7 @@ class RunnerSmokeTest(unittest.TestCase):
             ))
             self.assertEqual(
                 {path.relative_to(workspace).as_posix() for path in workspace.rglob("*") if path.is_file()},
-                {"target.elf", "task.json", "README.md", "docs/dynamiq-playbook.md",
+                {"target.elf", "task.json", "README.md",
                  "docs/dynamiq-mcp.md", "docs/dynamiq-scripting.md",
                  "interface/README.md", "interface/aci_interface/__init__.py"},
             )

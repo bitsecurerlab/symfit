@@ -14,7 +14,7 @@ This project is analysis-first: it focuses on controllable execution plus struct
 - architecture and scope notes in `design.md`
 - live backend contract in `docs/live_backend_contract.md`
 - project planning in `docs/project_plan.md`
-- LLM operation guidance in `docs/LLM_PLAYBOOK.md`
+- LLM operation guidance in `skills/dynamiq-mcp/SKILL.md`
 
 ## Quick Setup
 
@@ -463,5 +463,5 @@ custom loader root:
 
 - [design.md](design.md)
 - [docs/live_backend_contract.md](docs/live_backend_contract.md)
-- [docs/LLM_PLAYBOOK.md](docs/LLM_PLAYBOOK.md)
+- [skills/dynamiq-mcp/SKILL.md](skills/dynamiq-mcp/SKILL.md)
 - [docs/project_plan.md](docs/project_plan.md)

@@ -68,7 +68,7 @@ def build_agy_command(spec: RunSpec, *, agy_executable: str = "agy") -> list[str
     prompt = (
         "Complete the academic software test-case generation benchmark described in task.json "
         "(generating a standard-input test case that reaches the target program location for "
-        "branch/assertion coverage). Read task.json, docs/dynamiq-playbook.md, docs/dynamiq-mcp.md, and interface/README.md. "
+        "branch/assertion coverage). Read task.json, docs/dynamiq-mcp.md, and interface/README.md. "
         "A Dynamiq MCP server (`dynamiq`) is available if helpful for dynamic/symbolic execution and program testing; "
         "feel free to inspect the binary and choose whichever analysis strategy works best while keeping the existing "
         "analysis interface and execution configuration fixed. "
