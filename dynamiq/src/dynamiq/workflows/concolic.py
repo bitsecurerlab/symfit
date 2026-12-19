@@ -252,7 +252,7 @@ def workflow_tool_specs() -> list[dict[str, Any]]:
                     },
                     "symbolize_buffer": {
                         "type": "string",
-                        "description": "Buffer location at symbolize_at_address: hex address ('0x407100') or register expr ('rdi', 'rbp-0x40').",
+                        "description": "Buffer location at symbolize_at_address: hex address ('0x407100'), register expr ('rdi', 'rbp-0x40'), or pointer deref ('[rsi+8]' for argv[1], '[rdi+0x10]').",
                     },
                     "symbolize_length": {
                         "type": "integer",
@@ -1026,28 +1026,43 @@ def _resolve_buffer_address(
     if literal_addr is not None:
         return literal_addr
     if not reg_expr:
-        raise ValueError("symbolize_buffer_address or symbolize_buffer_register is required")
-    m = _REG_EXPR_RE.match(reg_expr.strip())
-    if not m:
-        raise ValueError(f"invalid symbolize_buffer_register expression: {reg_expr!r}")
-    reg_name = m.group(1).lower()
-    sign = m.group(2)
-    off_str = m.group(3)
-    offset = int(off_str, 0) if off_str else 0
-    if sign == "-":
-        offset = -offset
-    regs_resp = _unwrap_result(session.get_registers())
-    regs = regs_resp.get("registers", regs_resp)
-    if not isinstance(regs, dict):
-        raise ValueError("failed to read registers to resolve symbolize_buffer_register")
-    val: int | None = None
-    for k, v in regs.items():
-        if str(k).lower() == reg_name:
-            val = _parse_int(v)
-            break
-    if val is None:
-        raise ValueError(f"register {reg_name!r} not found in session registers")
-    return val + offset
+        raise ValueError("symbolize_buffer is required")
+    expr = reg_expr.strip()
+    deref = False
+    if expr.startswith("[") and expr.endswith("]"):
+        deref = True
+        expr = expr[1:-1].strip()
+    addr: int | None = None
+    try:
+        addr, _ = _normalize_address(expr)
+    except ValueError:
+        addr = None
+    if addr is None:
+        m = _REG_EXPR_RE.match(expr)
+        if not m:
+            raise ValueError(f"invalid symbolize_buffer expression: {reg_expr!r}")
+        reg_name = m.group(1).lower()
+        sign = m.group(2)
+        off_str = m.group(3)
+        offset = int(off_str, 0) if off_str else 0
+        if sign == "-":
+            offset = -offset
+        regs_resp = _unwrap_result(session.get_registers())
+        regs = regs_resp.get("registers", regs_resp)
+        if not isinstance(regs, dict):
+            raise ValueError("failed to read registers to resolve symbolize_buffer")
+        val: int | None = None
+        for k, v in regs.items():
+            if str(k).lower() == reg_name:
+                val = _parse_int(v)
+                break
+        if val is None:
+            raise ValueError(f"register {reg_name!r} not found in session registers")
+        addr = val + offset
+    if deref:
+        raw_ptr = _read_guest_bytes(session, addr, 8)
+        addr = int.from_bytes(raw_ptr, byteorder="little", signed=False)
+    return addr
 
 
 def _read_guest_bytes(session: Any, address: int, size: int) -> bytes:

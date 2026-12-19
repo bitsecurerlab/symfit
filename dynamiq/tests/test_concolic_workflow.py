@@ -844,11 +844,21 @@ class AciInterfaceTests(unittest.TestCase):
                 return {
                     "ok": True,
                     "command": "get_registers",
-                    "result": {"registers": {"rbp": hex(self._buf_addr + 0x40), "rdi": hex(self._buf_addr)}},
+                    "result": {
+                        "registers": {
+                            "rbp": hex(self._buf_addr + 0x40),
+                            "rdi": hex(self._buf_addr),
+                            "rsi": hex(0x7FFFF0002000),
+                        }
+                    },
                     "state": {"status": "paused"},
                 }
 
             def read_memory(self, address: str, size: int) -> dict:
+                addr_int = int(address, 16)
+                if addr_int == 0x7FFFF0002008 and size == 8:
+                    raw = self._buf_addr.to_bytes(8, "little")
+                    return {"ok": True, "command": "read_memory", "result": {"address": address, "size": 8, "bytes": raw.hex()}, "state": {"status": "paused"}}
                 return {
                     "ok": True,
                     "command": "read_memory",
@@ -963,8 +973,8 @@ class AciInterfaceTests(unittest.TestCase):
         self.assertGreaterEqual(session.symbolize_memory_calls, 5)
         self.assertGreaterEqual(session.write_memory_calls, 4)
 
-        # Unified symbolize_buffer parameter supports both register expressions and hex addresses.
-        for buf_spec in ("rbp-0x40", hex(0x7FFFF0001000)):
+        # Unified symbolize_buffer parameter supports register exprs, hex addresses, and pointer derefs.
+        for buf_spec in ("rbp-0x40", hex(0x7FFFF0001000), "[rsi+8]"):
             sess2 = _DecodedBufferSession()
             res2 = call_tool(
                 "concolic_search",

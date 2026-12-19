@@ -2152,6 +2152,194 @@ static void try_minimize_small_model(
   __z3_solver.set("timeout", 5000U);
 }
 
+static bool eval_assertions_concrete(const std::vector<z3::expr> &assertions,
+                                     const std::vector<u32> &offsets,
+                                     const std::vector<u8> &values) {
+  z3::expr_vector from(__z3_context);
+  z3::expr_vector to(__z3_context);
+  for (size_t i = 0; i < offsets.size(); i++) {
+    from.push_back(__z3_context.constant(
+        __z3_context.int_symbol(offsets[i]), __z3_context.bv_sort(8)));
+    to.push_back(__z3_context.bv_val(values[i], 8));
+  }
+  for (const auto &a : assertions) {
+    z3::expr tmp = a;
+    z3::expr ev = tmp.substitute(from, to).simplify();
+    if (!ev.is_true()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static void encode_fp_slot(double val, size_t width, u8 *out) {
+  if (width == 4) {
+    float f = static_cast<float>(val);
+    internal_memcpy(out, &f, 4);
+  } else {
+    internal_memcpy(out, &val, 8);
+  }
+}
+
+// Sound concrete IEEE-754 fallback when Z3's bit-blasting FPA solver returns
+// unknown on high-degree nonlinear formulas (e.g., rational polynomials).
+// Every candidate is verified against the exact Z3 FPA assertions via
+// substitute().simplify() within a tight 400ms budget.
+static bool try_fp_sample_fallback(
+    const std::vector<z3::expr> &assertions,
+    const std::unordered_set<u32> &all_inputs,
+    std::vector<dfsan_solve_assignment> &solved_assignments) {
+  if (assertions.empty() || all_inputs.empty() || all_inputs.size() > 32) {
+    return false;
+  }
+  std::vector<u32> offsets(all_inputs.begin(), all_inputs.end());
+  std::sort(offsets.begin(), offsets.end());
+
+  // Build candidate byte-width interpretations (prefer float32 and float64 on
+  // contiguous 4/8-byte runs).
+  struct SlotLayout {
+    std::vector<std::pair<size_t, size_t>> slots; // (index into offsets, width)
+  };
+  std::vector<SlotLayout> layouts;
+  auto build_layout = [&](size_t prefer_width) -> bool {
+    SlotLayout lay;
+    size_t i = 0;
+    while (i < offsets.size()) {
+      size_t run = 1;
+      while (i + run < offsets.size() &&
+             offsets[i + run] == offsets[i + run - 1] + 1) {
+        run++;
+      }
+      if (run % prefer_width == 0) {
+        for (size_t k = 0; k < run; k += prefer_width) {
+          lay.slots.push_back({i + k, prefer_width});
+        }
+      } else if (run % 4 == 0) {
+        for (size_t k = 0; k < run; k += 4) {
+          lay.slots.push_back({i + k, 4});
+        }
+      } else {
+        return false;
+      }
+      i += run;
+    }
+    if (!lay.slots.empty() && lay.slots.size() <= 4) {
+      layouts.push_back(std::move(lay));
+      return true;
+    }
+    return false;
+  };
+  if (offsets.size() == 4) {
+    build_layout(4);
+  } else if (offsets.size() == 8) {
+    build_layout(8);
+    build_layout(4);
+  } else {
+    build_layout(4);
+    if (offsets.size() % 8 == 0) {
+      build_layout(8);
+    }
+  }
+  if (layouts.empty()) {
+    return false;
+  }
+
+  // Stratified scalar sample table covering IEEE-754 specials, unit interval,
+  // and multi-decade magnitudes.
+  std::vector<double> samples = {
+      0.0, -0.0, 0.5, -0.5, 0.75, -0.75, 0.25, -0.25, 0.7, -0.7, 0.3, -0.3,
+      0.1, -0.1, 0.9, -0.9, 1.0, -1.0, 2.0, -2.0, 0.05, -0.05, 0.15, -0.15,
+      0.35, -0.35, 0.45, -0.45, 0.6, -0.6, 0.65, -0.65, 0.78, -0.78, 0.85,
+      -0.85, 0.95, -0.95, 1.5, -1.5, 3.0, -3.0, 5.0, -5.0, 10.0, -10.0,
+      100.0, -100.0, 1e6, -1e6, 1e-6, -1e-6, 1e-20, -1e-20, 1e-38, -1e-38,
+      __builtin_inf(), -__builtin_inf(), __builtin_nan("")
+  };
+  for (int k = 1; k <= 32; k++) {
+    double v = static_cast<double>(k) / 32.0;
+    samples.push_back(v);
+    samples.push_back(-v);
+  }
+  for (int e = -16; e <= 16; e++) {
+    double p = __builtin_ldexp(1.0, e);
+    samples.push_back(p);
+    samples.push_back(-p);
+  }
+
+  struct timespec ts0;
+  clock_gettime(CLOCK_MONOTONIC, &ts0);
+  auto budget_exceeded = [&]() -> bool {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    double ms = (now.tv_sec - ts0.tv_sec) * 1000.0 +
+                (now.tv_nsec - ts0.tv_nsec) / 1e6;
+    return ms >= 400.0;
+  };
+
+  std::vector<u8> base_bytes(offsets.size(), 0);
+  for (size_t i = 0; i < offsets.size(); i++) {
+    auto it = input_seed.find(offsets[i]);
+    if (it != input_seed.end()) {
+      base_bytes[i] = it->second;
+    }
+  }
+
+  auto record_win = [&](const std::vector<u8> &cand) -> bool {
+    solved_assignments.clear();
+    for (size_t i = 0; i < offsets.size(); i++) {
+      solved_assignments.push_back({offsets[i], cand[i]});
+    }
+    return true;
+  };
+
+  for (const auto &lay : layouts) {
+    if (budget_exceeded()) {
+      break;
+    }
+    // Single-slot sweep (exact for 1D, coordinate search for multi-D).
+    for (size_t s = 0; s < lay.slots.size(); s++) {
+      std::vector<u8> cand = base_bytes;
+      size_t pos = lay.slots[s].first;
+      size_t width = lay.slots[s].second;
+      for (double v : samples) {
+        if (budget_exceeded()) {
+          return false;
+        }
+        encode_fp_slot(v, width, cand.data() + pos);
+        if (eval_assertions_concrete(assertions, offsets, cand)) {
+          return record_win(cand);
+        }
+      }
+    }
+    // Joint low-discrepancy sweep when 2..4 float slots are coupled.
+    if (lay.slots.size() >= 2) {
+      static const double kIrrat[4] = {
+          0.6180339887498949, 0.7548776662466927,
+          0.5698402909980532, 0.8191725133961644
+      };
+      static const double kScales[3] = {1.0, 10.0, 100.0};
+      for (int sc = 0; sc < 3; sc++) {
+        for (int n = 1; n <= 48; n++) {
+          if (budget_exceeded()) {
+            return false;
+          }
+          std::vector<u8> cand = base_bytes;
+          for (size_t s = 0; s < lay.slots.size(); s++) {
+            double frac = n * kIrrat[s];
+            frac = frac - static_cast<long long>(frac);
+            double v = (2.0 * frac - 1.0) * kScales[sc];
+            encode_fp_slot(v, lay.slots[s].second,
+                           cand.data() + lay.slots[s].first);
+          }
+          if (eval_assertions_concrete(assertions, offsets, cand)) {
+            return record_win(cand);
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
 extern "C" SANITIZER_INTERFACE_ATTRIBUTE int
 dfsan_solve_path_constraint(dfsan_label label, u8 desired_taken,
                             dfsan_solve_assignment *assignments,
@@ -2192,8 +2380,10 @@ dfsan_solve_path_constraint(dfsan_label label, u8 desired_taken,
     begin_solve_assumption_collection();
 
     std::unordered_set<u32> root_inputs;
+    std::unordered_set<u32> all_inputs;
     begin_load_expr_dep_collection();
     z3::expr root = serialize(label, root_inputs, SerializeMode::Solve);
+    all_inputs.insert(root_inputs.begin(), root_inputs.end());
     expr_set_t root_load_deps = take_load_expr_deps();
     assertions.push_back(direction_expr(root, desired_taken != 0));
     for (auto &expr : root_load_deps) {
@@ -2211,6 +2401,7 @@ dfsan_solve_path_constraint(dfsan_label label, u8 desired_taken,
       begin_load_expr_dep_collection();
       z3::expr nested = serialize(nested_labels[i], nested_inputs,
                                   SerializeMode::Solve);
+      all_inputs.insert(nested_inputs.begin(), nested_inputs.end());
       expr_set_t nested_load_deps = take_load_expr_deps();
       z3::expr direction = direction_expr(nested, nested_directions[i] != 0);
       if (added.insert(direction).second) {
@@ -2226,9 +2417,11 @@ dfsan_solve_path_constraint(dfsan_label label, u8 desired_taken,
 
     z3::solver &active_solver = __serialize_saw_fp ? __z3_fp_solver : __z3_solver;
     active_solver.reset();
-    active_solver.set("timeout", 5000U);
     if (__serialize_saw_fp) {
-      active_solver.set("rlimit", 10000000U);
+      active_solver.set("timeout", 2500U);
+      active_solver.set("rlimit", 5000000U);
+    } else {
+      active_solver.set("timeout", 5000U);
     }
     for (auto &expr : assertions) {
       active_solver.add(expr);
@@ -2248,15 +2441,23 @@ dfsan_solve_path_constraint(dfsan_label label, u8 desired_taken,
       }
       return 0;
     }
+    bool solved_by_fp_fallback = false;
     if (result != z3::sat) {
-      copy_solve_error("solver returned unknown", error, error_capacity);
-      return -2;
+      if (__serialize_saw_fp &&
+          try_fp_sample_fallback(assertions, all_inputs, solved_assignments)) {
+        solved_by_fp_fallback = true;
+      } else {
+        copy_solve_error("solver returned unknown", error, error_capacity);
+        return -2;
+      }
     }
 
-    z3::model model = active_solver.get_model();
-    append_model_assignments(model, solved_assignments);
-    if (!__serialize_saw_fp) {
-      try_minimize_small_model(model, solved_assignments);
+    if (!solved_by_fp_fallback) {
+      z3::model model = active_solver.get_model();
+      append_model_assignments(model, solved_assignments);
+      if (!__serialize_saw_fp) {
+        try_minimize_small_model(model, solved_assignments);
+      }
     }
 
     if (assignment_count != nullptr) {
@@ -2700,7 +2901,7 @@ dfsan_get_path_constraint_text(dfsan_label label, u8 desired_taken,
       clock_gettime(CLOCK_MONOTONIC, &ts_nest_end);
       double nest_ms = (ts_nest_end.tv_sec - ts_nest.tv_sec) * 1000.0 +
                        (ts_nest_end.tv_nsec - ts_nest.tv_nsec) / 1e6;
-      if (nest_ms > 100.0) {
+      if (symsan_diag_enabled() && nest_ms > 100.0) {
         fprintf(stderr, "[SOLVER-DIAG] label=%u nested[%zu]=%u "
                 "serialize=%.1fms inputs=%zu load_deps=%zu\n",
                 label, i, nested_labels[i], nest_ms,
@@ -2711,18 +2912,22 @@ dfsan_get_path_constraint_text(dfsan_label label, u8 desired_taken,
     clock_gettime(CLOCK_MONOTONIC, &ts_step);
     double nested_ms = (ts_step.tv_sec - ts_start.tv_sec) * 1000.0 +
                        (ts_step.tv_nsec - ts_start.tv_nsec) / 1e6;
-    fprintf(stderr, "[SOLVER-DIAG] label=%u all_nested_serialized=%.1fms "
-            "total_assertions=%u\n",
-            label, nested_ms, __z3_solver.assertions().size());
+    if (symsan_diag_enabled()) {
+      fprintf(stderr, "[SOLVER-DIAG] label=%u all_nested_serialized=%.1fms "
+              "total_assertions=%u\n",
+              label, nested_ms, __z3_solver.assertions().size());
+    }
 
     z3::check_result result = __z3_solver.check();
 
     clock_gettime(CLOCK_MONOTONIC, &ts_step);
     double solve_ms = (ts_step.tv_sec - ts_start.tv_sec) * 1000.0 +
                       (ts_step.tv_nsec - ts_start.tv_nsec) / 1e6;
-    fprintf(stderr, "[SOLVER-DIAG] label=%u solve=%.1fms result=%s\n",
-            label, solve_ms,
-            result == z3::sat ? "sat" : result == z3::unsat ? "unsat" : "unknown");
+    if (symsan_diag_enabled()) {
+      fprintf(stderr, "[SOLVER-DIAG] label=%u solve=%.1fms result=%s\n",
+              label, solve_ms,
+              result == z3::sat ? "sat" : result == z3::unsat ? "unsat" : "unknown");
+    }
 
     // Raw SMT2 is available regardless of sat/unsat -- it describes the
     // constraint set itself, not a solution to it.

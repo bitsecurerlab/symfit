@@ -12,7 +12,7 @@ Use this skill when operating the `dynamiq` MCP tools for live binary debugging 
 | Situation | Recommended tool |
 |---|---|
 | Find stdin bytes that reach `target_addresses` (multi-branch checks, CSP/arithmetic, SSE2 FP, large call-graph mazes) | `concolic_search` (default `cfg_guidance: true`) |
-| Stdin goes through a checksum (`CRC32`/`Adler32`), decompression (`zlib`), Base64/hex decode, or decryption first | `concolic_search` with concrete `seed_hex`/`seed_utf8` + `symbolize_at_address` + `symbolize_buffer` + `symbolize_length` |
+| Stdin goes through a checksum (`CRC32`/`Adler32`), decompression (`zlib`), Base64/hex decode, OR input comes from `argv[1]` / a file | `concolic_search` with concrete envelope / `args` + `symbolize_at_address` + `symbolize_buffer` (`"rdi"`, `"rbp-0x40"`, `"0x..."`, or pointer deref `"[rsi+8]"` for `argv[1]`) + `symbolize_length` |
 | Single concrete/symbolic run to test a seed, verify a witness, or inspect constraints/regs/disasm at a stop | `probe_stdin` (`symbolic: false` for fast verification) |
 | Non-stdin inputs (`argv`/files/env), multi-turn interactive protocols, watchpoints, shared-library ASLR breakpoints, register symbolization, or system-mode VMs | Composable primitives (`start`, `advance`, `bp_add`, `watch`, `mem_write`, `symbolize_mem`, `symbolize_reg`, `solve_path_constraint`, etc.) |
 | Concrete inspection only (reading a register, memory region, or confirming a call) | Concrete tools (`regs`, `mem`, `bp_add`, `probe_stdin {"symbolic": false}`) — skip symbolic taint |
@@ -35,9 +35,9 @@ Exposed by default unless `DYNAMIQ_MCP_PRIMITIVES_ONLY=1`.
 - **Avoid paths**: pass failure/exit PCs in `avoid_addresses` to stop dead paths early.
 - **Large multi-function binaries**: `cfg_guidance: true` (default) builds a static CFG edge-distance map from `target_addresses` (and optional `waypoint_addresses`) via `objdump` to steer through call-graph mazes and break self-loops early.
 
-### 2. Mid-execution intermediate-buffer symbolization (`concolic_search`)
-When raw stdin passes through CRC32, `zlib` `uncompress`/`inflate`, Base64, or decryption before core logic, do **not** symbolize stdin through the decoder:
-1. Find the post-decode PC (`symbolize_at_address`), buffer location (`symbolize_buffer`: hex address like `"0x407100"` or register expression like `"rdi"`, `"rbp-0x40"`), and byte length (`symbolize_length`).
+### 2. Mid-execution buffer, `argv[1]`, and file-input symbolization (`concolic_search`)
+When raw stdin passes through CRC32, `zlib` `uncompress`/`inflate`, Base64, or decryption—or when input arrives via `argv[1]` or a file rather than stdin—do **not** symbolize raw stdin through the decoder:
+1. Find the post-decode/entry PC (`symbolize_at_address`), buffer location (`symbolize_buffer`: hex address `"0x407100"`, register expr `"rdi"` / `"rbp-0x40"`, or single pointer deref `"[rsi+8]"` for `argv[1]` at `main` / `"[rdi+0x10]"` for struct fields), and byte length (`symbolize_length`).
 2. Pass a valid concrete envelope in `seed_hex`/`seed_utf8` (e.g., compressed/encoded dummy zeros):
    ```json
    {"target":"./target.elf", "target_addresses":["0x..."], "seed_hex":"<valid_envelope>",

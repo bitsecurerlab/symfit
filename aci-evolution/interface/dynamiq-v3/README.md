@@ -24,12 +24,13 @@ while exposing the promoted bounded workflow tools (`aci_concolic_search` and
 3. **Mid-execution intermediate-buffer symbolization (checksums, decompression,
    and decoded inputs)**: when raw stdin passes through a checksum (CRC32/Adler32),
    decompression (`zlib` `uncompress`/`inflate`), Base64/hex decoding, or decryption
-   before reaching the core logic, do not try to invert the decoder through stdin
-   taint. Instead, feed a valid concrete envelope in `seed_hex`/`seed_utf8`, set
-   `symbolize_at_address` to the post-decode PC, and pass `symbolize_buffer`
-   (either a fixed hex address like `"0x407100"` or a register expression like
-   `"rdi"` / `"rbp-0x40"`) + `symbolize_length`.
-   `aci_concolic_search` runs concretely to `symbolize_at_address`, mutates and
+   before reaching the core logic—or when input comes from `argv[1]` or a file—do
+   not try to invert the decoder through stdin taint. Instead, feed a valid concrete
+   envelope in `seed_hex`/`seed_utf8` (or pass `args`), set `symbolize_at_address`
+   to the post-decode/entry PC, and pass `symbolize_buffer` (a hex address like
+   `"0x407100"`, a register expression like `"rdi"` / `"rbp-0x40"`, or a pointer
+   dereference like `"[rsi+8]"` for `argv[1]` at `main` or `"[rdi+0x10]"`) +
+   `symbolize_length`. `aci_concolic_search` runs concretely to `symbolize_at_address`, mutates and
    symbolizes the intermediate guest buffer, solves the inner logic, and returns
    `solved_buffer_hex` so you can re-encode or re-checksum it into the final witness.
 4. **When hybrid static + dynamic or direct static analysis fits better**:
