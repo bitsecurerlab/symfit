@@ -256,17 +256,28 @@ Practical loop:
 4. Inspect with `regs` or `mem`
 5. Use `expr` or path-constraint tools
 
-### Explicit symbolization
+### Explicit & mid-execution buffer symbolization
 
-Use these when the interesting data source is not stdin, or when you want to symbolize a specific paused location.
+Use this whenever the interesting data is **not** raw stdin, or when raw stdin first passes through a checksum (CRC32/Adler32), decompression (`zlib`/`uncompress`), Base64/hex decoding, or decryption before reaching the core validation logic. Marking the decoded intermediate buffer symbolic avoids trying to symbolically invert the checksum or decoder.
 
-- `symbolize_mem {"address":"0x...", "size": N}`
-- `symbolize_reg {"register":"rax"}`
+**Automated (recommended when `concolic_search` is available):**
+1. Inspect the binary briefly to locate the post-decode/post-checksum PC (`symbolize_at_address`), the register or address holding the decoded buffer (`symbolize_buffer_register`, e.g. `"rdi"`, `"rbp-0x40"`, or `symbolize_buffer_address`), and the buffer byte length (`symbolize_length`).
+2. Feed a valid concrete envelope (e.g., CRC32/zlib/Base64 around dummy zero bytes) via `seed_hex` or `seed_utf8`:
+   - `concolic_search {"target":"./target.elf", "target_addresses":["0x..."], "seed_hex":"<valid_envelope>", "symbolize_at_address":"<post_decode_pc>", "symbolize_buffer_register":"rdi", "symbolize_length":68}`
+   - Optional: pass `buffer_seed_hex` to override the initial decoded buffer contents on iteration 1.
+3. `concolic_search` runs concretely (`symbolic: false`) to `symbolize_at_address`, writes and symbolizes the intermediate guest memory buffer, solves the inner logic, and returns `solved_buffer_hex`.
+4. Re-encode or re-checksum `solved_buffer_hex` into the outer envelope format and verify the final stdin witness (e.g. with `probe_stdin {"symbolic": false}` or `gdb`).
 
-After symbolizing:
-1. `advance`
-2. inspect with `regs` / `mem`
-3. call `expr` on a non-zero label
+**Manual primitives (`mem_write` + `symbolize_mem`):**
+- `start {"target":"./target.elf"}`
+- `send_bytes {"data_hex":"<valid_envelope>", "symbolic": false}`
+- `advance {"mode":"continue", "until_any_address":["<post_decode_pc>"]}`
+- `regs` (read the buffer pointer register)
+- Optional: `mem_write {"address":"0x...", "data_hex":"..."}` (writes 1..4096 concrete bytes and clears stale shadow labels)
+- `symbolize_mem {"address":"0x...", "size": N}` (returns `base_offset`; up to 4096 bytes)
+- `advance {"mode":"continue", "until_any_address":["<target_pc>"]}`
+- `recent_path_constraints` -> `solve_path_constraint` (map returned solver assignments back into the buffer via `buf[offset - base_offset] = value`)
+- Also available for registers: `symbolize_reg {"register":"rax"}` followed by `advance` -> `regs` / `mem` -> `expr`.
 
 ## Expression Workflow
 
