@@ -1042,6 +1042,57 @@ class AciInterfaceTests(unittest.TestCase):
         self.assertEqual(edge_dist[(0x401106, True)], 2001)
         self.assertLess(edge_dist[(0x401106, False)], edge_dist[(0x401106, True)])
 
+    def test_argument_normalization_and_neutral_hints(self) -> None:
+        from dynamiq.workflows.concolic import _compute_workflow_hint, _normalize_workflow_arguments
+
+        norm = _normalize_workflow_arguments(
+            {
+                "target": "./t.elf",
+                "target_addresses": ("0x401000",),
+                "args": "/tmp/in.bin",
+                "seed_hex": "0x 41 42\n43",
+                "avoid_addresses": None,
+            }
+        )
+        self.assertEqual(norm["target_addresses"], ["0x401000"])
+        self.assertEqual(norm["args"], ["/tmp/in.bin"])
+        self.assertEqual(norm["seed_hex"], "414243")
+        self.assertNotIn("avoid_addresses", norm)
+
+        # Omitted on success.
+        self.assertIsNone(_compute_workflow_hint("probe_stdin", {"matched": True, "app_constraint_count": 3}))
+        self.assertIsNone(_compute_workflow_hint("concolic_search", {"reached": True, "stats": {"solves": 1}}))
+
+        # Neutral diagnostic hints on misses.
+        h_probe_pos = _compute_workflow_hint("probe_stdin", {"matched": False, "app_constraint_count": 5}, symbolic=True)
+        self.assertIn("concolic_search", h_probe_pos or "")
+        h_probe_zero = _compute_workflow_hint("probe_stdin", {"matched": False, "app_constraint_count": 0}, symbolic=True)
+        self.assertIn("symbolize_at_address", h_probe_zero or "")
+        self.assertIsNone(_compute_workflow_hint("probe_stdin", {"matched": False, "app_constraint_count": 0}, symbolic=False))
+
+        h_budget = _compute_workflow_hint(
+            "concolic_search",
+            {
+                "reached": False,
+                "stop_reason": "time_budget",
+                "best_input_hex": "0011",
+                "stats": {"solves": 3, "unsat_solves": 0, "max_constraint_depth": 10},
+            },
+            constraint_limit=64,
+        )
+        self.assertIn("use_last_best=true", h_budget or "")
+
+        h_unsat = _compute_workflow_hint(
+            "concolic_search",
+            {
+                "reached": False,
+                "stop_reason": "frontier_exhausted",
+                "stats": {"solves": 8, "unsat_solves": 7, "max_constraint_depth": 4},
+            },
+            constraint_limit=64,
+        )
+        self.assertIn("High UNSAT rate (7/8)", h_unsat or "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -387,9 +387,96 @@ def workflow_tool_specs() -> list[dict[str, Any]]:
     ]
 
 
+def _normalize_workflow_arguments(arguments: Any) -> dict[str, Any]:
+    if not isinstance(arguments, dict):
+        return {}
+    normalized: dict[str, Any] = {}
+    for key, value in arguments.items():
+        if value is None:
+            continue
+        if key in {"target_addresses", "avoid_addresses", "waypoint_addresses", "addresses"}:
+            if isinstance(value, (tuple, set)):
+                value = list(value)
+        elif key == "args":
+            if isinstance(value, str):
+                value = [value]
+            elif isinstance(value, (tuple, set)):
+                value = list(value)
+        elif key in {"seed_hex", "buffer_seed_hex"} and isinstance(value, str):
+            cleaned = "".join(value.split())
+            if cleaned.startswith(("0x", "0X")):
+                cleaned = cleaned[2:]
+            value = cleaned
+        normalized[key] = value
+    return normalized
+
+
+def _compute_workflow_hint(
+    workflow: str,
+    payload: dict[str, Any],
+    *,
+    symbolic: bool = True,
+    constraint_limit: int | None = None,
+) -> str | None:
+    if workflow == "probe_stdin":
+        if payload.get("matched"):
+            return None
+        if not symbolic:
+            return None
+        app_c = payload.get("app_constraint_count")
+        if isinstance(app_c, int) and app_c > 0:
+            return (
+                f"Observed {app_c} symbolic app constraint(s) without hitting the target; "
+                "concolic_search can explore these branches automatically with target_addresses/avoid_addresses."
+            )
+        if app_c == 0:
+            return (
+                "Observed 0 symbolic app constraints; if input is checksummed, decoded, or passed "
+                "via argv/file, try concolic_search with symbolize_at_address + symbolize_buffer, "
+                "or inspect statically."
+            )
+        return None
+
+    if workflow == "concolic_search":
+        if payload.get("reached"):
+            return None
+        stats = payload.get("stats") if isinstance(payload.get("stats"), dict) else {}
+        stop_reason = str(payload.get("stop_reason") or "").strip().lower()
+        solves = int(stats.get("solves") or 0)
+        unsat = int(stats.get("unsat_solves") or 0)
+        max_depth = int(stats.get("max_constraint_depth") or 0)
+        last_err = str(payload.get("last_solve_error") or "").lower()
+
+        if constraint_limit and max_depth >= constraint_limit:
+            return (
+                f"Constraint depth hit constraint_limit ({constraint_limit}); narrow early loops "
+                "with avoid_addresses or start past them using symbolize_at_address + symbolize_buffer."
+            )
+        if solves >= 4 and (unsat / solves) >= 0.75:
+            return (
+                f"High UNSAT rate ({unsat}/{solves}); verify input_length/seed framing and "
+                "avoid_addresses, use symbolize_at_address + symbolize_buffer for transformed inputs, "
+                "or inspect statically."
+            )
+        if max_depth == 0 or "unknown" in last_err:
+            return (
+                "No actionable symbolic constraints solved; if input passes through a decoder, "
+                "checksum, or opaque check, try symbolize_at_address + symbolize_buffer or inspect statically."
+            )
+        if stop_reason in {"time_budget", "max_solves", "max_iterations"}:
+            if payload.get("best_input_hex") or payload.get("best_buffer_hex"):
+                return (
+                    f"Stopped at {stop_reason} with partial progress; you can resume via "
+                    "use_last_best=true with tighter avoid_addresses or a larger budget."
+                )
+        return None
+
+    return None
+
+
 def call_workflow_tool(name: str, arguments: dict[str, Any], session: Any) -> dict[str, Any]:
     """Dispatch an ACI extension tool call against an AnalysisSession."""
-    args = arguments if isinstance(arguments, dict) else {}
+    args = _normalize_workflow_arguments(arguments)
     if name == "concolic_search":
         return _run_concolic_search(args, session)
     if name == "probe_stdin":
@@ -1127,6 +1214,7 @@ def _extract_pc(matched_address: str | None, state: dict[str, Any]) -> str | Non
 
 
 def _run_probe_stdin(arguments: dict[str, Any], session: Any) -> dict[str, Any]:
+    arguments = _normalize_workflow_arguments(arguments)
     target = arguments.get("target")
     if not isinstance(target, str) or not target.strip():
         raise ValueError("target must be a non-empty string")
@@ -1212,10 +1300,15 @@ def _run_probe_stdin(arguments: dict[str, Any], session: Any) -> dict[str, Any]:
             except Exception as exc:
                 payload["disassembly_error"] = f"{type(exc).__name__}: {exc}"
 
+    hint = _compute_workflow_hint("probe_stdin", payload, symbolic=symbolic)
+    if hint:
+        payload["hint"] = hint
+
     return payload
 
 
 def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, Any]:
+    arguments = _normalize_workflow_arguments(arguments)
     target = arguments.get("target")
     if not isinstance(target, str) or not target.strip():
         raise ValueError("target must be a non-empty string")
@@ -2117,6 +2210,11 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
         fail_payload["symbolize_mode"] = "memory_buffer"
         fail_payload["buffer_address"] = last_buffer_address
         fail_payload["best_buffer_hex"] = best_input.hex()
+    hint = _compute_workflow_hint(
+        "concolic_search", fail_payload, constraint_limit=constraint_limit
+    )
+    if hint:
+        fail_payload["hint"] = hint
     return fail_payload
 
 
