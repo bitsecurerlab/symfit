@@ -115,13 +115,15 @@ def workflow_tool_specs() -> list[dict[str, Any]]:
             "name": "concolic_search",
             "description": (
                 "Run a bounded iterative concolic frontier search over AnalysisSession to find "
-                "a stdin byte sequence that reaches any target address. Automatically starts/"
-                "restarts the target, taints stdin symbolically, advances toward target addresses, "
-                "flips newest path constraints with the SMT solver, patches candidate inputs, "
-                "and replays until a target address is reached or budget expires. Best used "
-                "after a brief look at the binary's input framing (length, newline vs binary), "
-                "target addresses, and failure/exit avoid_addresses when symbolic path solving "
-                "applies."
+                "bytes that reach any target address. By default it taints stdin symbolically, "
+                "uses static CFG edge-distance guidance on multi-function binaries (cfg_guidance), "
+                "flips path constraints with the SMT solver, and replays until reached or budget "
+                "expires. For checksummed, compressed, or decoded inputs (CRC32, zlib, Base64, "
+                "etc.), pass a valid concrete envelope in seed_hex/seed_utf8 and set "
+                "symbolize_at_address + symbolize_buffer_register (or symbolize_buffer_address) "
+                "+ symbolize_length: it runs concretely past the decoder, symbolizes and mutates "
+                "the decoded guest memory buffer mid-execution, and returns solved_buffer_hex so "
+                "you can re-encode/re-checksum it into the final stdin witness."
             ),
             "inputSchema": {
                 "type": "object",
