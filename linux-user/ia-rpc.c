@@ -2528,6 +2528,7 @@ static QDict *ia_handle_capabilities(int64_t id)
     qdict_put_bool(caps, "pause_resume", true);
     qdict_put_bool(caps, "read_registers", true);
     qdict_put_bool(caps, "read_memory", true);
+    qdict_put_bool(caps, "write_memory", true);
     qdict_put_bool(caps, "read_symbolic_memory", true);
     qdict_put_bool(caps, "read_symbolic_expression", true);
     qdict_put_bool(caps, "read_path_constraints", true);
@@ -3540,9 +3541,9 @@ static QDict *ia_handle_read_memory(int64_t id, QDict *params)
         return ia_make_error_response(id, "invalid_params", "address must be a hex string");
     }
     size = qdict_get_try_int(params, "size", -1);
-    if (size < 0 || size > 256) {
+    if (size < 0 || size > 4096) {
         qobject_unref(result);
-        return ia_make_error_response(id, "invalid_params", "size must be between 0 and 256");
+        return ia_make_error_response(id, "invalid_params", "size must be between 0 and 4096");
     }
 
     qemu_mutex_lock(&ia_state.lock);
@@ -3591,6 +3592,105 @@ static QDict *ia_handle_read_memory(int64_t id, QDict *params)
     qdict_put_str(result, "address", norm_addr);
     qdict_put_int(result, "size", size);
     qdict_put_str(result, "bytes", bytes_hex);
+    return ia_make_ok_response(id, result);
+}
+
+static int ia_hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return 10 + (c - 'a');
+    }
+    if (c >= 'A' && c <= 'F') {
+        return 10 + (c - 'A');
+    }
+    return -1;
+}
+
+static QDict *ia_handle_write_memory(int64_t id, QDict *params)
+{
+    const char *addr_str;
+    const char *bytes_hex;
+    uint64_t addr;
+    size_t hex_len;
+    size_t size;
+    g_autofree uint8_t *buf = NULL;
+    g_autofree char *norm_addr = NULL;
+    CPUState *cpu;
+    CPUState *saved_thread_cpu;
+    void *host_ptr;
+    QDict *result = qdict_new();
+
+    if (!params) {
+        qobject_unref(result);
+        return ia_make_error_response(id, "invalid_params", "params are required");
+    }
+    addr_str = qdict_get_try_str(params, "address");
+    if (!addr_str || qemu_strtou64(addr_str, NULL, 0, &addr) != 0) {
+        qobject_unref(result);
+        return ia_make_error_response(id, "invalid_params", "address must be a hex string");
+    }
+    bytes_hex = qdict_get_try_str(params, "bytes_hex");
+    if (!bytes_hex) {
+        bytes_hex = qdict_get_try_str(params, "bytes");
+    }
+    if (!bytes_hex) {
+        qobject_unref(result);
+        return ia_make_error_response(id, "invalid_params", "bytes_hex is required");
+    }
+    hex_len = strlen(bytes_hex);
+    if (hex_len == 0 || (hex_len % 2) != 0 || (hex_len / 2) > 4096) {
+        qobject_unref(result);
+        return ia_make_error_response(id, "invalid_params", "bytes_hex must encode between 1 and 4096 bytes");
+    }
+    size = hex_len / 2;
+    buf = g_malloc0(size);
+    for (size_t i = 0; i < size; i++) {
+        int hi = ia_hex_nibble(bytes_hex[i * 2]);
+        int lo = ia_hex_nibble(bytes_hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) {
+            qobject_unref(result);
+            return ia_make_error_response(id, "invalid_params", "bytes_hex contains non-hex characters");
+        }
+        buf[i] = (uint8_t)((hi << 4) | lo);
+    }
+
+    qemu_mutex_lock(&ia_state.lock);
+    if (!ia_state.attached || !ia_state.current_cpu) {
+        qemu_mutex_unlock(&ia_state.lock);
+        qobject_unref(result);
+        return ia_make_error_response(id, "not_attached", "backend is not attached");
+    }
+    if (!ia_inspection_available_locked()) {
+        qemu_mutex_unlock(&ia_state.lock);
+        qobject_unref(result);
+        return ia_make_error_response(id, "invalid_state", "memory writes are only available while paused");
+    }
+    cpu = ia_state.current_cpu;
+    CPUArchState *env = (CPUArchState *)cpu->env_ptr;
+    uint64_t pc = get_pc(env);
+    qemu_mutex_unlock(&ia_state.lock);
+
+    saved_thread_cpu = thread_cpu;
+    thread_cpu = cpu;
+    host_ptr = lock_user(VERIFY_WRITE, (abi_ulong)addr, size, 0);
+    if (!host_ptr) {
+        thread_cpu = saved_thread_cpu;
+        qobject_unref(result);
+        return ia_make_error_response(id, "invalid_address", "guest memory write failed");
+    }
+    memcpy(host_ptr, buf, size);
+    for (size_t i = 0; i < size; i++) {
+        dfsan_store_label(0, (uint8_t *)host_ptr + i, 1, pc);
+    }
+    unlock_user(host_ptr, (abi_ulong)addr, size);
+    thread_cpu = saved_thread_cpu;
+
+    norm_addr = g_strdup_printf("0x%" PRIx64, addr);
+    qdict_put_str(result, "address", norm_addr);
+    qdict_put_int(result, "size", (int64_t)size);
     return ia_make_ok_response(id, result);
 }
 
@@ -3679,10 +3779,10 @@ static QDict *ia_handle_symbolize_memory(int64_t id, QDict *params)
         return ia_make_error_response(id, "invalid_params", "address must be a hex string");
     }
     size = qdict_get_try_int(params, "size", -1);
-    if (size <= 0 || size > 256) {
+    if (size <= 0 || size > 4096) {
         qobject_unref(bytes);
         qobject_unref(result);
-        return ia_make_error_response(id, "invalid_params", "size must be between 1 and 256");
+        return ia_make_error_response(id, "invalid_params", "size must be between 1 and 4096");
     }
 
     qemu_mutex_lock(&ia_state.lock);
@@ -3706,8 +3806,11 @@ static QDict *ia_handle_symbolize_memory(int64_t id, QDict *params)
     uint64_t pc = get_pc(env);
     qemu_mutex_unlock(&ia_state.lock);
 
+    CPUState *saved_thread_cpu = thread_cpu;
+    thread_cpu = cpu;
     host_ptr = lock_user(VERIFY_WRITE, (abi_ulong)addr, size, 0);
     if (!host_ptr) {
+        thread_cpu = saved_thread_cpu;
         qobject_unref(bytes);
         qobject_unref(result);
         return ia_make_error_response(id, "invalid_address", "guest memory symbolization failed");
@@ -3719,16 +3822,19 @@ static QDict *ia_handle_symbolize_memory(int64_t id, QDict *params)
     qemu_mutex_unlock(&ia_state.lock);
 
     for (i = 0; i < size; i++) {
-        dfsan_label label = dfsan_create_label((off_t)(base_offset + i));
+        uint8_t concrete_val = ((const uint8_t *)host_ptr)[i];
+        dfsan_label label = dfsan_create_label_with_value((int)(base_offset + i), concrete_val);
         dfsan_store_label(label, (uint8_t *)host_ptr + i, 1, pc);
     }
     ia_ensure_symbolic_mode_active();
     ia_append_memory_labels(bytes, host_ptr, (size_t)size);
     unlock_user(host_ptr, (abi_ulong)addr, 0);
+    thread_cpu = saved_thread_cpu;
 
     norm_addr = g_strdup_printf("0x%" PRIx64, addr);
     qdict_put_str(result, "address", norm_addr);
     qdict_put_int(result, "size", size);
+    qdict_put_int(result, "base_offset", (int64_t)base_offset);
     qdict_put(result, "bytes", bytes);
     return ia_make_ok_response(id, result);
 }
@@ -4144,6 +4250,9 @@ static QDict *ia_dispatch_request(QDict *request)
     }
     if (strcmp(method, "read_memory") == 0) {
         return ia_handle_read_memory(id, params);
+    }
+    if (strcmp(method, "write_memory") == 0) {
+        return ia_handle_write_memory(id, params);
     }
     if (strcmp(method, "get_symbolic_expression") == 0) {
         return ia_handle_get_symbolic_expression(id, params);

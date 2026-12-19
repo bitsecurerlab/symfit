@@ -422,6 +422,15 @@ class InteractiveAnalysisMcpServer:
                         chunk_size=chunk_size,
                     )
                 )
+            if name == "mem_write":
+                address = self._parse_nonempty_string(arguments, "address")
+                data_hex = self._parse_nonempty_string(arguments, "data_hex")
+                return self._tool_ok(
+                    self._ensure_session().write_memory(
+                        address=address,
+                        data=data_hex,
+                    )
+                )
             if name == "symbolize_mem":
                 address = self._parse_nonempty_string(arguments, "address")
                 size = self._parse_int(arguments, "size", required=True, minimum=1)
@@ -1354,6 +1363,25 @@ class InteractiveAnalysisMcpServer:
                             "description": "Memory read size per chunk.",
                         },
                     },
+                    "additionalProperties": False,
+                },
+            ),
+            ToolSpec(
+                name="mem_write",
+                description=(
+                    "Write concrete bytes to a guest virtual memory range in the current paused execution "
+                    "(clears stale symbolic labels on the written range; call symbolize_mem afterward to re-taint)."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "address": {"type": "string", "description": "Guest virtual address (hex string)."},
+                        "data_hex": {
+                            "type": "string",
+                            "description": "Hex-encoded bytes to write (1..4096 bytes).",
+                        },
+                    },
+                    "required": ["address", "data_hex"],
                     "additionalProperties": False,
                 },
             ),

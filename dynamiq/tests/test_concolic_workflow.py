@@ -809,6 +809,208 @@ class AciInterfaceTests(unittest.TestCase):
         self.assertEqual(search_res["stats"]["solve_errors"], 1)
         self.assertIn("solver returned unknown", search_res["last_solve_error"])
 
+    def test_mid_execution_intermediate_buffer_symbolization(self) -> None:
+        class _DecodedBufferSession:
+            def __init__(self) -> None:
+                self._stdin = b""
+                self._buf = bytearray(b"\x00\x00\x00\x00")
+                self._sym_base = 0
+                self._buf_addr = 0x7FFFF0001000
+                self._constraints: list[dict] = []
+                self._solve_map: dict[str, dict] = {}
+                self.write_memory_calls = 0
+                self.symbolize_memory_calls = 0
+                self.symbolic_stdin_calls = 0
+
+            def start(self, target: str, args=None, cwd=None) -> dict:
+                self._buf = bytearray(b"\x11\x22\x33\x44")
+                self._constraints = []
+                self._solve_map = {}
+                return {"ok": True, "command": "start", "result": {}, "state": {"status": "paused"}}
+
+            def close(self) -> dict:
+                return {"ok": True, "command": "close", "result": {}, "state": {"status": "closed"}}
+
+            def write_stdin(self, data: bytes | str, symbolic: bool = False) -> dict:
+                if symbolic:
+                    self.symbolic_stdin_calls += 1
+                self._stdin = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+                return {"ok": True, "command": "write_stdin", "result": {"written": len(self._stdin)}, "state": {"status": "paused"}}
+
+            def close_stdin(self) -> dict:
+                return {"ok": True, "command": "close_stdin", "result": {"closed": True}, "state": {"status": "paused"}}
+
+            def get_registers(self) -> dict:
+                return {
+                    "ok": True,
+                    "command": "get_registers",
+                    "result": {"registers": {"rbp": hex(self._buf_addr + 0x40), "rdi": hex(self._buf_addr)}},
+                    "state": {"status": "paused"},
+                }
+
+            def read_memory(self, address: str, size: int) -> dict:
+                return {
+                    "ok": True,
+                    "command": "read_memory",
+                    "result": {"address": address, "size": size, "bytes": bytes(self._buf[:size]).hex()},
+                    "state": {"status": "paused"},
+                }
+
+            def write_memory(self, address: str, data: bytes | str) -> dict:
+                self.write_memory_calls += 1
+                raw = bytes.fromhex(data) if isinstance(data, str) else bytes(data)
+                self._buf[: len(raw)] = raw
+                return {"ok": True, "command": "write_memory", "result": {"address": address, "written": len(raw)}, "state": {"status": "paused"}}
+
+            def symbolize_memory(self, address: str, size: int, name: str | None = None) -> dict:
+                self.symbolize_memory_calls += 1
+                self._sym_base = 100
+                return {
+                    "ok": True,
+                    "command": "symbolize_memory",
+                    "result": {"address": address, "size": size, "base_offset": self._sym_base},
+                    "state": {"status": "paused"},
+                }
+
+            def break_at_addresses(self, addresses: list[str], timeout: float = 5.0) -> dict:
+                addrs = {int(a, 16) for a in addresses}
+                # Stage 1: stop at post-decode breakpoint concretely (requires valid header b"ZLIB").
+                if 0x401500 in addrs:
+                    if self._stdin.startswith(b"ZLIB"):
+                        return {
+                            "ok": True,
+                            "command": "break_at_addresses",
+                            "result": {"matched": True, "matched_address": "0x401500"},
+                            "state": {"status": "paused", "pc": "0x401500"},
+                        }
+                    return {
+                        "ok": True,
+                        "command": "break_at_addresses",
+                        "result": {"matched": False, "matched_address": None},
+                        "state": {"status": "exited"},
+                    }
+
+                # Stage 2: validate inner 4-byte buffer == b"OKAY".
+                expected = b"OKAY"
+                self._constraints = []
+                self._solve_map = {}
+                for i, want in enumerate(expected):
+                    ok = self._buf[i] == want
+                    lbl = f"buf_{i}_{self._buf[i]}"
+                    self._constraints.append(
+                        {
+                            "label": lbl,
+                            "pc": hex(0x401600 + i * 4),
+                            "taken": ok,
+                            "expression": f"buf[{i}] == {want}",
+                        }
+                    )
+                    if not ok:
+                        self._solve_map[lbl] = {
+                            "status": "sat",
+                            "assignments": [{"offset": self._sym_base + i, "value": want}],
+                        }
+                        self._constraints.reverse()
+                        return {
+                            "ok": True,
+                            "command": "break_at_addresses",
+                            "result": {"matched": False, "matched_address": None},
+                            "state": {"status": "exited"},
+                        }
+                self._constraints.reverse()
+                return {
+                    "ok": True,
+                    "command": "break_at_addresses",
+                    "result": {"matched": True, "matched_address": "0x401999"},
+                    "state": {"status": "paused", "pc": "0x401999"},
+                }
+
+            def recent_path_constraints(self, limit: int = 16) -> dict:
+                return {
+                    "ok": True,
+                    "command": "recent_path_constraints",
+                    "result": {"constraints": list(self._constraints[:limit])},
+                    "state": {"status": "paused"},
+                }
+
+            def solve_path_constraint(self, label: str, negate: bool = True) -> dict:
+                res = self._solve_map.get(label, {"status": "unsat", "assignments": []})
+                return {"ok": True, "command": "solve_path_constraint", "result": res, "state": {"status": "paused"}}
+
+            def get_state(self) -> dict:
+                return {"ok": True, "command": "get_state", "result": {"status": "paused"}, "state": {"status": "paused"}}
+
+        session = _DecodedBufferSession()
+        res = call_tool(
+            "concolic_search",
+            {
+                "target": "/bin/mock_decoded",
+                "target_addresses": ["0x401999"],
+                "seed_utf8": "ZLIB_ENVELOPE",
+                "symbolize_at_address": "0x401500",
+                "symbolize_buffer_register": "rbp-0x40",
+                "symbolize_length": 4,
+                "max_iterations": 12,
+                "max_solves": 12,
+            },
+            session,
+        )
+        self.assertTrue(res["reached"])
+        self.assertEqual(res["symbolize_mode"], "memory_buffer")
+        self.assertEqual(res["buffer_address"], hex(0x7FFFF0001000))
+        self.assertEqual(bytes.fromhex(res["solved_buffer_hex"]), b"OKAY")
+        self.assertEqual(session.symbolic_stdin_calls, 0)
+        self.assertGreaterEqual(session.symbolize_memory_calls, 5)
+        self.assertGreaterEqual(session.write_memory_calls, 4)
+
+    def test_cfg_edge_distance_and_self_loop_early_exit(self) -> None:
+        from unittest import mock
+        from dynamiq.workflows import concolic as concolic_mod
+
+        fake_objdump = "\n".join(
+            [
+                "Disassembly of section .text:",
+                "  401000:\tendbr64",
+                "  401004:\tcall   401100",
+                "  401009:\tret",
+                "  401100:\tendbr64",
+                "  401104:\ttest   %al,%al",
+                "  401106:\tje     401110",
+                "  401108:\tjmp    401200",
+                "  401110:\tjmp    401100",
+                "  401200:\tendbr64",
+                "  401204:\tjmp    401300",
+                "  401300:\tendbr64",
+                "  401304:\tjmp    401400",
+                "  401400:\tendbr64",
+                "  401404:\tret",
+            ]
+        )
+
+        class _FakeProc:
+            returncode = 0
+            stdout = fake_objdump
+
+        concolic_mod._CFG_DIST_CACHE.clear()
+        with mock.patch("os.path.isfile", return_value=True), mock.patch(
+            "os.stat", return_value=mock.Mock(st_mtime_ns=12345)
+        ), mock.patch("subprocess.run", return_value=_FakeProc()):
+            fn_list, dist_map, max_dist, edge_dist = concolic_mod._build_cfg_distance_map(
+                "/tmp/mock_cfg.elf", {0x401400}
+            )
+
+        self.assertEqual(max_dist, 4)
+        self.assertEqual(dist_map[0x401400], 0)
+        self.assertEqual(dist_map[0x401300], 1)
+        self.assertEqual(dist_map[0x401200], 2)
+        self.assertEqual(dist_map[0x401100], 3)
+        self.assertEqual(dist_map[0x401000], 4)
+        # At 401106 (je 401110): fallthrough jumps to 401200 (dist 2 -> 2000),
+        # while taken loops back to 401100 and must cross 401106 again (2001).
+        self.assertEqual(edge_dist[(0x401106, False)], 2000)
+        self.assertEqual(edge_dist[(0x401106, True)], 2001)
+        self.assertLess(edge_dist[(0x401106, False)], edge_dist[(0x401106, True)])
+
 
 if __name__ == "__main__":
     unittest.main()

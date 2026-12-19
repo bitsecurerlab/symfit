@@ -557,6 +557,19 @@ class QemuUserInstrumentedBackend:
         result = MemoryReadResult.from_rpc_result(self._rpc_request("read_memory", params))
         return self._response(result.to_dict())
 
+    def write_memory(self, address: str, data: str | bytes) -> dict[str, Any]:
+        self._require_started()
+        if isinstance(data, bytes):
+            bytes_hex = data.hex()
+        else:
+            bytes_hex = str(data).strip()
+            if bytes_hex.lower().startswith("0x"):
+                bytes_hex = bytes_hex[2:]
+            bytes.fromhex(bytes_hex)
+        return self._response(
+            self._rpc_request("write_memory", {"address": address, "bytes_hex": bytes_hex})
+        )
+
     def read_symbolic_memory(self, address: str, size: int) -> dict[str, Any]:
         self._require_started()
         return self._response(

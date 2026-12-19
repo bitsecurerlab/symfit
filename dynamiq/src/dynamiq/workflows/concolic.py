@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from dataclasses import dataclass
+import bisect
 import heapq
+import os
 import re
+import subprocess
 import time
 from typing import Any
 
@@ -13,7 +17,7 @@ _DEFAULT_INPUT_LENGTH = 32
 _MAX_INPUT_LENGTH = 4096
 _DEFAULT_FILL_BYTE = 0
 _DEFAULT_MAX_ITERATIONS = 96
-_MAX_ITERATIONS_CAP = 240
+_MAX_ITERATIONS_CAP = 512
 _DEFAULT_MAX_SOLVES = 360
 _MAX_SOLVES_CAP = 640
 _DEFAULT_MAX_FLIPS_PER_RUN = 3
@@ -86,6 +90,13 @@ _SMT_CONSTANT_KEYWORDS = frozenset(
 )
 
 _LAST_BEST_INPUTS: dict[tuple[int, str], bytes] = {}
+_CFG_DIST_CACHE: dict[
+    tuple[str, int, tuple[int, ...]],
+    tuple[list[int], dict[int, int], int, dict[tuple[int, bool], int]],
+] = {}
+_OBJDUMP_INSN_RE = re.compile(r"^\s*([0-9a-f]+):\s+([a-z0-9]+)\s*(.*)$")
+_OBJDUMP_HEX_RE = re.compile(r"\b([0-9a-f]{5,})\b")
+_REG_EXPR_RE = re.compile(r"^%?([a-zA-Z][a-zA-Z0-9]*)\s*(?:([+-])\s*(0x[0-9a-fA-F]+|\d+))?$")
 
 
 @dataclass(frozen=True)
@@ -252,6 +263,64 @@ def workflow_tool_specs() -> list[dict[str, Any]]:
                         "maximum": _MAX_TIME_BUDGET_S,
                         "default": _DEFAULT_TIME_BUDGET_S,
                         "description": "Total wall-clock budget in seconds for the search.",
+                    },
+                    "cfg_guidance": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": (
+                            "If true (default), compute lightweight static call-graph/CFG "
+                            "reverse-BFS distances from target_addresses (and waypoint_addresses) "
+                            "via objdump to steer large multi-function searches toward targets."
+                        ),
+                    },
+                    "waypoint_addresses": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Optional intermediate hex addresses on the way to target_addresses "
+                            "used as additional CFG guidance anchors."
+                        ),
+                    },
+                    "symbolize_at_address": {
+                        "type": "string",
+                        "description": (
+                            "Optional hex PC for mid-execution buffer symbolization (e.g., right "
+                            "after base64/zlib decode or checksum verification). When set, stdin "
+                            "is fed concretely (symbolic=false) until this address, then the "
+                            "intermediate guest memory buffer is written and symbolized instead "
+                            "of stdin."
+                        ),
+                    },
+                    "symbolize_buffer_address": {
+                        "type": "string",
+                        "description": (
+                            "Fixed hex address of the intermediate buffer to symbolize at "
+                            "symbolize_at_address (mutually exclusive with symbolize_buffer_register)."
+                        ),
+                    },
+                    "symbolize_buffer_register": {
+                        "type": "string",
+                        "description": (
+                            "Register expression holding the intermediate buffer address at "
+                            "symbolize_at_address (e.g. 'rdi', 'rsi', 'rax', 'rbp-0x40', 'rsp+0x20')."
+                        ),
+                    },
+                    "symbolize_length": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": _MAX_INPUT_LENGTH,
+                        "description": (
+                            "Byte length of the intermediate memory buffer to symbolize when "
+                            "symbolize_at_address is set."
+                        ),
+                    },
+                    "buffer_seed_hex": {
+                        "type": "string",
+                        "description": (
+                            "Optional initial hex override for the intermediate buffer on "
+                            "iteration 1 (if omitted, reads the live decoded buffer contents "
+                            "from guest memory at symbolize_at_address)."
+                        ),
                     },
                 },
                 "required": ["target", "target_addresses"],
@@ -563,7 +632,14 @@ def _build_seed_bytes(
     return base
 
 
-def _apply_assignments(base: bytes, assignments: Any, *, fill_byte: int = 0) -> bytes:
+def _apply_assignments(
+    base: bytes,
+    assignments: Any,
+    *,
+    fill_byte: int = 0,
+    offset_base: int = 0,
+    fixed_length: bool = False,
+) -> bytes:
     if isinstance(assignments, dict):
         items = [{"offset": k, "value": v} for k, v in assignments.items()]
     elif isinstance(assignments, list):
@@ -580,13 +656,15 @@ def _apply_assignments(base: bytes, assignments: Any, *, fill_byte: int = 0) -> 
         if "offset" not in patch or "value" not in patch:
             continue
         try:
-            offset = _parse_int(patch["offset"])
+            offset = _parse_int(patch["offset"]) - offset_base
             value = _parse_int(patch["value"]) & 0xFF
         except ValueError:
             continue
         if offset < 0 or offset >= _MAX_INPUT_LENGTH:
             continue
         if offset >= len(buf):
+            if fixed_length:
+                continue
             buf.extend(pad * (offset + 1 - len(buf)))
         buf[offset] = value
     return bytes(buf)
@@ -807,6 +885,267 @@ def _start_target(
         return session.start(target, **kwargs)
 
 
+def _build_cfg_distance_map(
+    target: str,
+    goal_addrs: set[int],
+    cwd: str | None = None,
+) -> tuple[list[int], dict[int, int], int, dict[tuple[int, bool], int]]:
+    """Compute static inter-procedural + intra-function CFG edge distances via objdump."""
+    if not goal_addrs:
+        return [], {}, 0, {}
+    resolved = target
+    if not os.path.isabs(resolved) and cwd:
+        resolved = os.path.join(cwd, resolved)
+    if not os.path.isfile(resolved):
+        return [], {}, 0, {}
+    try:
+        st = os.stat(resolved)
+        cache_key = (os.path.realpath(resolved), st.st_mtime_ns, tuple(sorted(goal_addrs)))
+    except OSError:
+        return [], {}, 0, {}
+    cached = _CFG_DIST_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        proc = subprocess.run(
+            ["objdump", "-d", "--no-show-raw-insn", resolved],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            errors="ignore",
+            timeout=3.0,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return [], {}, 0, {}
+    except Exception:
+        return [], {}, 0, {}
+
+    fn_starts: set[int] = set(goal_addrs)
+    call_targets: set[int] = set()
+    branch_insns: list[tuple[int, int]] = []
+    all_insns: list[tuple[int, str, int | None]] = []
+    in_text = False
+    for ln in proc.stdout.splitlines():
+        if ln.startswith("Disassembly of section "):
+            in_text = ".text:" in ln
+            continue
+        if not in_text:
+            continue
+        m = _OBJDUMP_INSN_RE.match(ln)
+        if not m:
+            continue
+        pc = int(m.group(1), 16)
+        mnem = m.group(2)
+        ops = m.group(3)
+        if mnem == "endbr64":
+            fn_starts.add(pc)
+        dst: int | None = None
+        if mnem in {"call", "callq"}:
+            hm = _OBJDUMP_HEX_RE.search(ops)
+            if hm:
+                dst = int(hm.group(1), 16)
+                call_targets.add(dst)
+                branch_insns.append((pc, dst))
+        elif mnem.startswith("j"):
+            hm = _OBJDUMP_HEX_RE.search(ops)
+            if hm:
+                dst = int(hm.group(1), 16)
+                branch_insns.append((pc, dst))
+        all_insns.append((pc, mnem, dst))
+    fn_starts.update(call_targets)
+    fn_list = sorted(fn_starts)
+    if not fn_list:
+        return [], {}, 0, {}
+
+    def _enclosing(pc_val: int) -> int | None:
+        idx = bisect.bisect_right(fn_list, pc_val) - 1
+        return fn_list[idx] if idx >= 0 else None
+
+    rev: dict[int, set[int]] = defaultdict(set)
+    for pc, dst in branch_insns:
+        src_fn = _enclosing(pc)
+        dst_fn = _enclosing(dst)
+        if src_fn is not None and dst_fn is not None and src_fn != dst_fn:
+            rev[dst_fn].add(src_fn)
+
+    dist: dict[int, int] = {}
+    q: deque[int] = deque()
+    for g in goal_addrs:
+        gf = _enclosing(g)
+        if gf is not None and gf not in dist:
+            dist[gf] = 0
+            q.append(gf)
+    while q:
+        u = q.popleft()
+        d = dist[u]
+        for pred in rev.get(u, ()):
+            if pred not in dist:
+                dist[pred] = d + 1
+                q.append(pred)
+
+    # Intra-function reverse Dijkstra per reachable function to assign branch edge distances.
+    fn_insns: dict[int, list[tuple[int, str, int | None]]] = defaultdict(list)
+    for insn in all_insns:
+        efn = _enclosing(insn[0])
+        if efn is not None and efn in dist:
+            fn_insns[efn].append(insn)
+
+    edge_dist: dict[tuple[int, bool], int] = {}
+    fn_hop_scale = 1000
+    for efn, insns in fn_insns.items():
+        n = len(insns)
+        if n == 0:
+            continue
+        pc_to_idx = {pc: i for i, (pc, _, _) in enumerate(insns)}
+        rev_intra: list[list[tuple[int, int]]] = [[] for _ in range(n)]
+        insn_dist: dict[int, int] = {}
+        pq: list[tuple[int, int]] = []
+
+        def _seed(idx_i: int, val: int) -> None:
+            prev = insn_dist.get(idx_i)
+            if prev is None or val < prev:
+                insn_dist[idx_i] = val
+                heapq.heappush(pq, (val, idx_i))
+
+        for i, (pc, mnem, dst) in enumerate(insns):
+            if pc in goal_addrs:
+                _seed(i, 0)
+            if mnem in {"ret", "retq", "ud2", "hlt"}:
+                continue
+            if mnem in {"jmp", "jmpq"}:
+                if dst is not None:
+                    if dst in pc_to_idx:
+                        rev_intra[pc_to_idx[dst]].append((i, 0))
+                    else:
+                        cf = _enclosing(dst)
+                        if cf is not None and cf in dist:
+                            _seed(i, dist[cf] * fn_hop_scale)
+                continue
+            if mnem in {"call", "callq"}:
+                if dst is not None:
+                    cf = _enclosing(dst)
+                    if cf is not None and cf in dist:
+                        _seed(i, dist[cf] * fn_hop_scale)
+                if i + 1 < n:
+                    rev_intra[i + 1].append((i, 0))
+                continue
+            if mnem.startswith("j"):
+                if dst is not None:
+                    if dst in pc_to_idx:
+                        rev_intra[pc_to_idx[dst]].append((i, 1))
+                    else:
+                        cf = _enclosing(dst)
+                        if cf is not None and cf in dist:
+                            _seed(i, dist[cf] * fn_hop_scale + 1)
+                if i + 1 < n:
+                    rev_intra[i + 1].append((i, 1))
+                continue
+            if i + 1 < n:
+                rev_intra[i + 1].append((i, 0))
+
+        while pq:
+            d_cur, v = heapq.heappop(pq)
+            if d_cur != insn_dist.get(v):
+                continue
+            for u, w in rev_intra[v]:
+                nd = d_cur + w
+                if w > 0 and (nd // fn_hop_scale) != (d_cur // fn_hop_scale):
+                    nd = d_cur
+                prev_u = insn_dist.get(u)
+                if prev_u is None or nd < prev_u:
+                    insn_dist[u] = nd
+                    heapq.heappush(pq, (nd, u))
+
+        for i, (pc, mnem, dst) in enumerate(insns):
+            if not (mnem.startswith("j") and mnem not in {"jmp", "jmpq"}):
+                continue
+            td: int | None = None
+            if dst is not None:
+                if dst in pc_to_idx:
+                    td = insn_dist.get(pc_to_idx[dst])
+                else:
+                    cf = _enclosing(dst)
+                    if cf is not None and cf in dist:
+                        td = dist[cf] * fn_hop_scale
+            fd = insn_dist.get(i + 1) if i + 1 < n else None
+            if td is not None:
+                edge_dist[(pc, True)] = td
+            if fd is not None:
+                edge_dist[(pc, False)] = fd
+
+    max_dist = max(dist.values()) if dist else 0
+    result = (fn_list, dist, max_dist, edge_dist)
+    if len(_CFG_DIST_CACHE) >= 16:
+        _CFG_DIST_CACHE.pop(next(iter(_CFG_DIST_CACHE)))
+    _CFG_DIST_CACHE[cache_key] = result
+    return result
+
+
+def _cfg_pc_distance(
+    pc_int: int | None,
+    fn_list: list[int],
+    dist_map: dict[int, int],
+) -> int | None:
+    if pc_int is None or not fn_list or not dist_map:
+        return None
+    idx = bisect.bisect_right(fn_list, pc_int) - 1
+    if idx < 0:
+        return None
+    return dist_map.get(fn_list[idx])
+
+
+def _resolve_buffer_address(
+    session: Any,
+    literal_addr: int | None,
+    reg_expr: str | None,
+) -> int:
+    if literal_addr is not None:
+        return literal_addr
+    if not reg_expr:
+        raise ValueError("symbolize_buffer_address or symbolize_buffer_register is required")
+    m = _REG_EXPR_RE.match(reg_expr.strip())
+    if not m:
+        raise ValueError(f"invalid symbolize_buffer_register expression: {reg_expr!r}")
+    reg_name = m.group(1).lower()
+    sign = m.group(2)
+    off_str = m.group(3)
+    offset = int(off_str, 0) if off_str else 0
+    if sign == "-":
+        offset = -offset
+    regs_resp = _unwrap_result(session.get_registers())
+    regs = regs_resp.get("registers", regs_resp)
+    if not isinstance(regs, dict):
+        raise ValueError("failed to read registers to resolve symbolize_buffer_register")
+    val: int | None = None
+    for k, v in regs.items():
+        if str(k).lower() == reg_name:
+            val = _parse_int(v)
+            break
+    if val is None:
+        raise ValueError(f"register {reg_name!r} not found in session registers")
+    return val + offset
+
+
+def _read_guest_bytes(session: Any, address: int, size: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = size
+    cur = address
+    while remaining > 0:
+        n = min(remaining, 256)
+        resp = _unwrap_result(session.read_memory(hex(cur), n))
+        raw_hex = str(resp.get("bytes", "")).strip()
+        if raw_hex.lower().startswith("0x"):
+            raw_hex = raw_hex[2:]
+        data = bytes.fromhex(raw_hex) if raw_hex else b""
+        if len(data) < n:
+            data += b"\x00" * (n - len(data))
+        chunks.append(data[:n])
+        cur += n
+        remaining -= n
+    return b"".join(chunks)
+
+
 def _safe_close_stdin(session: Any) -> None:
     close_fn = getattr(session, "close_stdin", None)
     if callable(close_fn):
@@ -863,10 +1202,7 @@ def _run_probe_stdin(arguments: dict[str, Any], session: Any) -> dict[str, Any]:
     close_stdin = bool(arguments.get("close_stdin", True))
     timeout = _clamp_float(arguments.get("timeout"), _DEFAULT_STEP_TIMEOUT, 0.5, _MAX_STEP_TIMEOUT)
     constraint_limit = _clamp_int(
-        arguments.get("constraint_limit"),
-        _DEFAULT_CONSTRAINT_LIMIT,
-        1,
-        _MAX_CONSTRAINT_LIMIT,
+        arguments.get("constraint_limit"), 24, 1, _MAX_CONSTRAINT_LIMIT
     )
     include_registers = bool(arguments.get("include_registers", False))
     disassemble_count = _clamp_int(arguments.get("disassemble_count"), 0, 0, 64)
@@ -965,7 +1301,51 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
     cwd = arguments.get("cwd")
     fill_byte = _clamp_int(arguments.get("fill_byte"), _DEFAULT_FILL_BYTE, 0, 255)
     seed_bytes = _build_seed_bytes(arguments, session=session, target=target)
-    ref_addr_ints = target_addr_ints | avoid_addr_ints
+    waypoint_addrs, waypoint_addr_ints = _normalize_address_list(
+        arguments.get("waypoint_addresses"), field_name="waypoint_addresses", required=False
+    )
+    cfg_guidance = bool(arguments.get("cfg_guidance", True))
+    cfg_fn_list, cfg_dist_map, cfg_max_dist, cfg_edge_dist = (
+        _build_cfg_distance_map(target, target_addr_ints | waypoint_addr_ints, cwd=cwd)
+        if cfg_guidance
+        else ([], {}, 0, {})
+    )
+    cfg_gradient_active = cfg_guidance and (cfg_max_dist >= 3 or (bool(waypoint_addr_ints) and bool(cfg_edge_dist)))
+    cfg_edge_max = (max(cfg_max_dist, 1) + 1) * 1000
+    cfg_inf = 10**9
+
+    raw_sym_at = arguments.get("symbolize_at_address")
+    symbolize_at_addr: str | None = None
+    buffer_mode = False
+    sym_buf_literal_addr: int | None = None
+    sym_buf_reg_expr: str | None = None
+    sym_buf_len = 0
+    initial_buffer_bytes: bytes | None = None
+    if raw_sym_at is not None and str(raw_sym_at).strip():
+        _, symbolize_at_addr = _normalize_address(raw_sym_at)
+        buffer_mode = True
+        raw_buf_addr = arguments.get("symbolize_buffer_address")
+        raw_buf_reg = arguments.get("symbolize_buffer_register")
+        if raw_buf_addr is not None and str(raw_buf_addr).strip():
+            sym_buf_literal_addr, _ = _normalize_address(raw_buf_addr)
+        elif raw_buf_reg is not None and str(raw_buf_reg).strip():
+            sym_buf_reg_expr = str(raw_buf_reg).strip()
+        else:
+            raise ValueError(
+                "symbolize_buffer_address or symbolize_buffer_register is required when symbolize_at_address is set"
+            )
+        raw_sym_len = arguments.get("symbolize_length")
+        if raw_sym_len is None:
+            raise ValueError("symbolize_length is required when symbolize_at_address is set")
+        sym_buf_len = _clamp_int(raw_sym_len, 32, 1, _MAX_INPUT_LENGTH)
+        raw_buf_seed = arguments.get("buffer_seed_hex")
+        if raw_buf_seed is not None and str(raw_buf_seed).strip():
+            bs = _parse_hex_bytes(str(raw_buf_seed))
+            if len(bs) < sym_buf_len:
+                bs = bs + bytes([fill_byte]) * (sym_buf_len - len(bs))
+            initial_buffer_bytes = bs[:sym_buf_len]
+
+    ref_addr_ints = target_addr_ints | avoid_addr_ints | waypoint_addr_ints
 
     max_iterations = _clamp_int(
         arguments.get("max_iterations"), _DEFAULT_MAX_ITERATIONS, 1, _MAX_ITERATIONS_CAP
@@ -981,7 +1361,7 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
     )
     constraint_limit = _clamp_int(
         arguments.get("constraint_limit"),
-        _DEFAULT_CONSTRAINT_LIMIT,
+        _MAX_CONSTRAINT_LIMIT if cfg_gradient_active else _DEFAULT_CONSTRAINT_LIMIT,
         1,
         _MAX_CONSTRAINT_LIMIT,
     )
@@ -998,8 +1378,13 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
     # deep non-target loop cannot permanently starve shallower earlier branches.
     explore_frontier: list[tuple[int, int, int, _FrontierItem]] = []
     seq = 0
-    heapq.heappush(frontier, (0, seq, _FrontierItem(data=seed_bytes, depth=0)))
-    seen_inputs: set[bytes] = {seed_bytes}
+    initial_item_data = (
+        (initial_buffer_bytes if initial_buffer_bytes is not None else b"")
+        if buffer_mode
+        else seed_bytes
+    )
+    heapq.heappush(frontier, (0, seq, _FrontierItem(data=initial_item_data, depth=0)))
+    seen_inputs: set[bytes] = {initial_item_data} if initial_item_data else set()
     # Maps (prefix_sig, ckey) -> cached SAT assignments (or None for UNSAT) so solutions
     # can be reused on other branches without extra SMT solves or false frontier_exhausted.
     solved_cache: dict[tuple[tuple[tuple[str, bool], ...], tuple[str, bool, str]], Any] = {}
@@ -1031,8 +1416,10 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
     max_constraint_depth = 0
     best_depth = 0
     best_unique_edges = 0
+    best_cfg_dist = cfg_inf
     best_item_depth = -1
-    best_input = seed_bytes
+    best_input = initial_item_data if initial_item_data else seed_bytes
+    last_buffer_address: str | None = None
     best_constraints: list[dict[str, Any]] = []
     last_stop_reason = "frontier_exhausted"
     last_stop_error: str | None = None
@@ -1060,8 +1447,13 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
         if not frontier:
             use_explore = True
         elif explore_frontier and not last_merged_progress and (
-            stagnant_iters >= 2
-            or (iterations >= 4 and iterations % 4 == 0 and not last_grew_best)
+            stagnant_iters >= (4 if cfg_gradient_active and best_cfg_dist < cfg_inf else 2)
+            or (
+                iterations >= 4
+                and iterations % 4 == 0
+                and not last_grew_best
+                and not (cfg_gradient_active and best_cfg_dist < cfg_inf and stagnant_iters < 4)
+            )
         ):
             use_explore = True
 
@@ -1074,8 +1466,48 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
         iterations += 1
 
         _start_target(session, target, target_args, cwd)
-        session.write_stdin(item.data, symbolic=True)
-        _safe_close_stdin(session)
+        remaining = max(0.5, time_budget_s - (time.monotonic() - t0))
+        run_timeout = min(step_timeout, remaining)
+        sym_offset_base = 0
+        if buffer_mode and symbolize_at_addr is not None:
+            session.write_stdin(seed_bytes, symbolic=False)
+            _safe_close_stdin(session)
+            try:
+                pre_resp = session.break_at_addresses([symbolize_at_addr], timeout=run_timeout)
+                pre_res = _unwrap_result(pre_resp)
+                if not bool(pre_res.get("matched", False)):
+                    stop_reason = "symbolize_at_address_not_reached"
+                    last_stop_reason = stop_reason
+                    last_state = _unwrap_state(pre_resp)
+                    break
+            except Exception as exc:
+                stop_reason = "symbolize_at_address_not_reached"
+                last_stop_reason = type(exc).__name__
+                last_stop_error = str(exc)
+                break
+            buf_addr_int = _resolve_buffer_address(session, sym_buf_literal_addr, sym_buf_reg_expr)
+            last_buffer_address = hex(buf_addr_int)
+            if not item.data:
+                live_buf = _read_guest_bytes(session, buf_addr_int, sym_buf_len)
+                item = _FrontierItem(
+                    data=live_buf,
+                    depth=item.depth,
+                    locked_keys=item.locked_keys,
+                    start_idx=item.start_idx,
+                    continuation_count=item.continuation_count,
+                )
+                seen_inputs.add(live_buf)
+                best_input = live_buf
+            else:
+                session.write_memory(last_buffer_address, item.data)
+            sym_resp = _unwrap_result(session.symbolize_memory(last_buffer_address, len(item.data)))
+            try:
+                sym_offset_base = _parse_int(sym_resp.get("base_offset", 0))
+            except ValueError:
+                sym_offset_base = 0
+        else:
+            session.write_stdin(item.data, symbolic=True)
+            _safe_close_stdin(session)
 
         remaining = max(0.5, time_budget_s - (time.monotonic() - t0))
         run_timeout = min(step_timeout, remaining)
@@ -1096,7 +1528,7 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                 matched_int, matched_address = _normalize_address(raw_matched)
             if matched and matched_int is not None and matched_int in target_addr_ints:
                 _cache_best_input(session, target, item.data)
-                return {
+                success_payload: dict[str, Any] = {
                     "ok": True,
                     "reached": True,
                     "matched_address": matched_address,
@@ -1122,10 +1554,16 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                         "lib_fallback_runs": lib_fallback_runs,
                         "unsat_pc_skips": unsat_pc_skips,
                         "explore_pops": explore_pops,
+                        "best_cfg_dist": best_cfg_dist if best_cfg_dist < cfg_inf else None,
                         "max_constraint_depth": max_constraint_depth,
                         "elapsed_s": round(time.monotonic() - t0, 3),
                     },
                 }
+                if buffer_mode:
+                    success_payload["symbolize_mode"] = "memory_buffer"
+                    success_payload["buffer_address"] = last_buffer_address
+                    success_payload["solved_buffer_hex"] = item.data.hex()
+                return success_payload
             if matched and matched_int is not None and matched_int in avoid_addr_ints:
                 last_stop_reason = "avoid_address"
             else:
@@ -1216,16 +1654,33 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
             continue
 
         pc_norms: list[str] = []
+        pc_cfg_dists: list[int] = []
+        flip_cfg_dists: list[int] = []
+        taken_cfg_dists: list[int] = []
         takens: list[bool] = []
         ckeys: list[tuple[str, bool, str]] = []
         for pos_idx, constraint in enumerate(constraints):
             raw_pc = constraint.get("pc", "")
+            pc_int_val: int | None = None
             try:
-                _, pc_norm = _normalize_address(raw_pc)
+                pc_int_val, pc_norm = _normalize_address(raw_pc)
             except ValueError:
                 pc_norm = str(raw_pc)
             taken = bool(constraint.get("taken", False))
             pc_norms.append(pc_norm)
+            if cfg_gradient_active:
+                d_val = _cfg_pc_distance(pc_int_val, cfg_fn_list, cfg_dist_map)
+                pc_cfg_dists.append(d_val if d_val is not None else cfg_inf)
+                fd_val = cfg_edge_dist.get((pc_int_val, not taken)) if pc_int_val is not None else None
+                td_val = cfg_edge_dist.get((pc_int_val, taken)) if pc_int_val is not None else None
+                if fd_val is None and td_val is None and d_val is not None:
+                    fd_val = d_val * 1000
+                flip_cfg_dists.append(fd_val if fd_val is not None else cfg_inf)
+                taken_cfg_dists.append(td_val if td_val is not None else cfg_inf)
+            else:
+                pc_cfg_dists.append(cfg_inf)
+                flip_cfg_dists.append(cfg_inf)
+                taken_cfg_dists.append(cfg_inf)
             takens.append(taken)
             ckeys.append(_constraint_key(constraint, trace_pos=depth_here - pos_idx))
 
@@ -1237,19 +1692,27 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
         seen_edges.update(run_edges)
         seen_ckeys.update(run_ckeys)
 
+        trace_min_cfg_dist = min(pc_cfg_dists) if pc_cfg_dists else cfg_inf
+        improved_cfg_dist = cfg_gradient_active and trace_min_cfg_dist < best_cfg_dist
+        if improved_cfg_dist:
+            best_cfg_dist = trace_min_cfg_dist
+
         grew_depth = depth_here > max_constraint_depth
         grew_unique_edges = unique_edges_here > best_unique_edges
         last_grew_best = (
-            grew_unique_edges
+            improved_cfg_dist
+            or grew_unique_edges
             or (grew_depth and new_edges > 0)
             or (is_saturated and new_edges > 0)
         )
-        if new_edges > 0 or grew_unique_edges:
+        if improved_cfg_dist or new_edges > 0 or grew_unique_edges:
             stagnant_iters = 0
         else:
             stagnant_iters += 1
         is_better_best = False
-        if unique_edges_here > best_unique_edges:
+        if improved_cfg_dist:
+            is_better_best = True
+        elif unique_edges_here > best_unique_edges:
             is_better_best = True
         elif unique_edges_here == best_unique_edges and depth_here > best_depth:
             is_better_best = True
@@ -1261,8 +1724,8 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
             if new_edges > 0 or new_ckeys > 0 or item.depth > best_item_depth:
                 is_better_best = True
         if is_better_best:
-            best_unique_edges = unique_edges_here
-            best_depth = depth_here
+            best_unique_edges = max(best_unique_edges, unique_edges_here)
+            best_depth = max(best_depth, depth_here)
             best_item_depth = item.depth
             max_constraint_depth = max(max_constraint_depth, depth_here)
             best_input = item.data
@@ -1287,12 +1750,23 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
             stagnation_penalty = 0
         trace_progress_score = unique_edges_here * 1000 + min(depth_here, 64) * 10
 
+        has_cfg_dist_here = cfg_gradient_active and trace_min_cfg_dist < cfg_inf
+        distinct_cfg_dists = len({d for d in pc_cfg_dists if d < cfg_inf}) if has_cfg_dist_here else 0
+        has_edge_gradient = cfg_gradient_active and len({d for d in flip_cfg_dists if d < cfg_inf}) >= 2
+        cfg_active_here = distinct_cfg_dists >= 2 or has_edge_gradient
+
         # On strictly forward-advancing runs, flip only the newest unlocked branch and
         # defer older branches to a low-priority continuation to avoid wasting solves.
-        if item.start_idx == 0 and (
-            grew_unique_edges
-            or (grew_depth and new_edges > 0)
-            or (is_saturated and new_edges > 0)
+        # When CFG edge distances identify a strictly closer target edge, keep budget=1
+        # on the top improving edge so call-graph mazes walk directly to the target.
+        if (
+            item.start_idx == 0
+            and not cfg_active_here
+            and (
+                grew_unique_edges
+                or (grew_depth and new_edges > 0)
+                or (is_saturated and new_edges > 0)
+            )
         ):
             run_flip_budget = 1
         else:
@@ -1300,20 +1774,34 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
 
         # Two-pass candidate ordering within the scan window:
         # Pass 1 picks the newest unlocked constraint per distinct (pc, taken), preferring
-        # less-explored PCs (breaking ties by recency), so a tight loop does not consume the
-        # entire flip budget before earlier branches are tried.
+        # unseen opposite directions, closest CFG edge distance to target (when available),
+        # and less-explored PCs (breaking ties by recency), so a tight loop does not consume
+        # the entire flip budget before earlier branches are tried.
         # Pass 2 fills any remaining budget in recency order (preserving disjoint-merge on
         # single-PC non-short-circuit loops).
-        if run_flip_budget == 1:
+        if run_flip_budget == 1 and not cfg_active_here:
             ordered_indices = list(range(item.start_idx, depth_here))
         else:
             pass1: list[int] = []
             pass2: list[int] = []
-            seen_run_edge_for_pass1: set[tuple[str, bool]] = set()
+            edge_best_idx: dict[tuple[str, bool], int] = {}
             for idx in range(item.start_idx, depth_here):
+                if ckeys[idx] in item.locked_keys:
+                    continue
                 edge = (pc_norms[idx], takens[idx])
-                if ckeys[idx] not in item.locked_keys and edge not in seen_run_edge_for_pass1:
-                    seen_run_edge_for_pass1.add(edge)
+                prefer_earliest = (
+                    cfg_active_here
+                    and flip_cfg_dists[idx] < taken_cfg_dists[idx]
+                    and (pc_norms[idx], not takens[idx]) not in seen_edges
+                )
+                if edge not in edge_best_idx:
+                    edge_best_idx[edge] = idx
+                elif prefer_earliest:
+                    # Larger idx is earlier in execution order (exits self-loops on iter 1).
+                    edge_best_idx[edge] = idx
+            chosen_pass1 = set(edge_best_idx.values())
+            for idx in range(item.start_idx, depth_here):
+                if idx in chosen_pass1:
                     pass1.append(idx)
                 else:
                     pass2.append(idx)
@@ -1321,10 +1809,20 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                 key=lambda i: (
                     1 if (pc_unsat_counts.get(pc_norms[i], 0) > 0 and pc_sat_counts.get(pc_norms[i], 0) == 0) else 0,
                     1 if (pc_norms[i], not takens[i]) in seen_edges else 0,
+                    flip_cfg_dists[i] if cfg_active_here else 0,
                     pc_flip_counts.get(pc_norms[i], 0),
                     i,
                 )
             )
+            if (
+                item.start_idx == 0
+                and cfg_active_here
+                and pass1
+                and (pc_norms[pass1[0]], not takens[pass1[0]]) not in seen_edges
+                and flip_cfg_dists[pass1[0]] < cfg_inf
+                and flip_cfg_dists[pass1[0]] < best_cfg_dist * 1000
+            ):
+                run_flip_budget = 1
             ordered_indices = pass1 + pass2
 
         flips_this_run = 0
@@ -1396,7 +1894,13 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                 assignments = solve_res.get("assignments")
                 solved_cache[solve_key] = assignments
 
-            candidate = _apply_assignments(item.data, assignments, fill_byte=fill_byte)
+            candidate = _apply_assignments(
+                item.data,
+                assignments,
+                fill_byte=fill_byte,
+                offset_base=sym_offset_base,
+                fixed_length=buffer_mode,
+            )
             if candidate in seen_inputs:
                 continue
 
@@ -1417,11 +1921,19 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                 if use_explore
                 else 0
             )
-            # Prioritize unique-edge progress, newly discovered edges/constraints,
+            cfg_bonus = (
+                max(0, cfg_edge_max - flip_cfg_dists[idx]) * 8
+                + (4000 if flip_cfg_dists[idx] < taken_cfg_dists[idx] else 0)
+                if (opp_unseen and cfg_active_here and flip_cfg_dists[idx] < cfg_inf)
+                else 0
+            )
+            # Prioritize CFG target closeness (when multi-function call-graph gradient
+            # exists), unique-edge progress, newly discovered edges/constraints,
             # unseen opposite branch directions, deeper forward flip chains, and
             # less-explored PCs to avoid loop traps.
             priority = -(
-                trace_progress_score
+                cfg_bonus
+                + trace_progress_score
                 + novelty_bonus
                 + opposite_unseen_bonus
                 + explore_boost
@@ -1506,7 +2018,13 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                     assignments = solve_res.get("assignments")
                     solved_cache[l_solve_key] = assignments
 
-                candidate = _apply_assignments(item.data, assignments, fill_byte=fill_byte)
+                candidate = _apply_assignments(
+                item.data,
+                assignments,
+                fill_byte=fill_byte,
+                offset_base=sym_offset_base,
+                fixed_length=buffer_mode,
+            )
                 if candidate in seen_inputs:
                     continue
                 seen_inputs.add(candidate)
@@ -1613,7 +2131,7 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
             break
 
     _cache_best_input(session, target, best_input)
-    return {
+    fail_payload: dict[str, Any] = {
         "ok": True,
         "reached": False,
         "stop_reason": stop_reason,
@@ -1645,10 +2163,16 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
             "unsat_pc_skips": unsat_pc_skips,
             "remaining_frontier": len(frontier) + len(explore_frontier),
             "explore_pops": explore_pops,
+            "best_cfg_dist": best_cfg_dist if best_cfg_dist < cfg_inf else None,
             "max_constraint_depth": max_constraint_depth,
             "elapsed_s": round(time.monotonic() - t0, 3),
         },
     }
+    if buffer_mode:
+        fail_payload["symbolize_mode"] = "memory_buffer"
+        fail_payload["buffer_address"] = last_buffer_address
+        fail_payload["best_buffer_hex"] = best_input.hex()
+    return fail_payload
 
 
 concolic_search = _run_concolic_search

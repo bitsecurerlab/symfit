@@ -833,6 +833,15 @@ class AnalysisSession:
             return self._forward("read_memory", self.backend.read_memory(address, size))
         return self._forward("read_memory", self.backend.read_memory(address, size, address_space=address_space))
 
+    def write_memory(self, address: str, data: str | bytes) -> dict[str, Any]:
+        payload_len = len(data) if isinstance(data, bytes) else len(str(data).strip().removeprefix("0x").removeprefix("0X")) // 2
+        if payload_len < 1 or payload_len > 4096:
+            raise InvalidStateError("memory write must be between 1 and 4096 bytes")
+        backend_method = getattr(self.backend, "write_memory", None)
+        if not callable(backend_method):
+            raise UnsupportedOperationError("backend does not support memory writes")
+        return self._forward("write_memory", backend_method(address=address, data=data))
+
     def read_symbolic_memory(self, address: str, size: int) -> dict[str, Any]:
         if size > self.config.max_memory_read:
             raise InvalidStateError(f"symbolic memory read exceeds max of {self.config.max_memory_read} bytes")
@@ -891,8 +900,9 @@ class AnalysisSession:
         )
 
     def symbolize_memory(self, address: str, size: int, name: str | None = None) -> dict[str, Any]:
-        if size > self.config.max_memory_read:
-            raise InvalidStateError(f"memory symbolization exceeds max of {self.config.max_memory_read} bytes")
+        max_sym = max(self.config.max_memory_read, 4096)
+        if size > max_sym:
+            raise InvalidStateError(f"memory symbolization exceeds max of {max_sym} bytes")
         backend_method = getattr(self.backend, "symbolize_memory", None)
         if not callable(backend_method):
             raise UnsupportedOperationError("backend does not support memory symbolization")
