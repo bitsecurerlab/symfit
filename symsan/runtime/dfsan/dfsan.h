@@ -272,8 +272,14 @@ enum operators {
   // higher-order
   fmemcmp   = last_llvm_op + 7,
   fsize     = last_llvm_op + 8,
-  LoadAddr  = last_llvm_op + 9,
-  Ite       = last_llvm_op + 10,
+  LoadAddr    = last_llvm_op + 9,
+  Ite         = last_llvm_op + 10,
+  FSqrt       = last_llvm_op + 11,
+  FMin        = last_llvm_op + 12,
+  FMax        = last_llvm_op + 13,
+  FComi32     = last_llvm_op + 14,
+  FComi64     = last_llvm_op + 15,
+  FPToSITrunc = last_llvm_op + 16,
 };
 
 enum predicate {

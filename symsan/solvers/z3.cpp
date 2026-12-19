@@ -4,6 +4,7 @@
 #include "dfsan/dfsan.h"
 
 #include <z3++.h>
+#include <z3_fpa.h>
 
 #include <unordered_map>
 #include <unordered_set>
@@ -39,6 +40,9 @@ static u32 __session_id;
 static u32 __current_index = 0;
 static z3::context __z3_context;
 static z3::solver __z3_solver(__z3_context, "QF_BV");
+static z3::solver __z3_fp_solver(__z3_context);
+static bool __serialize_saw_fp = false;
+static std::unordered_map<dfsan_label, z3::expr> *__active_solve_memo = nullptr;
 
 // filter?
 SANITIZER_INTERFACE_ATTRIBUTE THREADLOCAL u32 __taint_trace_callstack;
@@ -830,6 +834,15 @@ static inline z3::expr cache_expr(dfsan_label label, z3::expr const &e,
   return e;
 }
 
+static inline z3::expr cache_fp_expr(dfsan_label label, z3::expr const &e,
+                                     std::unordered_set<u32> &deps,
+                                     SerializeMode mode) {
+  if (mode == SerializeMode::Solve && __active_solve_memo != nullptr) {
+    __active_solve_memo->emplace(label, e);
+  }
+  return cache_expr(label, e, deps, mode);
+}
+
 static z3::expr serialize(dfsan_label label, std::unordered_set<u32> &deps,
                           SerializeMode mode) {
   if (label < CONST_OFFSET || label == kInitializingLabel) {
@@ -847,6 +860,11 @@ static z3::expr serialize(dfsan_label label, std::unordered_set<u32> &deps,
       auto deps_itr = deps_cache.find(label);
       deps.insert(deps_itr->second.begin(), deps_itr->second.end());
       return expr_itr->second;
+    }
+  } else if (__active_solve_memo != nullptr) {
+    auto memo_itr = __active_solve_memo->find(label);
+    if (memo_itr != __active_solve_memo->end()) {
+      return memo_itr->second;
     }
   }
 
@@ -1033,8 +1051,14 @@ static z3::expr serialize(dfsan_label label, std::unordered_set<u32> &deps,
     return cache_expr(label, z3::sext(base, info->size - base_size), deps, mode);
   } else if (info->op == Trunc) {
     z3::expr base = serialize(info->l1, deps, mode);
+    if (base.is_bool())
+      base = z3::ite(base, __z3_context.bv_val(1, 1), __z3_context.bv_val(0, 1));
+    u32 base_size = base.get_sort().bv_size();
     tsize_cache[label] = tsize_cache[info->l1]; // lazy init
-    return cache_expr(label, base.extract(info->size - 1, 0), deps, mode);
+    z3::expr res = (base_size == info->size) ? base
+                   : (base_size > info->size ? base.extract(info->size - 1, 0)
+                                             : z3::zext(base, info->size - base_size));
+    return cache_expr(label, res, deps, mode);
   } else if (info->op == Extract) {
     z3::expr base = serialize(info->l1, deps, mode);
     tsize_cache[label] = tsize_cache[info->l1]; // lazy init
@@ -1083,6 +1107,156 @@ static z3::expr serialize(dfsan_label label, std::unordered_set<u32> &deps,
                               __z3_context.bv_val(1, info->size),
                               __z3_context.bv_val(0, info->size)),
                       deps, mode);
+  } else if (info->op == FAdd || info->op == FSub || info->op == FMul ||
+             info->op == FDiv || info->op == FSqrt || info->op == FMin ||
+             info->op == FMax || info->op == FPExt || info->op == FPTrunc ||
+             info->op == SIToFP || info->op == UIToFP || info->op == FPToSI ||
+             info->op == FPToSITrunc || info->op == FPToUI ||
+             info->op == FComi32 || info->op == FComi64) {
+    __serialize_saw_fp = true;
+    Z3_context zctx = __z3_context;
+    auto make_fp_sort = [zctx](u32 bits) -> z3::sort {
+      if (bits == 32) {
+        return z3::sort(__z3_context, Z3_mk_fpa_sort_single(zctx));
+      }
+      if (bits == 64) {
+        return z3::sort(__z3_context, Z3_mk_fpa_sort_double(zctx));
+      }
+      throw z3::exception("unsupported floating-point bit width");
+    };
+    auto adjust_bv = [](z3::expr e, u32 bits) -> z3::expr {
+      if (e.is_bool()) {
+        e = z3::ite(e, __z3_context.bv_val(1, 1), __z3_context.bv_val(0, 1));
+      }
+      u32 cur = e.get_sort().bv_size();
+      if (cur == bits) {
+        return e;
+      }
+      if (cur > bits) {
+        return e.extract(bits - 1, 0);
+      }
+      return z3::zext(e, bits - cur);
+    };
+    auto load_bv = [&](dfsan_label l, u64 concrete, u32 bits) -> z3::expr {
+      if (l >= CONST_OFFSET) {
+        std::unordered_set<u32> sub_deps;
+        z3::expr e = serialize(l, sub_deps, mode);
+        deps.insert(sub_deps.begin(), sub_deps.end());
+        return adjust_bv(e, bits);
+      }
+      return __z3_context.bv_val(static_cast<uint64_t>(concrete), bits);
+    };
+    auto bv_to_fp = [&](z3::expr const &bv, u32 bits) -> z3::expr {
+      if (bv.is_app() && bv.decl().decl_kind() == Z3_OP_FPA_TO_IEEE_BV &&
+          bv.num_args() == 1) {
+        z3::expr inner = bv.arg(0);
+        z3::sort is = inner.get_sort();
+        unsigned eb = Z3_fpa_get_ebits(zctx, is);
+        if ((bits == 32 && eb == 8) || (bits == 64 && eb == 11)) {
+          return inner;
+        }
+      }
+      z3::sort s = make_fp_sort(bits);
+      return z3::expr(__z3_context, Z3_mk_fpa_to_fp_bv(zctx, bv, s));
+    };
+    auto fp_to_bv = [zctx](z3::expr const &fp_e) -> z3::expr {
+      return z3::expr(__z3_context, Z3_mk_fpa_to_ieee_bv(zctx, fp_e));
+    };
+    z3::expr rne(__z3_context, Z3_mk_fpa_rne(zctx));
+    tsize_cache[label] = tsize_cache[info->l1] + tsize_cache[info->l2];
+
+    if (info->op == FAdd || info->op == FSub || info->op == FMul ||
+        info->op == FDiv || info->op == FMin || info->op == FMax) {
+      u32 bits = info->size;
+      z3::expr bv1 = load_bv(info->l1, info->op1.i, bits);
+      z3::expr bv2 = load_bv(info->l2, info->op2.i, bits);
+      z3::expr f1 = bv_to_fp(bv1, bits);
+      z3::expr f2 = bv_to_fp(bv2, bits);
+      if (info->op == FAdd) {
+        z3::expr fp(__z3_context, Z3_mk_fpa_add(zctx, rne, f1, f2));
+        return cache_fp_expr(label, fp_to_bv(fp), deps, mode);
+      } else if (info->op == FSub) {
+        z3::expr fp(__z3_context, Z3_mk_fpa_sub(zctx, rne, f1, f2));
+        return cache_fp_expr(label, fp_to_bv(fp), deps, mode);
+      } else if (info->op == FMul) {
+        z3::expr fp(__z3_context, Z3_mk_fpa_mul(zctx, rne, f1, f2));
+        return cache_fp_expr(label, fp_to_bv(fp), deps, mode);
+      } else if (info->op == FDiv) {
+        z3::expr fp(__z3_context, Z3_mk_fpa_div(zctx, rne, f1, f2));
+        return cache_fp_expr(label, fp_to_bv(fp), deps, mode);
+      } else if (info->op == FMin) {
+        z3::expr lt(__z3_context, Z3_mk_fpa_lt(zctx, f1, f2));
+        return cache_fp_expr(label, z3::ite(lt, bv1, bv2), deps, mode);
+      } else {
+        z3::expr gt(__z3_context, Z3_mk_fpa_lt(zctx, f2, f1));
+        return cache_fp_expr(label, z3::ite(gt, bv1, bv2), deps, mode);
+      }
+    }
+    if (info->op == FSqrt) {
+      u32 bits = info->size;
+      z3::expr bv1 = load_bv(info->l1, info->op1.i, bits);
+      z3::expr f1 = bv_to_fp(bv1, bits);
+      z3::expr fp(__z3_context, Z3_mk_fpa_sqrt(zctx, rne, f1));
+      return cache_fp_expr(label, fp_to_bv(fp), deps, mode);
+    }
+    if (info->op == FPExt) {
+      z3::expr bv1 = load_bv(info->l1, info->op1.i, 32);
+      z3::expr f1 = bv_to_fp(bv1, 32);
+      z3::sort ds = make_fp_sort(64);
+      z3::expr f2(__z3_context, Z3_mk_fpa_to_fp_float(zctx, rne, f1, ds));
+      return cache_fp_expr(label, fp_to_bv(f2), deps, mode);
+    }
+    if (info->op == FPTrunc) {
+      z3::expr bv1 = load_bv(info->l1, info->op1.i, 64);
+      z3::expr f1 = bv_to_fp(bv1, 64);
+      z3::sort ss = make_fp_sort(32);
+      z3::expr f2(__z3_context, Z3_mk_fpa_to_fp_float(zctx, rne, f1, ss));
+      return cache_fp_expr(label, fp_to_bv(f2), deps, mode);
+    }
+    if (info->op == SIToFP || info->op == UIToFP) {
+      u32 src_bits = info->op2.i ? static_cast<u32>(info->op2.i)
+                                 : (info->l1 >= CONST_OFFSET ? get_label_info(info->l1)->size : 32);
+      z3::expr bv1 = load_bv(info->l1, info->op1.i, src_bits);
+      z3::sort dst_sort = make_fp_sort(info->size);
+      z3::expr fp(__z3_context,
+                  (info->op == SIToFP)
+                      ? Z3_mk_fpa_to_fp_signed(zctx, rne, bv1, dst_sort)
+                      : Z3_mk_fpa_to_fp_unsigned(zctx, rne, bv1, dst_sort));
+      return cache_fp_expr(label, fp_to_bv(fp), deps, mode);
+    }
+    if (info->op == FPToSI || info->op == FPToSITrunc || info->op == FPToUI) {
+      u32 src_bits = info->op2.i ? static_cast<u32>(info->op2.i)
+                                 : (info->l1 >= CONST_OFFSET ? get_label_info(info->l1)->size : 32);
+      z3::expr bv1 = load_bv(info->l1, info->op1.i, src_bits);
+      z3::expr f1 = bv_to_fp(bv1, src_bits);
+      z3::expr rm = (info->op == FPToSITrunc)
+                        ? z3::expr(__z3_context, Z3_mk_fpa_rtz(zctx))
+                        : rne;
+      z3::expr iv(__z3_context,
+                  (info->op == FPToUI)
+                      ? Z3_mk_fpa_to_ubv(zctx, rm, f1, info->size)
+                      : Z3_mk_fpa_to_sbv(zctx, rm, f1, info->size));
+      return cache_fp_expr(label, iv, deps, mode);
+    }
+    if (info->op == FComi32 || info->op == FComi64) {
+      u32 src_bits = (info->op == FComi32) ? 32 : 64;
+      u32 out_bits = info->size ? info->size : 64;
+      z3::expr bv1 = load_bv(info->l1, info->op1.i, src_bits);
+      z3::expr bv2 = load_bv(info->l2, info->op2.i, src_bits);
+      z3::expr f1 = bv_to_fp(bv1, src_bits);
+      z3::expr f2 = bv_to_fp(bv2, src_bits);
+      z3::expr nan1(__z3_context, Z3_mk_fpa_is_nan(zctx, f1));
+      z3::expr nan2(__z3_context, Z3_mk_fpa_is_nan(zctx, f2));
+      z3::expr is_unord = nan1 || nan2;
+      z3::expr is_lt(__z3_context, Z3_mk_fpa_lt(zctx, f1, f2));
+      z3::expr is_eq(__z3_context, Z3_mk_fpa_eq(zctx, f1, f2));
+      z3::expr eflags = z3::ite(
+          is_unord, __z3_context.bv_val(static_cast<uint64_t>(0x45), out_bits),
+          z3::ite(is_lt, __z3_context.bv_val(static_cast<uint64_t>(0x01), out_bits),
+                  z3::ite(is_eq, __z3_context.bv_val(static_cast<uint64_t>(0x40), out_bits),
+                          __z3_context.bv_val(static_cast<uint64_t>(0x00), out_bits))));
+      return cache_fp_expr(label, eflags, deps, mode);
+    }
   }
   // higher-order
   else if (info->op == fmemcmp) {
@@ -1527,6 +1701,7 @@ dfsan_get_value_query_seed(dfsan_label label, u64 *out_value,
     }
     return 1;
   } catch (z3::exception const &e) {
+    __active_solve_memo = nullptr;
     take_load_expr_deps();
     copy_solve_error(e.msg(), error, error_capacity);
     return -1;
@@ -1965,18 +2140,20 @@ dfsan_solve_path_constraint(dfsan_label label, u8 desired_taken,
   }
 
   try {
-    __z3_solver.reset();
-    __z3_solver.set("timeout", 5000U);
+    __serialize_saw_fp = false;
+    std::unordered_map<dfsan_label, z3::expr> solve_memo;
+    __active_solve_memo = &solve_memo;
+    std::vector<z3::expr> assertions;
     begin_solve_assumption_collection();
 
     std::unordered_set<u32> root_inputs;
     begin_load_expr_dep_collection();
     z3::expr root = serialize(label, root_inputs, SerializeMode::Solve);
     expr_set_t root_load_deps = take_load_expr_deps();
-    __z3_solver.add(direction_expr(root, desired_taken != 0));
+    assertions.push_back(direction_expr(root, desired_taken != 0));
     for (auto &expr : root_load_deps) {
       if (added.insert(expr).second) {
-        __z3_solver.add(expr);
+        assertions.push_back(expr);
       }
     }
 
@@ -1992,16 +2169,27 @@ dfsan_solve_path_constraint(dfsan_label label, u8 desired_taken,
       expr_set_t nested_load_deps = take_load_expr_deps();
       z3::expr direction = direction_expr(nested, nested_directions[i] != 0);
       if (added.insert(direction).second) {
-        __z3_solver.add(direction);
+        assertions.push_back(direction);
       }
       for (auto &expr : nested_load_deps) {
         if (added.insert(expr).second) {
-          __z3_solver.add(expr);
+          assertions.push_back(expr);
         }
       }
     }
+    __active_solve_memo = nullptr;
 
-    z3::check_result result = __z3_solver.check();
+    z3::solver &active_solver = __serialize_saw_fp ? __z3_fp_solver : __z3_solver;
+    active_solver.reset();
+    active_solver.set("timeout", 5000U);
+    if (__serialize_saw_fp) {
+      active_solver.set("rlimit", 10000000U);
+    }
+    for (auto &expr : assertions) {
+      active_solver.add(expr);
+    }
+
+    z3::check_result result = active_solver.check();
     solve_assumptions = take_solve_assumptions();
     if (result == z3::unsat) {
       if (assumption_count != nullptr) {
@@ -2020,9 +2208,11 @@ dfsan_solve_path_constraint(dfsan_label label, u8 desired_taken,
       return -2;
     }
 
-    z3::model model = __z3_solver.get_model();
+    z3::model model = active_solver.get_model();
     append_model_assignments(model, solved_assignments);
-    try_minimize_small_model(model, solved_assignments);
+    if (!__serialize_saw_fp) {
+      try_minimize_small_model(model, solved_assignments);
+    }
 
     if (assignment_count != nullptr) {
       *assignment_count = solved_assignments.size();
@@ -2044,6 +2234,7 @@ dfsan_solve_path_constraint(dfsan_label label, u8 desired_taken,
     }
     return 1;
   } catch (z3::exception const &e) {
+    __active_solve_memo = nullptr;
     take_load_expr_deps();
     take_solve_assumptions();
     copy_solve_error(e.msg(), error, error_capacity);
@@ -2334,6 +2525,7 @@ dfsan_export_value_solver(dfsan_label label, char *json_out,
     copy_solve_text(json.str(), json_out, json_capacity, json_len);
     return 1;
   } catch (z3::exception const &e) {
+    __active_solve_memo = nullptr;
     take_load_expr_deps();
     take_solve_assumptions();
     copy_solve_error(e.msg(), error, error_capacity);
@@ -2521,6 +2713,7 @@ dfsan_get_path_constraint_text(dfsan_label label, u8 desired_taken,
 
     return 1;
   } catch (z3::exception const &e) {
+    __active_solve_memo = nullptr;
     take_load_expr_deps();
     copy_solve_error(e.msg(), error, error_capacity);
     return -1;
@@ -2729,6 +2922,7 @@ dfsan_query_value_range(dfsan_label label, uint64_t lo_bound, uint64_t hi_bound,
     }
     return 1;
   } catch (z3::exception const &e) {
+    __active_solve_memo = nullptr;
     take_load_expr_deps();
     take_solve_assumptions();
     copy_solve_error(e.msg(), error, error_capacity);
@@ -2879,6 +3073,7 @@ query_value_interval(dfsan_label label, u64 minimum, u64 maximum,
     }
     return 1;
   } catch (z3::exception const &e) {
+    __active_solve_memo = nullptr;
     take_load_expr_deps();
     take_solve_assumptions();
     copy_solve_error(e.msg(), error, error_capacity);

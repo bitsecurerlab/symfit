@@ -397,10 +397,97 @@ SSE_HELPER_B(helper_pmaxub, FMAXUB)
 SSE_HELPER_W(helper_pminsw, FMINSW)
 SSE_HELPER_W(helper_pmaxsw, FMAXSW)
 
+#if SHIFT == 0
 SSE_HELPER_Q(helper_pand, FAND)
 SSE_HELPER_Q(helper_pandn, FANDN)
 SSE_HELPER_Q(helper_por, FOR)
 SSE_HELPER_Q(helper_pxor, FXOR)
+#else
+static inline uint64_t sse_sym_pc(CPUX86State *env)
+{
+    return env->eip ? (uint64_t)env->eip : 1ULL;
+}
+
+static inline dfsan_label sse_sym_norm_width(dfsan_label l, uint16_t bits,
+                                             uint64_t pc)
+{
+    if (l == 0) {
+        return 0;
+    }
+    return dfsan_union(l, 0, Trunc, bits, 0, 0, pc);
+}
+
+static inline void sse_sym_bitwise_xmm(CPUX86State *env, Reg *d, Reg *s,
+                                       uint16_t op, bool invert_d, bool self_zero)
+{
+    int i;
+    uint64_t pc;
+    if (!dfsan_shadow_exists()) {
+        return;
+    }
+    pc = sse_sym_pc(env);
+    if (self_zero && d == s) {
+        dfsan_store_label(0, d, sizeof(Reg), pc);
+        return;
+    }
+    for (i = 0; i < 4; i++) {
+        uint32_t dv = d->ZMM_L(i);
+        uint32_t sv = s->ZMM_L(i);
+        dfsan_label l1 = sse_sym_norm_width(dfsan_read_label(&d->ZMM_L(i), 4), 32, pc);
+        dfsan_label l2 = sse_sym_norm_width(dfsan_read_label(&s->ZMM_L(i), 4), 32, pc);
+        dfsan_label out = 0;
+        if (l1 != 0 || l2 != 0) {
+            if (invert_d) {
+                if (l1 != 0) {
+                    l1 = dfsan_union(0, l1, Not, 32, 0, dv, pc);
+                } else {
+                    dv = ~dv;
+                }
+            }
+            if (op == Xor && l2 == 0 && sv == 0) {
+                out = l1;
+            } else if (op == Or && l2 == 0 && sv == 0) {
+                out = l1;
+            } else if (op == And && l2 == 0 && sv == 0) {
+                out = 0;
+            } else if (op == And && l2 == 0 && sv == 0xFFFFFFFFU) {
+                out = l1;
+            } else {
+                out = dfsan_union(l1, l2, op, 32, dv, sv, pc);
+            }
+        }
+        dfsan_store_label(out, &d->ZMM_L(i), 4, pc);
+    }
+}
+
+void helper_pand_xmm(CPUX86State *env, Reg *d, Reg *s)
+{
+    sse_sym_bitwise_xmm(env, d, s, And, false, false);
+    d->Q(0) = FAND(d->Q(0), s->Q(0));
+    d->Q(1) = FAND(d->Q(1), s->Q(1));
+}
+
+void helper_pandn_xmm(CPUX86State *env, Reg *d, Reg *s)
+{
+    sse_sym_bitwise_xmm(env, d, s, And, true, true);
+    d->Q(0) = FANDN(d->Q(0), s->Q(0));
+    d->Q(1) = FANDN(d->Q(1), s->Q(1));
+}
+
+void helper_por_xmm(CPUX86State *env, Reg *d, Reg *s)
+{
+    sse_sym_bitwise_xmm(env, d, s, Or, false, false);
+    d->Q(0) = FOR(d->Q(0), s->Q(0));
+    d->Q(1) = FOR(d->Q(1), s->Q(1));
+}
+
+void helper_pxor_xmm(CPUX86State *env, Reg *d, Reg *s)
+{
+    sse_sym_bitwise_xmm(env, d, s, Xor, false, true);
+    d->Q(0) = FXOR(d->Q(0), s->Q(0));
+    d->Q(1) = FXOR(d->Q(1), s->Q(1));
+}
+#endif
 
 SSE_HELPER_B(helper_pcmpgtb, FCMPGTB)
 SSE_HELPER_W(helper_pcmpgtw, FCMPGTW)
@@ -579,28 +666,153 @@ void glue(helper_pshufhw, SUFFIX)(Reg *d, Reg *s, int order)
 /* FPU ops */
 /* XXX: not accurate */
 
-#define SSE_HELPER_S(name, F)                                           \
+static inline void sse_sym_binop_f32(CPUX86State *env, void *d_ptr,
+                                     uint32_t d_bits, void *s_ptr,
+                                     uint32_t s_bits, uint16_t op)
+{
+    dfsan_label l1, l2, res;
+    uint64_t pc;
+    if (!dfsan_shadow_exists()) {
+        return;
+    }
+    pc = sse_sym_pc(env);
+    l1 = dfsan_read_label(d_ptr, 4);
+    l2 = dfsan_read_label(s_ptr, 4);
+    if (l1 == 0 && l2 == 0) {
+        dfsan_store_label(0, d_ptr, 4, pc);
+        return;
+    }
+    res = dfsan_union(l1, l2, op, 32, d_bits, s_bits, pc);
+    dfsan_store_label(res, d_ptr, 4, pc);
+}
+
+static inline void sse_sym_binop_f64(CPUX86State *env, void *d_ptr,
+                                     uint64_t d_bits, void *s_ptr,
+                                     uint64_t s_bits, uint16_t op)
+{
+    dfsan_label l1, l2, res;
+    uint64_t pc;
+    if (!dfsan_shadow_exists()) {
+        return;
+    }
+    pc = sse_sym_pc(env);
+    l1 = dfsan_read_label(d_ptr, 8);
+    l2 = dfsan_read_label(s_ptr, 8);
+    if (l1 == 0 && l2 == 0) {
+        dfsan_store_label(0, d_ptr, 8, pc);
+        return;
+    }
+    res = dfsan_union(l1, l2, op, 64, d_bits, s_bits, pc);
+    dfsan_store_label(res, d_ptr, 8, pc);
+}
+
+static inline void sse_sym_unary(CPUX86State *env, void *d_ptr, size_t d_bytes,
+                                 uint16_t d_bits, void *s_ptr, size_t s_bytes,
+                                 uint64_t s_val, uint16_t op, uint64_t op2_meta)
+{
+    dfsan_label l1, res;
+    uint64_t pc;
+    if (!dfsan_shadow_exists()) {
+        return;
+    }
+    pc = sse_sym_pc(env);
+    l1 = dfsan_read_label(s_ptr, s_bytes);
+    if (l1 == 0) {
+        dfsan_store_label(0, d_ptr, d_bytes, pc);
+        return;
+    }
+    res = dfsan_union(l1, 0, op, d_bits, s_val, op2_meta, pc);
+    dfsan_store_label(res, d_ptr, d_bytes, pc);
+}
+
+static inline void sse_sym_comi(CPUX86State *env, void *d_ptr, uint64_t d_bits,
+                                void *s_ptr, uint64_t s_bits, size_t bytes,
+                                uint16_t op)
+{
+    dfsan_label l1, l2;
+    uint64_t pc;
+    if (!dfsan_shadow_exists()) {
+        env->shadow_cc_src = 0;
+        return;
+    }
+    l1 = dfsan_read_label(d_ptr, bytes);
+    l2 = dfsan_read_label(s_ptr, bytes);
+    if (l1 == 0 && l2 == 0) {
+        env->shadow_cc_src = 0;
+        return;
+    }
+    pc = sse_sym_pc(env);
+    env->shadow_cc_src = dfsan_union(l1, l2, op, sizeof(target_ulong) * 8,
+                                     d_bits, s_bits, pc);
+}
+
+#define SSE_HELPER_S(name, F, SYM_OP)                                   \
     void helper_ ## name ## ps(CPUX86State *env, Reg *d, Reg *s)        \
     {                                                                   \
-        d->ZMM_S(0) = F(32, d->ZMM_S(0), s->ZMM_S(0));                  \
-        d->ZMM_S(1) = F(32, d->ZMM_S(1), s->ZMM_S(1));                  \
-        d->ZMM_S(2) = F(32, d->ZMM_S(2), s->ZMM_S(2));                  \
-        d->ZMM_S(3) = F(32, d->ZMM_S(3), s->ZMM_S(3));                  \
+        int i;                                                          \
+        for (i = 0; i < 4; i++) {                                       \
+            sse_sym_binop_f32(env, &d->ZMM_S(i), d->ZMM_L(i),           \
+                              &s->ZMM_S(i), s->ZMM_L(i), SYM_OP);       \
+            d->ZMM_S(i) = F(32, d->ZMM_S(i), s->ZMM_S(i));              \
+        }                                                               \
     }                                                                   \
                                                                         \
     void helper_ ## name ## ss(CPUX86State *env, Reg *d, Reg *s)        \
     {                                                                   \
+        sse_sym_binop_f32(env, &d->ZMM_S(0), d->ZMM_L(0),               \
+                          &s->ZMM_S(0), s->ZMM_L(0), SYM_OP);           \
         d->ZMM_S(0) = F(32, d->ZMM_S(0), s->ZMM_S(0));                  \
     }                                                                   \
                                                                         \
     void helper_ ## name ## pd(CPUX86State *env, Reg *d, Reg *s)        \
     {                                                                   \
-        d->ZMM_D(0) = F(64, d->ZMM_D(0), s->ZMM_D(0));                  \
-        d->ZMM_D(1) = F(64, d->ZMM_D(1), s->ZMM_D(1));                  \
+        int i;                                                          \
+        for (i = 0; i < 2; i++) {                                       \
+            sse_sym_binop_f64(env, &d->ZMM_D(i), d->ZMM_Q(i),           \
+                              &s->ZMM_D(i), s->ZMM_Q(i), SYM_OP);       \
+            d->ZMM_D(i) = F(64, d->ZMM_D(i), s->ZMM_D(i));              \
+        }                                                               \
     }                                                                   \
                                                                         \
     void helper_ ## name ## sd(CPUX86State *env, Reg *d, Reg *s)        \
     {                                                                   \
+        sse_sym_binop_f64(env, &d->ZMM_D(0), d->ZMM_Q(0),               \
+                          &s->ZMM_D(0), s->ZMM_Q(0), SYM_OP);           \
+        d->ZMM_D(0) = F(64, d->ZMM_D(0), s->ZMM_D(0));                  \
+    }
+
+#define SSE_HELPER_S_UNARY(name, F, SYM_OP)                             \
+    void helper_ ## name ## ps(CPUX86State *env, Reg *d, Reg *s)        \
+    {                                                                   \
+        int i;                                                          \
+        for (i = 0; i < 4; i++) {                                       \
+            sse_sym_unary(env, &d->ZMM_S(i), 4, 32, &s->ZMM_S(i), 4,    \
+                          s->ZMM_L(i), SYM_OP, 0);                      \
+            d->ZMM_S(i) = F(32, d->ZMM_S(i), s->ZMM_S(i));              \
+        }                                                               \
+    }                                                                   \
+                                                                        \
+    void helper_ ## name ## ss(CPUX86State *env, Reg *d, Reg *s)        \
+    {                                                                   \
+        sse_sym_unary(env, &d->ZMM_S(0), 4, 32, &s->ZMM_S(0), 4,        \
+                      s->ZMM_L(0), SYM_OP, 0);                          \
+        d->ZMM_S(0) = F(32, d->ZMM_S(0), s->ZMM_S(0));                  \
+    }                                                                   \
+                                                                        \
+    void helper_ ## name ## pd(CPUX86State *env, Reg *d, Reg *s)        \
+    {                                                                   \
+        int i;                                                          \
+        for (i = 0; i < 2; i++) {                                       \
+            sse_sym_unary(env, &d->ZMM_D(i), 8, 64, &s->ZMM_D(i), 8,    \
+                          s->ZMM_Q(i), SYM_OP, 0);                      \
+            d->ZMM_D(i) = F(64, d->ZMM_D(i), s->ZMM_D(i));              \
+        }                                                               \
+    }                                                                   \
+                                                                        \
+    void helper_ ## name ## sd(CPUX86State *env, Reg *d, Reg *s)        \
+    {                                                                   \
+        sse_sym_unary(env, &d->ZMM_D(0), 8, 64, &s->ZMM_D(0), 8,        \
+                      s->ZMM_Q(0), SYM_OP, 0);                          \
         d->ZMM_D(0) = F(64, d->ZMM_D(0), s->ZMM_D(0));                  \
     }
 
@@ -619,40 +831,71 @@ void glue(helper_pshufhw, SUFFIX)(Reg *d, Reg *s, int order)
 #define FPU_MAX(size, a, b)                                     \
     (float ## size ## _lt(b, a, &env->sse_status) ? (a) : (b))
 
-SSE_HELPER_S(add, FPU_ADD)
-SSE_HELPER_S(sub, FPU_SUB)
-SSE_HELPER_S(mul, FPU_MUL)
-SSE_HELPER_S(div, FPU_DIV)
-SSE_HELPER_S(min, FPU_MIN)
-SSE_HELPER_S(max, FPU_MAX)
-SSE_HELPER_S(sqrt, FPU_SQRT)
+SSE_HELPER_S(add, FPU_ADD, FAdd)
+SSE_HELPER_S(sub, FPU_SUB, FSub)
+SSE_HELPER_S(mul, FPU_MUL, FMul)
+SSE_HELPER_S(div, FPU_DIV, FDiv)
+SSE_HELPER_S(min, FPU_MIN, FMin)
+SSE_HELPER_S(max, FPU_MAX, FMax)
+SSE_HELPER_S_UNARY(sqrt, FPU_SQRT, FSqrt)
 
 
 /* float to float conversions */
 void helper_cvtps2pd(CPUX86State *env, Reg *d, Reg *s)
 {
     float32 s0, s1;
+    dfsan_label l0 = 0, l1 = 0;
+    uint32_t b0 = s->ZMM_L(0), b1 = s->ZMM_L(1);
+    bool has_sh = dfsan_shadow_exists();
+    if (has_sh) {
+        l0 = dfsan_read_label(&s->ZMM_S(0), 4);
+        l1 = dfsan_read_label(&s->ZMM_S(1), 4);
+    }
 
     s0 = s->ZMM_S(0);
     s1 = s->ZMM_S(1);
     d->ZMM_D(0) = float32_to_float64(s0, &env->sse_status);
     d->ZMM_D(1) = float32_to_float64(s1, &env->sse_status);
+    if (has_sh) {
+        uint64_t pc = sse_sym_pc(env);
+        dfsan_store_label(l0 ? dfsan_union(l0, 0, FPExt, 64, b0, 0, pc) : 0,
+                          &d->ZMM_D(0), 8, pc);
+        dfsan_store_label(l1 ? dfsan_union(l1, 0, FPExt, 64, b1, 0, pc) : 0,
+                          &d->ZMM_D(1), 8, pc);
+    }
 }
 
 void helper_cvtpd2ps(CPUX86State *env, Reg *d, Reg *s)
 {
+    dfsan_label l0 = 0, l1 = 0;
+    uint64_t b0 = s->ZMM_Q(0), b1 = s->ZMM_Q(1);
+    bool has_sh = dfsan_shadow_exists();
+    if (has_sh) {
+        l0 = dfsan_read_label(&s->ZMM_D(0), 8);
+        l1 = dfsan_read_label(&s->ZMM_D(1), 8);
+    }
     d->ZMM_S(0) = float64_to_float32(s->ZMM_D(0), &env->sse_status);
     d->ZMM_S(1) = float64_to_float32(s->ZMM_D(1), &env->sse_status);
     d->Q(1) = 0;
+    if (has_sh) {
+        uint64_t pc = sse_sym_pc(env);
+        dfsan_store_label(l0 ? dfsan_union(l0, 0, FPTrunc, 32, b0, 0, pc) : 0,
+                          &d->ZMM_S(0), 4, pc);
+        dfsan_store_label(l1 ? dfsan_union(l1, 0, FPTrunc, 32, b1, 0, pc) : 0,
+                          &d->ZMM_S(1), 4, pc);
+        dfsan_store_label(0, &d->Q(1), 8, pc);
+    }
 }
 
 void helper_cvtss2sd(CPUX86State *env, Reg *d, Reg *s)
 {
+    sse_sym_unary(env, &d->ZMM_D(0), 8, 64, &s->ZMM_S(0), 4, s->ZMM_L(0), FPExt, 0);
     d->ZMM_D(0) = float32_to_float64(s->ZMM_S(0), &env->sse_status);
 }
 
 void helper_cvtsd2ss(CPUX86State *env, Reg *d, Reg *s)
 {
+    sse_sym_unary(env, &d->ZMM_S(0), 4, 32, &s->ZMM_D(0), 8, s->ZMM_Q(0), FPTrunc, 0);
     d->ZMM_S(0) = float64_to_float32(s->ZMM_D(0), &env->sse_status);
 }
 
@@ -689,22 +932,26 @@ void helper_cvtpi2pd(CPUX86State *env, ZMMReg *d, MMXReg *s)
 
 void helper_cvtsi2ss(CPUX86State *env, ZMMReg *d, uint32_t val)
 {
+    sse_sym_unary(env, &d->ZMM_S(0), 4, 32, &env->xmm_t0.ZMM_L(0), 4, val, SIToFP, 32);
     d->ZMM_S(0) = int32_to_float32(val, &env->sse_status);
 }
 
 void helper_cvtsi2sd(CPUX86State *env, ZMMReg *d, uint32_t val)
 {
+    sse_sym_unary(env, &d->ZMM_D(0), 8, 64, &env->xmm_t0.ZMM_L(0), 4, val, SIToFP, 32);
     d->ZMM_D(0) = int32_to_float64(val, &env->sse_status);
 }
 
 #ifdef TARGET_X86_64
 void helper_cvtsq2ss(CPUX86State *env, ZMMReg *d, uint64_t val)
 {
+    sse_sym_unary(env, &d->ZMM_S(0), 4, 32, &env->xmm_t0.ZMM_Q(0), 8, val, SIToFP, 64);
     d->ZMM_S(0) = int64_to_float32(val, &env->sse_status);
 }
 
 void helper_cvtsq2sd(CPUX86State *env, ZMMReg *d, uint64_t val)
 {
+    sse_sym_unary(env, &d->ZMM_D(0), 8, 64, &env->xmm_t0.ZMM_Q(0), 8, val, SIToFP, 64);
     d->ZMM_D(0) = int64_to_float64(val, &env->sse_status);
 }
 #endif
@@ -739,23 +986,43 @@ void helper_cvtpd2pi(CPUX86State *env, MMXReg *d, ZMMReg *s)
 
 int32_t helper_cvtss2si(CPUX86State *env, ZMMReg *s)
 {
-    return float32_to_int32(s->ZMM_S(0), &env->sse_status);
+    float32 sv = s->ZMM_S(0);
+    int32_t res;
+    sse_sym_unary(env, &env->xmm_t0.ZMM_L(0), 4, 32, &s->ZMM_S(0), 4, s->ZMM_L(0), FPToSI, 32);
+    res = float32_to_int32(sv, &env->sse_status);
+    env->xmm_t0.ZMM_L(0) = (uint32_t)res;
+    return res;
 }
 
 int32_t helper_cvtsd2si(CPUX86State *env, ZMMReg *s)
 {
-    return float64_to_int32(s->ZMM_D(0), &env->sse_status);
+    float64 sv = s->ZMM_D(0);
+    int32_t res;
+    sse_sym_unary(env, &env->xmm_t0.ZMM_L(0), 4, 32, &s->ZMM_D(0), 8, s->ZMM_Q(0), FPToSI, 64);
+    res = float64_to_int32(sv, &env->sse_status);
+    env->xmm_t0.ZMM_L(0) = (uint32_t)res;
+    return res;
 }
 
 #ifdef TARGET_X86_64
 int64_t helper_cvtss2sq(CPUX86State *env, ZMMReg *s)
 {
-    return float32_to_int64(s->ZMM_S(0), &env->sse_status);
+    float32 sv = s->ZMM_S(0);
+    int64_t res;
+    sse_sym_unary(env, &env->xmm_t0.ZMM_Q(0), 8, 64, &s->ZMM_S(0), 4, s->ZMM_L(0), FPToSI, 32);
+    res = float32_to_int64(sv, &env->sse_status);
+    env->xmm_t0.ZMM_Q(0) = (uint64_t)res;
+    return res;
 }
 
 int64_t helper_cvtsd2sq(CPUX86State *env, ZMMReg *s)
 {
-    return float64_to_int64(s->ZMM_D(0), &env->sse_status);
+    float64 sv = s->ZMM_D(0);
+    int64_t res;
+    sse_sym_unary(env, &env->xmm_t0.ZMM_Q(0), 8, 64, &s->ZMM_D(0), 8, s->ZMM_Q(0), FPToSI, 64);
+    res = float64_to_int64(sv, &env->sse_status);
+    env->xmm_t0.ZMM_Q(0) = (uint64_t)res;
+    return res;
 }
 #endif
 
@@ -789,23 +1056,43 @@ void helper_cvttpd2pi(CPUX86State *env, MMXReg *d, ZMMReg *s)
 
 int32_t helper_cvttss2si(CPUX86State *env, ZMMReg *s)
 {
-    return float32_to_int32_round_to_zero(s->ZMM_S(0), &env->sse_status);
+    float32 sv = s->ZMM_S(0);
+    int32_t res;
+    sse_sym_unary(env, &env->xmm_t0.ZMM_L(0), 4, 32, &s->ZMM_S(0), 4, s->ZMM_L(0), FPToSITrunc, 32);
+    res = float32_to_int32_round_to_zero(sv, &env->sse_status);
+    env->xmm_t0.ZMM_L(0) = (uint32_t)res;
+    return res;
 }
 
 int32_t helper_cvttsd2si(CPUX86State *env, ZMMReg *s)
 {
-    return float64_to_int32_round_to_zero(s->ZMM_D(0), &env->sse_status);
+    float64 sv = s->ZMM_D(0);
+    int32_t res;
+    sse_sym_unary(env, &env->xmm_t0.ZMM_L(0), 4, 32, &s->ZMM_D(0), 8, s->ZMM_Q(0), FPToSITrunc, 64);
+    res = float64_to_int32_round_to_zero(sv, &env->sse_status);
+    env->xmm_t0.ZMM_L(0) = (uint32_t)res;
+    return res;
 }
 
 #ifdef TARGET_X86_64
 int64_t helper_cvttss2sq(CPUX86State *env, ZMMReg *s)
 {
-    return float32_to_int64_round_to_zero(s->ZMM_S(0), &env->sse_status);
+    float32 sv = s->ZMM_S(0);
+    int64_t res;
+    sse_sym_unary(env, &env->xmm_t0.ZMM_Q(0), 8, 64, &s->ZMM_S(0), 4, s->ZMM_L(0), FPToSITrunc, 32);
+    res = float32_to_int64_round_to_zero(sv, &env->sse_status);
+    env->xmm_t0.ZMM_Q(0) = (uint64_t)res;
+    return res;
 }
 
 int64_t helper_cvttsd2sq(CPUX86State *env, ZMMReg *s)
 {
-    return float64_to_int64_round_to_zero(s->ZMM_D(0), &env->sse_status);
+    float64 sv = s->ZMM_D(0);
+    int64_t res;
+    sse_sym_unary(env, &env->xmm_t0.ZMM_Q(0), 8, 64, &s->ZMM_D(0), 8, s->ZMM_Q(0), FPToSITrunc, 64);
+    res = float64_to_int64_round_to_zero(sv, &env->sse_status);
+    env->xmm_t0.ZMM_Q(0) = (uint64_t)res;
+    return res;
 }
 #endif
 
@@ -1004,6 +1291,7 @@ void helper_ucomiss(CPUX86State *env, Reg *d, Reg *s)
 
     s0 = d->ZMM_S(0);
     s1 = s->ZMM_S(0);
+    sse_sym_comi(env, &d->ZMM_S(0), d->ZMM_L(0), &s->ZMM_S(0), s->ZMM_L(0), 4, FComi32);
     ret = float32_compare_quiet(s0, s1, &env->sse_status);
     CC_SRC = comis_eflags[ret + 1];
 }
@@ -1015,6 +1303,7 @@ void helper_comiss(CPUX86State *env, Reg *d, Reg *s)
 
     s0 = d->ZMM_S(0);
     s1 = s->ZMM_S(0);
+    sse_sym_comi(env, &d->ZMM_S(0), d->ZMM_L(0), &s->ZMM_S(0), s->ZMM_L(0), 4, FComi32);
     ret = float32_compare(s0, s1, &env->sse_status);
     CC_SRC = comis_eflags[ret + 1];
 }
@@ -1026,6 +1315,7 @@ void helper_ucomisd(CPUX86State *env, Reg *d, Reg *s)
 
     d0 = d->ZMM_D(0);
     d1 = s->ZMM_D(0);
+    sse_sym_comi(env, &d->ZMM_D(0), d->ZMM_Q(0), &s->ZMM_D(0), s->ZMM_Q(0), 8, FComi64);
     ret = float64_compare_quiet(d0, d1, &env->sse_status);
     CC_SRC = comis_eflags[ret + 1];
 }
@@ -1037,6 +1327,7 @@ void helper_comisd(CPUX86State *env, Reg *d, Reg *s)
 
     d0 = d->ZMM_D(0);
     d1 = s->ZMM_D(0);
+    sse_sym_comi(env, &d->ZMM_D(0), d->ZMM_Q(0), &s->ZMM_D(0), s->ZMM_Q(0), 8, FComi64);
     ret = float64_compare(d0, d1, &env->sse_status);
     CC_SRC = comis_eflags[ret + 1];
 }

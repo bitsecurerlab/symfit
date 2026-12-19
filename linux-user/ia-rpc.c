@@ -398,6 +398,22 @@ static const char *ia_label_op_name(uint16_t op)
     case fmemcmp: return "fmemcmp";
     case fsize: return "fsize";
     case Ite: return "Ite";
+    case FAdd: return "FAdd";
+    case FSub: return "FSub";
+    case FMul: return "FMul";
+    case FDiv: return "FDiv";
+    case FSqrt: return "FSqrt";
+    case FMin: return "FMin";
+    case FMax: return "FMax";
+    case FPExt: return "FPExt";
+    case FPTrunc: return "FPTrunc";
+    case SIToFP: return "SIToFP";
+    case UIToFP: return "UIToFP";
+    case FPToSI: return "FPToSI";
+    case FPToSITrunc: return "FPToSITrunc";
+    case FPToUI: return "FPToUI";
+    case FComi32: return "FComi32";
+    case FComi64: return "FComi64";
     default: return "Unknown";
     }
 }

@@ -249,6 +249,12 @@ const char* get_op_name(u16 op, u64 pred) {
         case Concat:  return "Concat";
         case LoadAddr: return "LoadAddr";
         case Ite:     return "If-Then-Else";
+        case FSqrt:   return "FSqrt";
+        case FMin:    return "FMin";
+        case FMax:    return "FMax";
+        case FComi32: return "FComi32";
+        case FComi64: return "FComi64";
+        case FPToSITrunc: return "FPToSITrunc";
         //case Equal:   return "Equal"; // This opcode was eliminated from this branch
         case fmemcmp: return "memcmp_func";
         case Arg:     return "Function_Arg";
