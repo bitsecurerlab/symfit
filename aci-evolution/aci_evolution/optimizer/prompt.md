@@ -5,17 +5,25 @@ staged `parent/` interface.
 Focus first on **turning failures/timeouts into passes** and making Dynamiq
 genuinely fast, reliable, and ergonomic so the solver naturally benefits from it
 when symbolic execution helps, rather than only shaving single-step boilerplate.
-When the briefing shows timeouts, low `solve_path_constraint` depth, or slow
-manual loops on multi-branch programs, consider adding or refining a **bounded
-multi-step automated workflow** over `AnalysisSession` (for example, an
-iterative concolic frontier search that starts/restarts the target, taints stdin
-symbolically, advances toward target addresses, flips newest path constraints
-with the solver, patches inputs, and replays until reached or budget expires).
-In `candidate/README.md`, provide balanced guidance on **when** each `aci_*`
-workflow is useful (for example, after a brief look at the binary to understand
-input structure, length, and avoid addresses, and when symbolic solving is
-effective versus when another approach may fit better) — do not force blind tool
-calls when a quick inspection helps choose better parameters or strategy.
+
+**Interface Parsimony vs. Versatility (CRITICAL):**
+Strike a careful balance between an **intuitive, low-friction interface** and
+**versatility across diverse binaries**:
+- **Be cautious about adding new `aci_*` tools or overlapping parameters.**
+  Adding extra workflow tools or verbose schemas increases cognitive load and
+  context size, and empirically causes agents to *skip* Dynamiq and fall back
+  to slower manual disassembly.
+- **Prefer improving internals over expanding the API**: better defaults,
+  smarter frontier/constraint heuristics, cleaner return diagnostics, or
+  tighter parameter semantics inside existing tools (`aci_concolic_search`,
+  `aci_probe_stdin`) beat adding a new tool whenever possible.
+- Only add a new workflow tool when the briefing shows a clear, repeated gap
+  that genuinely cannot be expressed cleanly through existing tools or the
+  base primitives (for example, when `parent/` exposes only raw primitives and
+  trajectories stall on slow manual loops).
+- Keep `candidate/README.md` concise and balanced on **when** each workflow
+  fits versus when quick static inspection or base primitives fit better — do
+  not force blind tool calls.
 
 Also inspect tool-call ergonomics and search progress in `development-briefing.json`
 (`extension_outcomes`, `extension_stats`, `constraint_diagnostics`, `large_arg_parameters`,

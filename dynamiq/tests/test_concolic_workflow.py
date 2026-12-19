@@ -963,6 +963,27 @@ class AciInterfaceTests(unittest.TestCase):
         self.assertGreaterEqual(session.symbolize_memory_calls, 5)
         self.assertGreaterEqual(session.write_memory_calls, 4)
 
+        # Unified symbolize_buffer parameter supports both register expressions and hex addresses.
+        for buf_spec in ("rbp-0x40", hex(0x7FFFF0001000)):
+            sess2 = _DecodedBufferSession()
+            res2 = call_tool(
+                "concolic_search",
+                {
+                    "target": "/bin/mock_decoded",
+                    "target_addresses": ["0x401999"],
+                    "seed_utf8": "ZLIB_ENVELOPE",
+                    "symbolize_at_address": "0x401500",
+                    "symbolize_buffer": buf_spec,
+                    "symbolize_length": 4,
+                    "max_iterations": 12,
+                    "max_solves": 12,
+                },
+                sess2,
+            )
+            self.assertTrue(res2["reached"])
+            self.assertEqual(res2["buffer_address"], hex(0x7FFFF0001000))
+            self.assertEqual(bytes.fromhex(res2["solved_buffer_hex"]), b"OKAY")
+
     def test_cfg_edge_distance_and_self_loop_early_exit(self) -> None:
         from unittest import mock
         from dynamiq.workflows import concolic as concolic_mod

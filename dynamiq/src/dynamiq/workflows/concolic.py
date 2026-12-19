@@ -114,83 +114,62 @@ def workflow_tool_specs() -> list[dict[str, Any]]:
         {
             "name": "concolic_search",
             "description": (
-                "Run a bounded iterative concolic frontier search over AnalysisSession to find "
-                "bytes that reach any target address. By default it taints stdin symbolically, "
-                "uses static CFG edge-distance guidance on multi-function binaries (cfg_guidance), "
-                "flips path constraints with the SMT solver, and replays until reached or budget "
-                "expires. For checksummed, compressed, or decoded inputs (CRC32, zlib, Base64, "
-                "etc.), pass a valid concrete envelope in seed_hex/seed_utf8 and set "
-                "symbolize_at_address + symbolize_buffer_register (or symbolize_buffer_address) "
-                "+ symbolize_length: it runs concretely past the decoder, symbolizes and mutates "
-                "the decoded guest memory buffer mid-execution, and returns solved_buffer_hex so "
-                "you can re-encode/re-checksum it into the final stdin witness."
+                "Bounded concolic search to reach any address in target_addresses. "
+                "Taints stdin symbolically by default, steers multi-function binaries via static "
+                "CFG edge distances (cfg_guidance), and flips path constraints with SymFit's SMT "
+                "solver. For checksummed, compressed, or decoded inputs (CRC32, zlib, Base64), "
+                "pass a valid concrete envelope in seed_hex/seed_utf8 and set "
+                "symbolize_at_address + symbolize_buffer + symbolize_length to symbolize the "
+                "decoded guest memory buffer mid-execution and return solved_buffer_hex."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Path to the target executable to analyze.",
+                        "description": "Path to the target executable.",
                     },
                     "target_addresses": {
                         "type": "array",
                         "items": {"type": "string"},
                         "minItems": 1,
-                        "description": "Hex addresses representing success/goal locations to reach.",
+                        "description": "Goal hex addresses to reach.",
                     },
                     "avoid_addresses": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": (
-                            "Optional hex addresses where execution should stop early and flip "
-                            "constraints (e.g., failure/exit blocks)."
-                        ),
+                        "description": "Failure/exit hex addresses to stop early and flip from.",
                     },
                     "args": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Optional argv arguments for the target.",
+                        "description": "Optional target argv.",
                     },
                     "cwd": {
                         "type": "string",
-                        "description": "Optional working directory for the target.",
+                        "description": "Optional working directory.",
                     },
                     "seed_hex": {
                         "type": "string",
-                        "description": (
-                            "Optional short hex seed prefix. Prefer input_length + fill_byte "
-                            "(or use_last_best) instead of writing long hex buffers. If "
-                            "input_length is also set and larger, right-pads with fill_byte."
-                        ),
+                        "description": "Optional hex seed prefix (right-padded to input_length with fill_byte).",
                     },
                     "seed_utf8": {
                         "type": "string",
-                        "description": (
-                            "Optional initial stdin string (UTF-8 encoded). Right-padded with "
-                            "fill_byte if input_length is larger."
-                        ),
+                        "description": "Optional UTF-8 seed prefix (right-padded to input_length with fill_byte).",
                     },
                     "input_length": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": _MAX_INPUT_LENGTH,
                         "default": _DEFAULT_INPUT_LENGTH,
-                        "description": (
-                            "Exact byte length of the stdin buffer. When no seed is given, "
-                            "generates input_length bytes filled with fill_byte (default 0x00). "
-                            "When combined with seed_hex/seed_utf8/use_last_best, pads or "
-                            "truncates to this exact length."
-                        ),
+                        "description": "Exact stdin byte length (default filled/padded with fill_byte).",
                     },
                     "fill_byte": {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 255,
                         "default": _DEFAULT_FILL_BYTE,
-                        "description": (
-                            "Byte value (0-255, default 0 for binary zero) used to fill or "
-                            "right-pad the seed buffer."
-                        ),
+                        "description": "Fill/pad byte 0-255 (default 0).",
                     },
                     "seed_patches": {
                         "type": "array",
@@ -203,126 +182,87 @@ def workflow_tool_specs() -> list[dict[str, Any]]:
                             "required": ["offset", "value"],
                             "additionalProperties": False,
                         },
-                        "description": (
-                            "Optional sparse byte overrides applied to the seed buffer at "
-                            "specific offsets without writing a full hex buffer."
-                        ),
+                        "description": "Sparse {offset, value} overrides applied to the seed buffer.",
                     },
                     "use_last_best": {
                         "type": "boolean",
                         "default": False,
-                        "description": (
-                            "If true, resume from the previous concolic_search best/matched "
-                            "input for this session and target without resending seed_hex."
-                        ),
+                        "description": "Resume from this session's previous best/matched input.",
                     },
                     "append_newline": {
                         "type": "boolean",
                         "default": False,
-                        "description": (
-                            "If true, terminate the seed buffer with a newline byte (0x0a) "
-                            "for line-buffered text readers."
-                        ),
+                        "description": "End seed buffer with 0x0a for line-buffered readers.",
                     },
                     "max_iterations": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": _MAX_ITERATIONS_CAP,
                         "default": _DEFAULT_MAX_ITERATIONS,
-                        "description": "Maximum number of target execution replays.",
+                        "description": "Max replay iterations.",
                     },
                     "max_solves": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": _MAX_SOLVES_CAP,
                         "default": _DEFAULT_MAX_SOLVES,
-                        "description": "Maximum total solve_path_constraint calls.",
+                        "description": "Max SMT solve calls.",
                     },
                     "max_flips_per_run": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": _MAX_FLIPS_PER_RUN_CAP,
                         "default": _DEFAULT_MAX_FLIPS_PER_RUN,
-                        "description": "Maximum new candidate inputs to derive per replay.",
+                        "description": "Max new candidates derived per replay.",
                     },
                     "constraint_limit": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": _MAX_CONSTRAINT_LIMIT,
                         "default": _DEFAULT_CONSTRAINT_LIMIT,
-                        "description": "Maximum newest path constraints to inspect per replay.",
+                        "description": "Max newest path constraints inspected per replay.",
                     },
                     "step_timeout": {
                         "type": "number",
                         "minimum": 0.5,
                         "maximum": _MAX_STEP_TIMEOUT,
                         "default": _DEFAULT_STEP_TIMEOUT,
-                        "description": "Per-replay break_at_addresses timeout in seconds.",
+                        "description": "Per-replay timeout in seconds.",
                     },
                     "time_budget_s": {
                         "type": "number",
                         "minimum": 1.0,
                         "maximum": _MAX_TIME_BUDGET_S,
                         "default": _DEFAULT_TIME_BUDGET_S,
-                        "description": "Total wall-clock budget in seconds for the search.",
+                        "description": "Total wall-clock budget in seconds.",
                     },
                     "cfg_guidance": {
                         "type": "boolean",
                         "default": True,
-                        "description": (
-                            "If true (default), compute lightweight static call-graph/CFG "
-                            "reverse-BFS distances from target_addresses (and waypoint_addresses) "
-                            "via objdump to steer large multi-function searches toward targets."
-                        ),
+                        "description": "Use static CFG edge-distance guidance toward targets/waypoints.",
                     },
                     "waypoint_addresses": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": (
-                            "Optional intermediate hex addresses on the way to target_addresses "
-                            "used as additional CFG guidance anchors."
-                        ),
+                        "description": "Optional intermediate hex anchors for CFG guidance.",
                     },
                     "symbolize_at_address": {
                         "type": "string",
-                        "description": (
-                            "Optional hex PC for mid-execution buffer symbolization (e.g., right "
-                            "after base64/zlib decode or checksum verification). When set, stdin "
-                            "is fed concretely (symbolic=false) until this address, then the "
-                            "intermediate guest memory buffer is written and symbolized instead "
-                            "of stdin."
-                        ),
+                        "description": "Post-decode hex PC: run stdin concretely to here, then symbolize guest memory.",
                     },
-                    "symbolize_buffer_address": {
+                    "symbolize_buffer": {
                         "type": "string",
-                        "description": (
-                            "Fixed hex address of the intermediate buffer to symbolize at "
-                            "symbolize_at_address (mutually exclusive with symbolize_buffer_register)."
-                        ),
-                    },
-                    "symbolize_buffer_register": {
-                        "type": "string",
-                        "description": (
-                            "Register expression holding the intermediate buffer address at "
-                            "symbolize_at_address (e.g. 'rdi', 'rsi', 'rax', 'rbp-0x40', 'rsp+0x20')."
-                        ),
+                        "description": "Buffer location at symbolize_at_address: hex address ('0x407100') or register expr ('rdi', 'rbp-0x40').",
                     },
                     "symbolize_length": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": _MAX_INPUT_LENGTH,
-                        "description": (
-                            "Byte length of the intermediate memory buffer to symbolize when "
-                            "symbolize_at_address is set."
-                        ),
+                        "description": "Byte length of the buffer to symbolize at symbolize_at_address.",
                     },
                     "buffer_seed_hex": {
                         "type": "string",
-                        "description": (
-                            "Optional initial hex override for the intermediate buffer on "
-                            "iteration 1 (if omitted, reads the live decoded buffer contents "
-                            "from guest memory at symbolize_at_address)."
-                        ),
+                        "description": "Optional initial hex override for the symbolized buffer (default: live guest bytes).",
                     },
                 },
                 "required": ["target", "target_addresses"],
@@ -332,17 +272,16 @@ def workflow_tool_specs() -> list[dict[str, Any]]:
         {
             "name": "probe_stdin",
             "description": (
-                "Execute a single bounded symbolic (or concrete) probe run: start/restart the "
-                "target, write stdin, continue to breakpoints (or exit/timeout), and return the "
-                "matched address, session state, newest path constraints, and optional registers "
-                "or disassembly in one tool call."
+                "Single-run concrete or symbolic probe: run target with stdin until any address "
+                "in addresses (or exit/timeout), returning matched_address, state, newest path "
+                "constraints, and optional registers or disassembly."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Path to the target executable to analyze.",
+                        "description": "Path to the target executable.",
                     },
                     "addresses": {
                         "type": "array",
@@ -353,42 +292,33 @@ def workflow_tool_specs() -> list[dict[str, Any]]:
                     "args": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Optional argv arguments for the target.",
+                        "description": "Optional target argv.",
                     },
                     "cwd": {
                         "type": "string",
-                        "description": "Optional working directory for the target.",
+                        "description": "Optional working directory.",
                     },
                     "seed_hex": {
                         "type": "string",
-                        "description": (
-                            "Optional short hex seed prefix. Prefer input_length + fill_byte "
-                            "(or use_last_best) instead of writing long hex buffers."
-                        ),
+                        "description": "Optional hex seed prefix.",
                     },
                     "seed_utf8": {
                         "type": "string",
-                        "description": (
-                            "Optional stdin string (UTF-8 encoded). Right-padded with fill_byte "
-                            "if input_length is larger."
-                        ),
+                        "description": "Optional UTF-8 seed prefix.",
                     },
                     "input_length": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": _MAX_INPUT_LENGTH,
                         "default": _DEFAULT_INPUT_LENGTH,
-                        "description": (
-                            "Exact byte length of the stdin buffer (filled/padded with "
-                            "fill_byte, default 0x00)."
-                        ),
+                        "description": "Exact stdin byte length (filled/padded with fill_byte).",
                     },
                     "fill_byte": {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 255,
                         "default": _DEFAULT_FILL_BYTE,
-                        "description": "Byte value (0-255, default 0) used to fill or pad stdin.",
+                        "description": "Fill/pad byte 0-255 (default 0).",
                     },
                     "seed_patches": {
                         "type": "array",
@@ -401,62 +331,53 @@ def workflow_tool_specs() -> list[dict[str, Any]]:
                             "required": ["offset", "value"],
                             "additionalProperties": False,
                         },
-                        "description": "Optional sparse byte overrides applied to the seed buffer.",
+                        "description": "Sparse {offset, value} overrides applied to stdin.",
                     },
                     "use_last_best": {
                         "type": "boolean",
                         "default": False,
-                        "description": (
-                            "If true, probe the previous concolic_search best/matched input "
-                            "for this session and target without resending seed_hex."
-                        ),
+                        "description": "Probe this session's previous best/matched input.",
                     },
                     "append_newline": {
                         "type": "boolean",
                         "default": False,
-                        "description": "If true, terminate the seed buffer with a newline (0x0a).",
+                        "description": "End stdin with 0x0a.",
                     },
                     "symbolic": {
                         "type": "boolean",
                         "default": True,
-                        "description": "Whether to taint stdin bytes symbolically for SymFit.",
+                        "description": "Taint stdin symbolically (set false for fast concrete verification).",
                     },
                     "close_stdin": {
                         "type": "boolean",
                         "default": True,
-                        "description": (
-                            "If true (default), close the target's stdin pipe after writing the "
-                            "seed buffer so programs reading until EOF do not block until timeout."
-                        ),
+                        "description": "Close stdin after writing so EOF readers do not block.",
                     },
                     "timeout": {
                         "type": "number",
                         "minimum": 0.5,
                         "maximum": _MAX_STEP_TIMEOUT,
                         "default": _DEFAULT_STEP_TIMEOUT,
-                        "description": "break_at_addresses timeout in seconds.",
+                        "description": "Break timeout in seconds.",
                     },
                     "constraint_limit": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": _MAX_CONSTRAINT_LIMIT,
                         "default": _DEFAULT_CONSTRAINT_LIMIT,
-                        "description": "Maximum newest path constraints to return.",
+                        "description": "Max newest path constraints to return.",
                     },
                     "include_registers": {
                         "type": "boolean",
                         "default": False,
-                        "description": "If true, include current register values.",
+                        "description": "Include register values at stop.",
                     },
                     "disassemble_count": {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": 64,
                         "default": 0,
-                        "description": (
-                            "If > 0, disassemble this many instructions at matched_address or "
-                            "the current program counter."
-                        ),
+                        "description": "Disassemble N instructions at stop PC if > 0.",
                     },
                 },
                 "required": ["target", "addresses"],
@@ -1326,15 +1247,22 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
     if raw_sym_at is not None and str(raw_sym_at).strip():
         _, symbolize_at_addr = _normalize_address(raw_sym_at)
         buffer_mode = True
+        raw_buf_unified = arguments.get("symbolize_buffer")
         raw_buf_addr = arguments.get("symbolize_buffer_address")
         raw_buf_reg = arguments.get("symbolize_buffer_register")
-        if raw_buf_addr is not None and str(raw_buf_addr).strip():
+        if raw_buf_unified is not None and str(raw_buf_unified).strip():
+            spec_str = str(raw_buf_unified).strip()
+            try:
+                sym_buf_literal_addr, _ = _normalize_address(spec_str)
+            except ValueError:
+                sym_buf_reg_expr = spec_str
+        elif raw_buf_addr is not None and str(raw_buf_addr).strip():
             sym_buf_literal_addr, _ = _normalize_address(raw_buf_addr)
         elif raw_buf_reg is not None and str(raw_buf_reg).strip():
             sym_buf_reg_expr = str(raw_buf_reg).strip()
         else:
             raise ValueError(
-                "symbolize_buffer_address or symbolize_buffer_register is required when symbolize_at_address is set"
+                "symbolize_buffer (hex address or register expression) is required when symbolize_at_address is set"
             )
         raw_sym_len = arguments.get("symbolize_length")
         if raw_sym_len is None:

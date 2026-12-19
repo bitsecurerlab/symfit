@@ -26,8 +26,9 @@ while exposing the promoted bounded workflow tools (`aci_concolic_search` and
    decompression (`zlib` `uncompress`/`inflate`), Base64/hex decoding, or decryption
    before reaching the core logic, do not try to invert the decoder through stdin
    taint. Instead, feed a valid concrete envelope in `seed_hex`/`seed_utf8`, set
-   `symbolize_at_address` to the post-decode PC, and pass `symbolize_buffer_address`
-   (or `symbolize_buffer_register`, e.g. `"rdi"`, `"rbp-0x40"`) + `symbolize_length`.
+   `symbolize_at_address` to the post-decode PC, and pass `symbolize_buffer`
+   (either a fixed hex address like `"0x407100"` or a register expression like
+   `"rdi"` / `"rbp-0x40"`) + `symbolize_length`.
    `aci_concolic_search` runs concretely to `symbolize_at_address`, mutates and
    symbolizes the intermediate guest buffer, solves the inner logic, and returns
    `solved_buffer_hex` so you can re-encode or re-checksum it into the final witness.
