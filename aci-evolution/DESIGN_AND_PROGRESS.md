@@ -68,7 +68,7 @@ Live agent runs exposed real bugs in SymFit and Dynamiq that we tracked down and
 
 ### 5. Promoted into Dynamiq & 12/12 Real-World Zero-Seed Milestone
 - Archived verified evolved bundles in `aci-evolution/interface/evolved-gen4/` and `aci-evolution/interface/evolved-gen5/`.
-- Promoted Generation 5's `concolic_search` and `probe_stdin` directly into Dynamiq's core MCP server (`dynamiq/src/dynamiq/workflows/concolic.py` and `mcp_server.py`, with `DYNAMIQ_MCP_PRIMITIVES_ONLY=1` opt-out for pure-primitive experiments) and updated `SKILL.md` and `LLM_PLAYBOOK.md` with balanced workflow guidance.
+- Promoted Generation 5's `concolic_search` and `probe_stdin` directly into Dynamiq's core MCP server (`dynamiq/src/dynamiq/workflows/concolic.py` and `mcp_server.py`, with `DYNAMIQ_MCP_PRIMITIVES_ONLY=1` opt-out for pure-primitive experiments) and consolidated agent guidance into `dynamiq/skills/dynamiq-mcp/SKILL.md`.
 - Combined **SymFit's Z3 small-model refinement** with a **dual-queue Exploit + Shallow-Explore scheduler** (interleaving shallow deferred continuations, lifting shorter branches that discover genuinely new CFG edges, prioritizing unseen opposite branch outcomes, and soft-deprioritizing never-SAT PCs).
   - **Result**: Deterministic zero-seed blind solving across all **12 real-world `-O2` stripped binaries** jumped from **6/12 (Gen 4) → 8/12 (Gen 5) → 12/12 (100%!)** using default budgets — solving all **6/6 GNU Coreutils v9.5** units (`0.60s–5.21s`), all **4/4 155–252-function Amazon AWS C** harnesses (`0.62s–13.4s`, turning `aws_array_list_copy` from a 302s timeout into a fast blind solve), and both **2/2 6,100-instruction `eca-rers2012/Problem02`** state machines (`12.2s` and `14.1s`)!
 
@@ -98,9 +98,20 @@ Live agent runs exposed real bugs in SymFit and Dynamiq that we tracked down and
   5. `h4_0005`: Real IEEE-754 `double` `float-benchs/cast_float_ptr` (direct SSE2 FPA solve in **0.43s**, GDB-verified).
   6. `h4_0006`: Stripped 928-function `fuzzle/30x30` call-graph maze (direct CFG-guided solve in **7.76s**, GDB-verified).
 
+### 8. SSE2 String-Op Taint, Pipe-Deadlock Fix, Hard Suite v4 Paired A/B & Autonomous Evolution
+- **SSE2 packed string-op taint & linear `Ctz` (`472222fd28`)**: Instrumented `pcmpeqb`/`w`/`l`, `pcmpgtb`/`w`/`l`, `pminub`/`pmaxub`, `pmovmskb`, `punpck*`, `pshufd`, and `pshufb` in SymFit and added a dedicated linear `Ctz` (`bsf`/`tzcnt`) opcode in Symsan's Z3 solver. Live glibc SSE2 `strlen`/`memcmp` solves in **0.61s**, exact symbolic taint propagates through glibc `strchr`, and full Dynamiq tests reached **301 passed, 0 failed**.
+- **System-wide stderr/stdout pipe deadlock fix (`a1a4297ebf`)**: Live `h4_0006` (`input_length=910`) trajectories uncovered a real SymFit + Dynamiq deadlock: unconditional `[DIAG-LOAD-L2-ZERO]` debug spam in Symsan filled the un-drained 64 KB `stderr` pipe at 706 symbolic bytes, blocking the guest CPU thread in `write(2)` while holding `SolverLock` and stalling every subsequent RPC for 30s (`95.4s` total). Gating Symsan diagnostics behind `SYMSAN_DIAG` and adding a bounded background `select()` drainer thread to `QemuUserProcessRunner` eliminated the deadlock—turning `h4_0006` (`input_length=910–1024`) from a 95s hang into a **13.2s** live solve (**38 iterations, 37/37 SAT, 0 errors**).
+- **Hard Suite v4 Live Paired A/B (`baseline` vs. `dynamiq-v3`, neutral prompts, `gemini-4-neon-medium`)**:
+  - `dynamiq-v3` achieved **6/6 GDB-verified witnesses** (`5/6` voluntary Dynamiq adoption, **0 MCP errors** across 17 calls) and beat `baseline` on every task where both completed cleanly (`-9%` to `-39%` wall time, `-4%` to `-53%` tokens—including **127.6s / 68.7k tokens** vs. **207.5s / 146.0k tokens** on `zlib`+AWS `h4_0002`, **3 vs. 19 MCP calls** on OpenBSD `h4_0004`, and turning Base64+BusyBox `h4_0003` from a timeout failure into a GDB pass).
+  - On stripped 928-function `h4_0006` post-fix, the agent voluntarily invoked `aci_concolic_search(input_length=1024, cfg_guidance=true)` and solved the full task in **99.98s** (`13.24s` inside `concolic_search`) vs. **207.84s** when falling back to static disassembly (**2.08× faster**).
+  - In targeted tests on `h4_0002` (`zlib` DEFLATE + 155-fn AWS), the agent also voluntarily used `symbolize_at_address` + `symbolize_buffer_address` to bypass `uncompress()` and solve the inner logic in **1.69s**.
+- **Autonomous ACI Evolution on Hard Suite v4 (Generation 1, incumbent = `dynamiq-v3`)**:
+  - Starting from `dynamiq-v3` with disjoint splits (`evolution`: `h4_0002`/`h4_0003`; `development_validation`: `h4_0001`/`h4_0006`; `final_holdout`: `h4_0004`/`h4_0005`), the optimizer proposed adding a third workflow (`aci_staged_concolic_search`), declarative seed builders (`seed_struct`/`seed_lines`), and `probe_lengths` sweeps (42 tools total).
+  - On paired unseen validation (`h4_0001`, `h4_0006`), the leaner `dynamiq-v3` incumbent decisively outperformed the heavier candidate (**2/2 PASS in 159.8s, 2 MCP calls, 0 errors** vs. **2/2 PASS in 267.4s, 0 MCP calls**—the bloated tool surface caused the agent to skip Dynamiq on `h4_0006` and run **+67% slower**). The preregistered acceptance gate cleanly rejected the regression and preserved `dynamiq-v3`.
+
 ---
 
 ## What's Next
 
-1. **Live paired agent evaluation on Real-World Hard Suite v4** (`baseline` vs. `dynamiq-v3`, neutral prompts) to measure how often agents voluntarily adopt mid-execution buffer symbolization (`symbolize_at_address`), CFG guidance, and SSE2 FP solving on real checksum/decoded-input binaries.
-2. **Even harder nonlinear FP & cryptographic/multi-stage targets** (e.g., hybrid numerical-root-finding + symbolic refinement for high-degree rational FP formulas like `newton_1_4`, and multi-layer network packet/protocol parsers).
+1. **Even harder nonlinear FP & multi-layer protocol targets** (e.g., hybrid numerical-root-finding + symbolic refinement for high-degree rational FP formulas like `newton_1_4`, and multi-layer network packet/protocol parsers).
+2. **Targeted, schema-minimal refinements** informed by the v4 evolution run (keeping the 2-tool workflow surface lean while exploring optional compact diagnostics or lightweight mid-execution buffer helpers without bloating the MCP tool schema).
