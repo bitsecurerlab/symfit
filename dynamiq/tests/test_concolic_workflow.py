@@ -205,7 +205,7 @@ class AciInterfaceTests(unittest.TestCase):
     def test_mcp_tools_schema(self) -> None:
         tools = mcp_tools()
         names = [t["name"] for t in tools]
-        self.assertEqual(names, ["concolic_search", "probe_stdin"])
+        self.assertEqual(names, ["concolic_search", "probe_target"])
         for tool in tools:
             self.assertIn("inputSchema", tool)
 
@@ -296,7 +296,7 @@ class AciInterfaceTests(unittest.TestCase):
         self.assertEqual(found[2:4], expected)
         self.assertGreaterEqual(res["stats"]["timeouts"], 1)
 
-    def test_probe_stdin_and_use_last_best(self) -> None:
+    def test_probe_target_and_use_last_best(self) -> None:
         expected = b"OK"
         session = _MockSequentialSession(expected, pre_guards=0)
         search_res = call_tool(
@@ -311,7 +311,7 @@ class AciInterfaceTests(unittest.TestCase):
         )
         self.assertTrue(search_res["reached"])
         probe_res = call_tool(
-            "probe_stdin",
+            "probe_target",
             {
                 "target": "/bin/mock_probe",
                 "addresses": ["0x401999", "0x401eee"],
@@ -366,7 +366,7 @@ class AciInterfaceTests(unittest.TestCase):
         expected = b"ABCD"
         session = _PollutedSession(expected, pre_guards=0)
         probe_res = call_tool(
-            "probe_stdin",
+            "probe_target",
             {
                 "target": "/bin/mock_polluted",
                 "addresses": ["0x401999", "0x401eee"],
@@ -779,7 +779,7 @@ class AciInterfaceTests(unittest.TestCase):
 
         session = _CloseAndErrorSession()
         probe_default = call_tool(
-            "probe_stdin",
+            "probe_target",
             {"target": "/bin/mock_eof", "addresses": ["0x401999"], "input_length": 4},
             session,
         )
@@ -787,7 +787,7 @@ class AciInterfaceTests(unittest.TestCase):
         self.assertEqual(session.close_stdin_calls, 1)
 
         call_tool(
-            "probe_stdin",
+            "probe_target",
             {"target": "/bin/mock_eof", "addresses": ["0x401999"], "input_length": 4, "close_stdin": False},
             session,
         )
@@ -1060,15 +1060,15 @@ class AciInterfaceTests(unittest.TestCase):
         self.assertNotIn("avoid_addresses", norm)
 
         # Omitted on success.
-        self.assertIsNone(_compute_workflow_hint("probe_stdin", {"matched": True, "app_constraint_count": 3}))
+        self.assertIsNone(_compute_workflow_hint("probe_target", {"matched": True, "app_constraint_count": 3}))
         self.assertIsNone(_compute_workflow_hint("concolic_search", {"reached": True, "stats": {"solves": 1}}))
 
         # Neutral diagnostic hints on misses.
-        h_probe_pos = _compute_workflow_hint("probe_stdin", {"matched": False, "app_constraint_count": 5}, symbolic=True)
+        h_probe_pos = _compute_workflow_hint("probe_target", {"matched": False, "app_constraint_count": 5}, symbolic=True)
         self.assertIn("concolic_search", h_probe_pos or "")
-        h_probe_zero = _compute_workflow_hint("probe_stdin", {"matched": False, "app_constraint_count": 0}, symbolic=True)
+        h_probe_zero = _compute_workflow_hint("probe_target", {"matched": False, "app_constraint_count": 0}, symbolic=True)
         self.assertIn("symbolize_at_address", h_probe_zero or "")
-        self.assertIsNone(_compute_workflow_hint("probe_stdin", {"matched": False, "app_constraint_count": 0}, symbolic=False))
+        self.assertIsNone(_compute_workflow_hint("probe_target", {"matched": False, "app_constraint_count": 0}, symbolic=False))
 
         h_budget = _compute_workflow_hint(
             "concolic_search",
@@ -1138,10 +1138,10 @@ class AciInterfaceTests(unittest.TestCase):
             def recent_path_constraints(self, *, limit: int = 24) -> dict:
                 return {"ok": True, "result": {"constraints": []}}
 
-        # 1) probe_stdin with args and no explicit stdin seed skips write_stdin.
+        # 1) probe_target with args and no explicit stdin seed skips write_stdin.
         s1 = _RecordingSession()
         p1 = call_tool(
-            "probe_stdin",
+            "probe_target",
             {"target": "/bin/cli", "args": ["AAAA"], "addresses": ["0x401100"]},
             s1,
         )
@@ -1150,10 +1150,10 @@ class AciInterfaceTests(unittest.TestCase):
         self.assertEqual(p1["input_length"], 0)
         self.assertEqual(s1.close_stdin_calls, 1)
 
-        # 2) probe_stdin with explicit input_length=0 also skips write_stdin.
+        # 2) probe_target with explicit input_length=0 also skips write_stdin.
         s2 = _RecordingSession()
         p2 = call_tool(
-            "probe_stdin",
+            "probe_target",
             {"target": "/bin/cli", "addresses": ["0x401100"], "input_length": 0},
             s2,
         )

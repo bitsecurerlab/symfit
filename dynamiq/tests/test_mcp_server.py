@@ -6,7 +6,13 @@ import json
 import signal
 
 from dynamiq.errors import InvalidStateError, SessionTimeoutError
-from dynamiq.mcp_server import InteractiveAnalysisMcpServer, _arm_parent_death_signal, _install_shutdown_hooks
+from dynamiq.mcp_server import (
+    InteractiveAnalysisMcpServer,
+    MCP_PROFILES,
+    MCP_TOOL_CATEGORIES,
+    _arm_parent_death_signal,
+    _install_shutdown_hooks,
+)
 
 
 class FakeSession:
@@ -293,8 +299,8 @@ class FakeSession:
             "result": {"trace": [{"index": 0, "event_id": "e-1", "type": "branch"}], "limit": limit, "since_start": since_start},
         }
 
-def _server() -> InteractiveAnalysisMcpServer:
-    return InteractiveAnalysisMcpServer(session_factory=FakeSession)
+def _server(*, profile: str = "full") -> InteractiveAnalysisMcpServer:
+    return InteractiveAnalysisMcpServer(session_factory=FakeSession, profile=profile)
 
 
 def test_mcp_initialize() -> None:
@@ -570,7 +576,7 @@ def test_mcp_tool_call_start_rejects_invalid_args_type() -> None:
 
 def test_mcp_tool_call_start_defaults_launch_true() -> None:
     fake = FakeSession()
-    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake)
+    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake, profile="full")
     response = server.handle_request(
         {
             "jsonrpc": "2.0",
@@ -589,7 +595,7 @@ def test_mcp_tool_call_start_defaults_launch_true() -> None:
 
 def test_mcp_tool_call_start_accepts_qemu_launch_config() -> None:
     fake = FakeSession()
-    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake)
+    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake, profile="full")
     response = server.handle_request(
         {
             "jsonrpc": "2.0",
@@ -630,7 +636,7 @@ def test_mcp_tool_call_start_accepts_qemu_launch_config() -> None:
 
 def test_mcp_tool_call_start_system_accepts_vm_launch_config() -> None:
     fake = FakeSession()
-    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake)
+    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake, profile="full")
     response = server.handle_request(
         {
             "jsonrpc": "2.0",
@@ -667,7 +673,7 @@ def test_mcp_tool_call_start_system_accepts_vm_launch_config() -> None:
 
 def test_mcp_tool_call_start_uses_server_locked_qemu_path(monkeypatch) -> None:  # noqa: ANN001
     fake = FakeSession()
-    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake)
+    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake, profile="full")
     monkeypatch.setenv("DYNAMIQ_MCP_QEMU_USER_PATH", "/opt/symfit/symfit-x86_64")
 
     response = server.handle_request(
@@ -692,7 +698,7 @@ def test_mcp_tool_call_start_uses_server_locked_qemu_path(monkeypatch) -> None: 
 
 def test_mcp_tool_call_start_auto_restarts_existing_session() -> None:
     fake = FakeSession()
-    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake)
+    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake, profile="full")
     first = server.handle_request(
         {
             "jsonrpc": "2.0",
@@ -738,7 +744,7 @@ def test_mcp_tool_call_bt() -> None:
 
 def test_mcp_server_shutdown_closes_active_session() -> None:
     fake = FakeSession()
-    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake)
+    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake, profile="full")
     server.handle_request(
         {
             "jsonrpc": "2.0",
@@ -772,7 +778,7 @@ def test_arm_parent_death_signal_uses_prctl_on_linux(monkeypatch) -> None:
 
 
 def test_install_shutdown_hooks_registers_atexit_and_signal_handlers(monkeypatch) -> None:
-    server = InteractiveAnalysisMcpServer(session_factory=FakeSession)
+    server = InteractiveAnalysisMcpServer(session_factory=FakeSession, profile="full")
     registered = {"atexit": None, "signals": []}
 
     monkeypatch.setattr(atexit, "register", lambda fn: registered.__setitem__("atexit", fn))
@@ -815,7 +821,7 @@ def test_mcp_tool_call_send_bytes() -> None:
 
 def test_mcp_tool_call_send_bytes_symbolic() -> None:
     fake = FakeSession()
-    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake)
+    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake, profile="full")
     response = server.handle_request(
         {
             "jsonrpc": "2.0",
@@ -831,7 +837,7 @@ def test_mcp_tool_call_send_bytes_symbolic() -> None:
 
 def test_mcp_tool_call_send_line_appends_newline() -> None:
     fake = FakeSession()
-    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake)
+    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake, profile="full")
     response = server.handle_request(
         {
             "jsonrpc": "2.0",
@@ -847,7 +853,7 @@ def test_mcp_tool_call_send_line_appends_newline() -> None:
 
 def test_mcp_tool_call_send_line_without_line_sends_newline_only() -> None:
     fake = FakeSession()
-    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake)
+    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake, profile="full")
     response = server.handle_request(
         {
             "jsonrpc": "2.0",
@@ -863,7 +869,7 @@ def test_mcp_tool_call_send_line_without_line_sends_newline_only() -> None:
 
 def test_mcp_tool_call_send_file(tmp_path) -> None:  # noqa: ANN001
     fake = FakeSession()
-    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake)
+    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake, profile="full")
     payload = tmp_path / "payload.bin"
     payload.write_bytes(b"A\n\x80\xffB")
 
@@ -886,7 +892,7 @@ def test_mcp_tool_call_send_file(tmp_path) -> None:  # noqa: ANN001
 
 def test_mcp_tool_call_close_stdin() -> None:
     fake = FakeSession()
-    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake)
+    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake, profile="full")
     response = server.handle_request(
         {
             "jsonrpc": "2.0",
@@ -905,7 +911,7 @@ def test_mcp_tool_call_close_stdin() -> None:
 
 def test_mcp_tool_call_send_bytes_data_hex() -> None:
     fake = FakeSession()
-    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake)
+    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake, profile="full")
     response = server.handle_request(
         {
             "jsonrpc": "2.0",
@@ -922,7 +928,7 @@ def test_mcp_tool_call_send_bytes_data_hex() -> None:
 
 def test_mcp_tool_call_send_bytes_advance_data_hex() -> None:
     fake = FakeSession()
-    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake)
+    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake, profile="full")
     response = server.handle_request(
         {
             "jsonrpc": "2.0",
@@ -945,7 +951,7 @@ def test_mcp_tool_call_send_bytes_advance_data_hex() -> None:
 
 def test_mcp_tool_call_send_line_advance() -> None:
     fake = FakeSession()
-    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake)
+    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake, profile="full")
     response = server.handle_request(
         {
             "jsonrpc": "2.0",
@@ -1010,7 +1016,7 @@ def test_mcp_tool_call_mem_rejects_negative_size() -> None:
 
 def test_mcp_stdout_uses_internal_cursor_progression() -> None:
     fake = FakeSession()
-    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake)
+    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake, profile="full")
     first = server.handle_request(
         {
             "jsonrpc": "2.0",
@@ -1065,7 +1071,7 @@ def test_mcp_tool_call_advance_continue() -> None:
 
 def test_mcp_advance_caps_long_timeout_for_polling() -> None:
     fake = FakeSession()
-    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake)
+    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake, profile="full")
     server._max_advance_timeout = 2.5
 
     response = server.handle_request(
@@ -1150,7 +1156,7 @@ def test_mcp_tool_call_advance_timeout_is_non_fatal() -> None:
             del mode, count
             raise SessionTimeoutError(f"timed out waiting for advance condition ({timeout}s)")
 
-    server = InteractiveAnalysisMcpServer(session_factory=TimeoutSession)
+    server = InteractiveAnalysisMcpServer(session_factory=TimeoutSession, profile="full")
     response = server.handle_request(
         {
             "jsonrpc": "2.0",
@@ -1252,7 +1258,7 @@ def test_mcp_tool_call_pause_timeout_is_non_fatal() -> None:
         def pause(self, timeout=5.0):  # noqa: ANN001
             raise SessionTimeoutError(f"timed out waiting for pause acknowledgement ({timeout}s)")
 
-    server = InteractiveAnalysisMcpServer(session_factory=TimeoutSession)
+    server = InteractiveAnalysisMcpServer(session_factory=TimeoutSession, profile="full")
     response = server.handle_request(
         {
             "jsonrpc": "2.0",
@@ -1418,7 +1424,7 @@ def test_mcp_exposes_promoted_workflows_and_respects_primitives_only(monkeypatch
     assert listed is not None
     names = {item["name"] for item in listed["result"]["tools"]}
     assert "concolic_search" in names
-    assert "probe_stdin" in names
+    assert "probe_target" in names
 
     monkeypatch.setenv("DYNAMIQ_MCP_PRIMITIVES_ONLY", "1")
     prim_server = _server()
@@ -1426,10 +1432,10 @@ def test_mcp_exposes_promoted_workflows_and_respects_primitives_only(monkeypatch
     assert prim_listed is not None
     prim_names = {item["name"] for item in prim_listed["result"]["tools"]}
     assert "concolic_search" not in prim_names
-    assert "probe_stdin" not in prim_names
+    assert "probe_target" not in prim_names
 
 
-def test_mcp_concolic_search_and_probe_stdin_preserve_proxy_cache() -> None:
+def test_mcp_concolic_search_and_probe_target_preserve_proxy_cache() -> None:
     class _ConcolicFakeSession(FakeSession):
         def __init__(self) -> None:
             super().__init__()
@@ -1478,7 +1484,7 @@ def test_mcp_concolic_search_and_probe_stdin_preserve_proxy_cache() -> None:
             }
 
     fake = _ConcolicFakeSession()
-    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake)
+    server = InteractiveAnalysisMcpServer(session_factory=lambda: fake, profile="full")
     search_resp = server.handle_request(
         {
             "jsonrpc": "2.0",
@@ -1501,7 +1507,7 @@ def test_mcp_concolic_search_and_probe_stdin_preserve_proxy_cache() -> None:
             "id": 908,
             "method": "tools/call",
             "params": {
-                "name": "probe_stdin",
+                "name": "probe_target",
                 "arguments": {
                     "target": "./target.elf",
                     "addresses": ["0x401200"],
@@ -1515,3 +1521,56 @@ def test_mcp_concolic_search_and_probe_stdin_preserve_proxy_cache() -> None:
     probe_payload = json.loads(probe_resp["result"]["content"][0]["text"])
     assert probe_payload["result"]["matched"] is True
     assert probe_payload["result"]["input_hex"] == "4f4b"
+
+
+def test_mcp_tool_categories_partition_all_tools_and_profiles(monkeypatch) -> None:  # noqa: ANN001
+    # Every primitive + workflow tool must belong to exactly one category.
+    full_server = InteractiveAnalysisMcpServer(session_factory=FakeSession, profile="full")
+    all_tool_names = set(full_server._tools.keys())
+    seen: list[str] = []
+    for cat_tools in MCP_TOOL_CATEGORIES.values():
+        seen.extend(cat_tools)
+    assert len(seen) == len(set(seen)), "duplicate tool across MCP_TOOL_CATEGORIES"
+    assert set(seen) == all_tool_names
+
+    # Default profile is lean `core` (workflows + debug = 13 tools), with workflows listed first.
+    monkeypatch.delenv("DYNAMIQ_MCP_PROFILE", raising=False)
+    monkeypatch.delenv("DYNAMIQ_MCP_CATEGORIES", raising=False)
+    monkeypatch.delenv("DYNAMIQ_MCP_PRIMITIVES_ONLY", raising=False)
+    core_server = InteractiveAnalysisMcpServer(session_factory=FakeSession)
+    listed = core_server.handle_request({"jsonrpc": "2.0", "id": 910, "method": "tools/list", "params": {}})
+    assert listed is not None
+    ordered_names = [item["name"] for item in listed["result"]["tools"]]
+    assert ordered_names[:2] == ["concolic_search", "probe_target"]
+    expected_core = set(MCP_TOOL_CATEGORIES["workflows"]) | set(MCP_TOOL_CATEGORIES["debug"])
+    assert set(ordered_names) == expected_core
+    assert "start_system" not in set(ordered_names)
+    assert "trace_start" not in set(ordered_names)
+    err_resp = core_server.handle_request(
+        {"jsonrpc": "2.0", "id": 911, "method": "tools/call", "params": {"name": "start_system", "arguments": {}}}
+    )
+    assert err_resp is not None and err_resp["result"]["isError"] is True
+
+    # Workflow-only profile exposes just the 2 workflows.
+    wf_server = InteractiveAnalysisMcpServer(session_factory=FakeSession, profile="workflows")
+    assert set(wf_server._tools.keys()) == {"concolic_search", "probe_target"}
+
+    # Composable categories via env var.
+    monkeypatch.setenv("DYNAMIQ_MCP_CATEGORIES", "workflows,symbolic")
+    custom_server = InteractiveAnalysisMcpServer(session_factory=FakeSession)
+    assert set(custom_server._tools.keys()) == (
+        set(MCP_TOOL_CATEGORIES["workflows"]) | set(MCP_TOOL_CATEGORIES["symbolic"])
+    )
+
+    # Invalid profile / category raises ValueError.
+    for kwargs, needle in (
+        ({"profile": "bogus"}, "unknown MCP profile"),
+        ({"categories": "workflows,bogus"}, "unknown MCP category"),
+    ):
+        try:
+            InteractiveAnalysisMcpServer(session_factory=FakeSession, **kwargs)
+        except ValueError as exc:
+            assert needle in str(exc)
+        else:
+            raise AssertionError(f"expected ValueError for {kwargs}")
+    assert set(MCP_PROFILES.keys()) == {"core", "workflows", "full", "primitives"}

@@ -16,7 +16,7 @@ Strike a careful balance between an **intuitive, low-friction interface** and
 - **Prefer improving internals over expanding the API**: better defaults,
   smarter frontier/constraint heuristics, cleaner return diagnostics, or
   tighter parameter semantics inside existing tools (`aci_concolic_search`,
-  `aci_probe_stdin`) beat adding a new tool whenever possible.
+  `aci_probe_target`) beat adding a new tool whenever possible.
 - Only add a new workflow tool when the briefing shows a clear, repeated gap
   that genuinely cannot be expressed cleanly through existing tools or the
   base primitives (for example, when `parent/` exposes only raw primitives and

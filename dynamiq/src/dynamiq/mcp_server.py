@@ -27,10 +27,115 @@ SERVER_NAME = "dynamiq"
 SERVER_VERSION = "0.1.0"
 MCP_LOCKED_QEMU_PATH_ENV = "DYNAMIQ_MCP_QEMU_USER_PATH"
 MCP_PRIMITIVES_ONLY_ENV = "DYNAMIQ_MCP_PRIMITIVES_ONLY"
+MCP_PROFILE_ENV = "DYNAMIQ_MCP_PROFILE"
+MCP_CATEGORIES_ENV = "DYNAMIQ_MCP_CATEGORIES"
+DEFAULT_MCP_PROFILE = "core"
 MCP_MAX_ADVANCE_TIMEOUT_ENV = "DYNAMIQ_MCP_MAX_ADVANCE_TIMEOUT"
 DEFAULT_MCP_MAX_ADVANCE_TIMEOUT = 20.0
 MCP_RPC_TIMEOUT_ENV = "DYNAMIQ_MCP_RPC_TIMEOUT"
 DEFAULT_MCP_RPC_TIMEOUT = 30.0
+
+# Disjoint tool categories paired 1-to-1 with hierarchical SKILL.md guides under
+# dynamiq/skills/dynamiq-mcp/.
+MCP_TOOL_CATEGORIES: dict[str, tuple[str, ...]] = {
+    "workflows": (
+        "concolic_search",
+        "probe_target",
+    ),
+    "debug": (
+        "start",
+        "close",
+        "state",
+        "advance",
+        "bp_add",
+        "send_bytes",
+        "close_stdin",
+        "regs",
+        "mem",
+        "mem_write",
+        "disasm",
+    ),
+    "debug_extra": (
+        "bp_del",
+        "bp_list",
+        "bp_clear",
+        "watch",
+        "watch_clear",
+        "send_line",
+        "send_file",
+        "send_bytes_advance",
+        "send_line_advance",
+        "stdout",
+        "stderr",
+        "bt",
+        "maps",
+        "syms",
+        "mem_search",
+        "pause",
+        "caps",
+    ),
+    "symbolic": (
+        "symbolize_mem",
+        "symbolize_reg",
+        "expr",
+        "recent_path_constraints",
+        "path_constraint_closure",
+        "solve_path_constraint",
+    ),
+    "system": (
+        "start_system",
+        "trace_start",
+        "trace_stop",
+        "trace_status",
+        "trace_get",
+    ),
+}
+
+MCP_PROFILES: dict[str, tuple[str, ...]] = {
+    "core": ("workflows", "debug"),
+    "workflows": ("workflows",),
+    "full": ("workflows", "debug", "debug_extra", "symbolic", "system"),
+    "primitives": ("debug", "debug_extra", "symbolic", "system"),
+}
+
+
+def resolve_enabled_categories(
+    *,
+    profile: str | None = None,
+    categories: list[str] | tuple[str, ...] | str | None = None,
+    primitives_only: bool = False,
+) -> tuple[str, ...]:
+    """Resolve active MCP tool categories from explicit args or environment."""
+    if primitives_only:
+        return MCP_PROFILES["primitives"]
+
+    raw_cats = categories
+    if raw_cats is None and profile is None:
+        env_cats = os.getenv(MCP_CATEGORIES_ENV, "").strip()
+        if env_cats:
+            raw_cats = env_cats
+
+    if raw_cats is not None:
+        if isinstance(raw_cats, str):
+            parsed = [c.strip().lower() for c in raw_cats.split(",") if c.strip()]
+        else:
+            parsed = [str(c).strip().lower() for c in raw_cats if str(c).strip()]
+        if not parsed:
+            raise ValueError("categories must include at least one valid category")
+        ordered: list[str] = []
+        for cat in parsed:
+            if cat not in MCP_TOOL_CATEGORIES:
+                valid = ", ".join(MCP_TOOL_CATEGORIES.keys())
+                raise ValueError(f"unknown MCP category {cat!r}; expected one of: {valid}")
+            if cat not in ordered:
+                ordered.append(cat)
+        return tuple(ordered)
+
+    chosen_profile = (profile or os.getenv(MCP_PROFILE_ENV, "").strip() or DEFAULT_MCP_PROFILE).lower()
+    if chosen_profile not in MCP_PROFILES:
+        valid = ", ".join(MCP_PROFILES.keys())
+        raise ValueError(f"unknown MCP profile {chosen_profile!r}; expected one of: {valid}")
+    return MCP_PROFILES[chosen_profile]
 
 
 def _teardown_log(message: str) -> None:
@@ -98,7 +203,13 @@ class _WorkflowSessionProxy:
 
 
 class InteractiveAnalysisMcpServer:
-    def __init__(self, session_factory: Callable[[], AnalysisSession] | None = None) -> None:
+    def __init__(
+        self,
+        session_factory: Callable[[], AnalysisSession] | None = None,
+        *,
+        profile: str | None = None,
+        categories: list[str] | tuple[str, ...] | str | None = None,
+    ) -> None:
         # If a custom session_factory is provided, use it; otherwise create lazy factory
         if session_factory is not None:
             self._session_factory = session_factory
@@ -113,13 +224,26 @@ class InteractiveAnalysisMcpServer:
         self._stderr_cursor = 0
         self._max_advance_timeout = self._read_max_advance_timeout()
         self._rpc_timeout = self._read_rpc_timeout()
+        self._enabled_categories: tuple[str, ...] = resolve_enabled_categories(
+            profile=profile,
+            categories=categories,
+            primitives_only=self._primitives_only_enabled(),
+        )
+        allowed_tool_names: set[str] = set()
+        for cat in self._enabled_categories:
+            allowed_tool_names.update(MCP_TOOL_CATEGORIES[cat])
+
         self._workflow_tool_names: set[str] = set()
-        self._tools: dict[str, ToolSpec] = {tool.name: tool for tool in self._build_tools()}
-        if not self._primitives_only_enabled():
+        self._tools: dict[str, ToolSpec] = {}
+        if "workflows" in self._enabled_categories:
             for raw in workflow_tool_specs():
-                spec = ToolSpec(raw["name"], raw["description"], raw["inputSchema"])
-                self._tools[spec.name] = spec
-                self._workflow_tool_names.add(spec.name)
+                if raw["name"] in allowed_tool_names:
+                    spec = ToolSpec(raw["name"], raw["description"], raw["inputSchema"])
+                    self._tools[spec.name] = spec
+                    self._workflow_tool_names.add(spec.name)
+        for tool in self._build_tools():
+            if tool.name in allowed_tool_names:
+                self._tools[tool.name] = tool
 
     def handle_request(self, request: JSON) -> JSON | None:
         method = request.get("method")
@@ -1897,8 +2021,23 @@ def _start_parent_watchdog(server: InteractiveAnalysisMcpServer, *, poll_interva
 def main() -> int:
     parser = argparse.ArgumentParser(description="Interactive Dynamic Analysis MCP server (stdio)")
     parser.add_argument("--transport", choices=["stdio"], default="stdio")
-    parser.parse_args()
-    server = InteractiveAnalysisMcpServer()
+    parser.add_argument(
+        "--profile",
+        choices=sorted(MCP_PROFILES.keys()),
+        default=None,
+        help="Tool profile to expose (default: core, or DYNAMIQ_MCP_PROFILE).",
+    )
+    parser.add_argument(
+        "--categories",
+        default=None,
+        help=(
+            "Comma-separated tool categories to expose ("
+            + ", ".join(MCP_TOOL_CATEGORIES.keys())
+            + "). Overrides --profile / DYNAMIQ_MCP_PROFILE."
+        ),
+    )
+    args = parser.parse_args()
+    server = InteractiveAnalysisMcpServer(profile=args.profile, categories=args.categories)
     _install_shutdown_hooks(server)
     _start_parent_watchdog(server)
     return run_stdio(server)

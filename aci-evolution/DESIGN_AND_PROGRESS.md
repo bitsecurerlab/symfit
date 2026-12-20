@@ -123,7 +123,8 @@ Live agent runs exposed real bugs in SymFit and Dynamiq that we tracked down and
   - `minepump` (product-line controller): **`1.91s`** (`11` iters, `17/17 SAT`).
   - `aim200` (200-var 3-SAT CSP, 800B): **`12.18s`** (`38` iters, `37/37 SAT`, down from `27.81s`).
   - `s3_clnt_2` (OpenSSL SSLv3 state machine) & `rers2018_p12` (260-fn reactive SM): run cleanly with `0` errors / `0` timeouts (`95/103 SAT` and `145/254 SAT`, genuine deep state-space exploration targets).
-- **Zero-bloat non-stdin ergonomics (`dynamiq/src/dynamiq/workflows/concolic.py`, `SKILL.md`)**: `concolic_search` (in `symbolize_at_address` mode) and `probe_stdin` (when `args` is provided without an explicit stdin seed, or with `input_length=0`) now skip writing spurious default 64-byte zero stdin—adding **0 new tools** and **0 new parameters**.
+- **Zero-bloat non-stdin ergonomics (`dynamiq/src/dynamiq/workflows/concolic.py`, `SKILL.md`)**: `concolic_search` (in `symbolize_at_address` mode) and `probe_target` (renamed from `probe_stdin`, kept as an internal dispatch alias) skip writing spurious default 64-byte zero stdin when `args` is provided without an explicit stdin seed (or with `input_length=0`)—adding **0 new tools** and **0 new parameters**.
+- **Category-scoped MCP toolsets paired with hierarchical `SKILL.md` (`dynamiq/src/dynamiq/mcp_server.py`, `dynamiq/skills/dynamiq-mcp/`)**: Partitioned all 41 MCP tools into 5 disjoint categories (`workflows`, `debug`, `debug_extra`, `symbolic`, `system`) selectable via `DYNAMIQ_MCP_PROFILE` (`core` default = 13 tools / `13.4k` chars, **-48.4%** schema overhead vs. `full` = 41 tools / `26.1k` chars; `workflows` = 2 tools / `6.6k` chars, **-74.5%**; `primitives` = 39 tools) or `DYNAMIQ_MCP_CATEGORIES` / `--profile` / `--categories`, paired 1-to-1 with a 40-line root `SKILL.md` and four on-demand guides under `references/` (`workflows.md`, `debugging.md`, `symbolic.md`, `system-and-tracing.md`).
 
 ---
 

@@ -2,7 +2,7 @@
 
 This bundle preserves all base Dynamiq MCP tools and `AnalysisSession` semantics
 while exposing the promoted bounded workflow tools (`aci_concolic_search` and
-`aci_probe_stdin`) backed directly by `dynamiq.workflows.concolic`.
+`aci_probe_target`) backed directly by `dynamiq.workflows.concolic`.
 
 ## Choosing the Right Workflow
 
@@ -34,15 +34,15 @@ while exposing the promoted bounded workflow tools (`aci_concolic_search` and
    symbolizes the intermediate guest buffer, solves the inner logic, and returns
    `solved_buffer_hex` so you can re-encode or re-checksum it into the final witness.
 4. **When hybrid static + dynamic or direct static analysis fits better**:
-   - Use `aci_probe_stdin` once to test a concrete/symbolic seed and inspect
+   - Use `aci_probe_target` once to test a concrete/symbolic seed and inspect
      `app_constraint_count`, `constraints`, `state`, and optional `registers` /
      `disassembly`.
-   - If `aci_probe_stdin` or `aci_concolic_search` reports `0` symbolic constraints
+   - If `aci_probe_target` or `aci_concolic_search` reports `0` symbolic constraints
      or solver `unknown` on opaque/nonlinear checks, switch immediately to static
      analysis (`objdump` + Python) rather than repeating blind searches.
    - On very large multi-stage CLI parsers or state machines, combine static
      analysis (e.g., extracting CLI option layout or decoder format with Python)
-     with `aci_probe_stdin` / `aci_concolic_search` (`seed_hex`, `seed_patches`,
+     with `aci_probe_target` / `aci_concolic_search` (`seed_hex`, `seed_patches`,
      `symbolize_at_address`, `use_last_best: true`).
 5. **Use compact declarative seeds**:
    - Prefer `input_length: N`, `fill_byte`, `seed_patches: [{"offset": ..., "value": ...}]`,

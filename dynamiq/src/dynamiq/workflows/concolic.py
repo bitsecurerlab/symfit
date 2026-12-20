@@ -270,7 +270,7 @@ def workflow_tool_specs() -> list[dict[str, Any]]:
             },
         },
         {
-            "name": "probe_stdin",
+            "name": "probe_target",
             "description": (
                 "Single-run concrete or symbolic probe: run target (with stdin or argv/file args) "
                 "until any address in addresses (or exit/timeout), returning matched_address, state, "
@@ -418,7 +418,7 @@ def _compute_workflow_hint(
     symbolic: bool = True,
     constraint_limit: int | None = None,
 ) -> str | None:
-    if workflow == "probe_stdin":
+    if workflow in {"probe_target", "probe_stdin"}:
         if payload.get("matched"):
             return None
         if not symbolic:
@@ -479,8 +479,8 @@ def call_workflow_tool(name: str, arguments: dict[str, Any], session: Any) -> di
     args = _normalize_workflow_arguments(arguments)
     if name == "concolic_search":
         return _run_concolic_search(args, session)
-    if name == "probe_stdin":
-        return _run_probe_stdin(args, session)
+    if name in {"probe_target", "probe_stdin"}:
+        return _run_probe_target(args, session)
     raise KeyError(f"unknown interface extension tool: {name}")
 
 
@@ -1234,7 +1234,7 @@ def _extract_pc(matched_address: str | None, state: dict[str, Any]) -> str | Non
     return None
 
 
-def _run_probe_stdin(arguments: dict[str, Any], session: Any) -> dict[str, Any]:
+def _run_probe_target(arguments: dict[str, Any], session: Any) -> dict[str, Any]:
     arguments = _normalize_workflow_arguments(arguments)
     target = arguments.get("target")
     if not isinstance(target, str) or not target.strip():
@@ -1331,7 +1331,7 @@ def _run_probe_stdin(arguments: dict[str, Any], session: Any) -> dict[str, Any]:
             except Exception as exc:
                 payload["disassembly_error"] = f"{type(exc).__name__}: {exc}"
 
-    hint = _compute_workflow_hint("probe_stdin", payload, symbolic=symbolic)
+    hint = _compute_workflow_hint("probe_target", payload, symbolic=symbolic)
     if hint:
         payload["hint"] = hint
 
@@ -2258,4 +2258,6 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
 
 
 concolic_search = _run_concolic_search
-probe_stdin = _run_probe_stdin
+probe_target = _run_probe_target
+_run_probe_stdin = _run_probe_target
+probe_stdin = _run_probe_target
