@@ -15,6 +15,7 @@ from dynamiq.instrumentation.recording import (
 )
 from dynamiq.mcp_server import (
     MCP_LOCKED_QEMU_PATH_ENV,
+    MCP_TOOL_CATEGORIES,
     InteractiveAnalysisMcpServer,
     ToolSpec,
     _install_shutdown_hooks,
@@ -54,6 +55,10 @@ class _ExtensionSessionProxy:
 class InterfaceMcpServer(InteractiveAnalysisMcpServer):
     """Dynamiq's base MCP server with one read-only versioned extension bundle."""
 
+    _PRIMITIVE_CATEGORIES: tuple[str, ...] = tuple(
+        cat for cat in MCP_TOOL_CATEGORIES if cat != "workflows"
+    )
+
     @staticmethod
     def _primitives_only_enabled() -> bool:
         # ACI Evolution controls higher-level workflow tools strictly via the
@@ -63,17 +68,19 @@ class InterfaceMcpServer(InteractiveAnalysisMcpServer):
 
     def __init__(self) -> None:
         self._interface_module = importlib.import_module("aci_interface")
+        self._ext_tools: dict[str, ToolSpec] = {}
+        self._extension_names: set[str] = set()
         custom_cats = getattr(self._interface_module, "MCP_BASE_CATEGORIES", None)
+        self._allow_dynamic_primitives = custom_cats is not None
         if custom_cats is not None:
             # Allow an interface bundle to scope base primitive categories (e.g.
-            # ("debug",) for the lean `core` 13-tool profile) while still keeping
-            # workflows strictly owned by `aci_interface.mcp_tools()`.
+            # ("debug",) for the lean `core` profile) while keeping workflows
+            # strictly owned by `aci_interface.mcp_tools()`.
             filtered = tuple(c for c in custom_cats if c != "workflows")
             super().__init__(categories=filtered)
         else:
             super().__init__()
         self._init_api_log()
-        self._extension_names: set[str] = set()
         self._extension_proxy_session_id: int | None = None
         self._extension_proxy: _ExtensionSessionProxy | None = None
         ext_tools: dict[str, ToolSpec] = {}
@@ -91,9 +98,69 @@ class InterfaceMcpServer(InteractiveAnalysisMcpServer):
                 raise TypeError(f"invalid tool definition for {name}")
             ext_tools[name] = ToolSpec(name, description, schema)
             self._extension_names.add(name)
+        self._ext_tools = ext_tools
+        self._rebuild_enabled_tools()
+
+    def _rebuild_enabled_tools(self) -> None:
+        super()._rebuild_enabled_tools()
+        if getattr(self, "_allow_dynamic_primitives", False) and (
+            len(set(self._enabled_categories) & set(self._PRIMITIVE_CATEGORIES))
+            < len(self._PRIMITIVE_CATEGORIES)
+        ):
+            self._tools[self._enable_tools_spec.name] = self._enable_tools_spec
+        else:
+            self._tools.pop("enable_tools", None)
+        ext_tools = getattr(self, "_ext_tools", None)
         if ext_tools:
             # Place workflow extensions first in tools/list for lower scanning friction.
             self._tools = {**ext_tools, **self._tools}
+
+    def _handle_enable_tools(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        if not self._allow_dynamic_primitives:
+            return self._tool_error("unknown tool: enable_tools")
+        raw = arguments.get("categories")
+        if not isinstance(raw, list) or not raw:
+            return self._tool_error("enable_tools requires non-empty list `categories`")
+        requested: list[str] = []
+        for item in raw:
+            if not isinstance(item, str) or not item.strip():
+                return self._tool_error("each entry in `categories` must be a non-empty string")
+            token = item.strip().lower()
+            if token == "all":
+                requested.extend(self._PRIMITIVE_CATEGORIES)
+            elif token == "workflows":
+                continue
+            elif token in self._PRIMITIVE_CATEGORIES:
+                requested.append(token)
+            else:
+                return self._tool_error(
+                    f"unknown category: {token!r}; valid categories: {', '.join(self._PRIMITIVE_CATEGORIES)}, all"
+                )
+        before_tools = set(self._tools.keys())
+        merged = list(self._enabled_categories)
+        for cat in requested:
+            if cat not in merged:
+                merged.append(cat)
+        self._enabled_categories = tuple(merged)
+        self._rebuild_enabled_tools()
+        added_tools = sorted((set(self._tools.keys()) - before_tools) - {"enable_tools"})
+        list_changed = bool(added_tools) or ("enable_tools" in before_tools and "enable_tools" not in self._tools)
+        if list_changed:
+            self._pending_notifications.append({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+        remaining = [cat for cat in self._PRIMITIVE_CATEGORIES if cat not in self._enabled_categories]
+        return self._tool_ok(
+            {
+                "ok": True,
+                "command": "enable_tools",
+                "result": {
+                    "enabled_categories": list(self._enabled_categories),
+                    "remaining_categories": remaining,
+                    "added_tools": added_tools,
+                    "tool_count": len(self._tools),
+                    "list_changed": list_changed,
+                },
+            }
+        )
 
     @staticmethod
     def _init_api_log() -> None:
@@ -125,6 +192,8 @@ class InterfaceMcpServer(InteractiveAnalysisMcpServer):
         return self._extension_proxy
 
     def _call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if name == "enable_tools":
+            return self._handle_enable_tools(arguments)
         if name not in self._extension_names:
             return super()._call_tool(name, arguments)
         recorder = None
