@@ -38,7 +38,7 @@ Exposed by default unless `DYNAMIQ_MCP_PRIMITIVES_ONLY=1`.
 ### 2. Mid-execution buffer, `argv[1]`, and file-input symbolization (`concolic_search`)
 When raw stdin passes through CRC32, `zlib` `uncompress`/`inflate`, Base64, or decryption—or when input arrives via `argv[1]` or a file rather than stdin—do **not** symbolize raw stdin through the decoder:
 1. Find the post-decode/entry PC (`symbolize_at_address`), buffer location (`symbolize_buffer`: hex address `"0x407100"`, register expr `"rdi"` / `"rbp-0x40"`, or single pointer deref `"[rsi+8]"` for `argv[1]` at `main` / `"[rdi+0x10]"` for struct fields), and byte length (`symbolize_length`).
-2. Pass a valid concrete envelope in `seed_hex`/`seed_utf8` (e.g., compressed/encoded dummy zeros):
+2. Pass `args` (for `argv`/file targets, omitting stdin seeds skips default stdin) or a valid concrete envelope in `seed_hex`/`seed_utf8` (e.g., compressed/encoded dummy zeros):
    ```json
    {"target":"./target.elf", "target_addresses":["0x..."], "seed_hex":"<valid_envelope>",
     "symbolize_at_address":"<post_decode_pc>", "symbolize_buffer":"rdi", "symbolize_length":68}
@@ -48,7 +48,7 @@ When raw stdin passes through CRC32, `zlib` `uncompress`/`inflate`, Base64, or d
 4. Re-encode or re-checksum `solved_buffer_hex` into the outer envelope and verify with `probe_stdin {"symbolic": false}` or `gdb`.
 
 ### 3. Single-run probe (`probe_stdin`)
-Starts/restarts the target, writes stdin (closing EOF by default), breaks at `addresses` (or exit/timeout), and returns `matched`, `matched_address`, `state`, newest `constraints`, and optional `registers` / `disassembly` in one call.
+Starts/restarts the target, writes stdin (skipped automatically when `args` is passed without a stdin seed, or with `input_length: 0`), breaks at `addresses` (or exit/timeout), and returns `matched`, `matched_address`, `state`, newest `constraints`, and optional `registers` / `disassembly` in one call.
 
 ## Composable Primitives & Operational Gotchas
 

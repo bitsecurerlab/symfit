@@ -42,7 +42,30 @@ static z3::context __z3_context;
 static z3::solver __z3_solver(__z3_context, "QF_BV");
 static z3::solver __z3_fp_solver(__z3_context);
 static bool __serialize_saw_fp = false;
-static std::unordered_map<dfsan_label, z3::expr> *__active_solve_memo = nullptr;
+struct SolveMemoEntry {
+  z3::expr expr;
+  std::unordered_set<u32> deps;
+};
+static std::unordered_map<dfsan_label, SolveMemoEntry> *__active_solve_memo = nullptr;
+
+struct SolveMemoScope {
+  std::unordered_map<dfsan_label, SolveMemoEntry> *prev;
+  explicit SolveMemoScope(std::unordered_map<dfsan_label, SolveMemoEntry> *memo)
+      : prev(__active_solve_memo) {
+    __active_solve_memo = memo;
+  }
+  ~SolveMemoScope() {
+    __active_solve_memo = prev;
+  }
+};
+
+static inline u32 sat_add_tsize(u32 a, u32 b) {
+  static const u32 kMaxTSize = 1000000U;
+  if (a >= kMaxTSize || b >= kMaxTSize || a > kMaxTSize - b) {
+    return kMaxTSize;
+  }
+  return a + b;
+}
 
 // filter?
 SANITIZER_INTERFACE_ATTRIBUTE THREADLOCAL u32 __taint_trace_callstack;
@@ -228,6 +251,8 @@ static const char *c_int_type_name(unsigned bits, bool is_signed) {
   }
 }
 
+static size_t __format_node_budget = 0;
+
 static std::string format_cast(const char *type_name, const z3::expr &arg,
                                unsigned depth) {
   return "((" + std::string(type_name) + ") " + format_simplified_expr(arg, depth + 1) + ")";
@@ -251,6 +276,12 @@ static std::string format_nary(const char *op, const z3::expr &expr,
 
   std::string out = "(" + format_simplified_expr(expr.arg(0), depth + 1);
   for (unsigned i = 1; i < argc; ++i) {
+    if (__format_node_budget == 0) {
+      out += " ";
+      out += op;
+      out += " ...";
+      break;
+    }
     out += " ";
     out += op;
     out += " ";
@@ -266,9 +297,13 @@ static std::string format_binary_strings(const char *op, const std::string &lhs,
 }
 
 static std::string format_simplified_expr(const z3::expr &expr, unsigned depth) {
-  if (depth > 32) {
+  if (depth == 0) {
+    __format_node_budget = 128;
+  }
+  if (depth > 16 || __format_node_budget == 0) {
     return "...";
   }
+  --__format_node_budget;
   if (expr.is_true()) {
     return "true";
   }
@@ -382,6 +417,21 @@ static std::string format_simplified_expr(const z3::expr &expr, unsigned depth) 
       break;
   }
 
+  if (expr.num_args() > 0) {
+    std::string name = expr.decl().name().str();
+    std::string out = name + "(" + format_simplified_expr(expr.arg(0), depth + 1);
+    unsigned argc = expr.num_args();
+    for (unsigned i = 1; i < argc; ++i) {
+      if (__format_node_budget == 0) {
+        out += ", ...";
+        break;
+      }
+      out += ", ";
+      out += format_simplified_expr(expr.arg(i), depth + 1);
+    }
+    out += ")";
+    return out;
+  }
   return expr.to_string();
 }
 
@@ -845,6 +895,8 @@ static inline z3::expr cache_expr(dfsan_label label, z3::expr const &e,
   if (mode == SerializeMode::Format) {
     expr_cache.insert({label, e});
     deps_cache.insert({label, deps});
+  } else if (__active_solve_memo != nullptr) {
+    __active_solve_memo->emplace(label, SolveMemoEntry{e, deps});
   }
   return e;
 }
@@ -852,11 +904,11 @@ static inline z3::expr cache_expr(dfsan_label label, z3::expr const &e,
 static inline z3::expr cache_fp_expr(dfsan_label label, z3::expr const &e,
                                      std::unordered_set<u32> &deps,
                                      SerializeMode mode) {
-  if (mode == SerializeMode::Solve && __active_solve_memo != nullptr) {
-    __active_solve_memo->emplace(label, e);
-  }
   return cache_expr(label, e, deps, mode);
 }
+
+static z3::expr serialize_impl(dfsan_label label, std::unordered_set<u32> &deps,
+                               SerializeMode mode);
 
 static z3::expr serialize(dfsan_label label, std::unordered_set<u32> &deps,
                           SerializeMode mode) {
@@ -864,10 +916,6 @@ static z3::expr serialize(dfsan_label label, std::unordered_set<u32> &deps,
     Report("WARNING: invalid label: %d\n", label);
     throw z3::exception("invalid label");
   }
-
-  dfsan_label_info *info = get_label_info(label);
-  AOUT("%u = (l1:%u, l2:%u, op:%u, size:%u, op1:%llu, op2:%llu)\n",
-       label, info->l1, info->l2, info->op, info->size, info->op1.i, info->op2.i);
 
   if (mode == SerializeMode::Format) {
     auto expr_itr = expr_cache.find(label);
@@ -879,9 +927,29 @@ static z3::expr serialize(dfsan_label label, std::unordered_set<u32> &deps,
   } else if (__active_solve_memo != nullptr) {
     auto memo_itr = __active_solve_memo->find(label);
     if (memo_itr != __active_solve_memo->end()) {
-      return memo_itr->second;
+      deps.insert(memo_itr->second.deps.begin(), memo_itr->second.deps.end());
+      return memo_itr->second.expr;
     }
   }
+
+  std::unordered_map<dfsan_label, SolveMemoEntry> local_solve_memo;
+  std::unordered_map<dfsan_label, SolveMemoEntry> *memo_ptr =
+      (mode == SerializeMode::Solve && __active_solve_memo == nullptr)
+          ? &local_solve_memo
+          : __active_solve_memo;
+  SolveMemoScope memo_scope(memo_ptr);
+
+  std::unordered_set<u32> local_deps;
+  z3::expr e = serialize_impl(label, local_deps, mode);
+  deps.insert(local_deps.begin(), local_deps.end());
+  return e;
+}
+
+static z3::expr serialize_impl(dfsan_label label, std::unordered_set<u32> &deps,
+                               SerializeMode mode) {
+  dfsan_label_info *info = get_label_info(label);
+  AOUT("%u = (l1:%u, l2:%u, op:%u, size:%u, op1:%llu, op2:%llu)\n",
+       label, info->l1, info->l2, info->op, info->size, info->op1.i, info->op2.i);
 
   // special ops
   if (info->op == 0) {
@@ -895,17 +963,22 @@ static z3::expr serialize(dfsan_label label, std::unordered_set<u32> &deps,
     return __z3_context.constant(symbol, sort);
   } else if (info->op == LoadAddr) {
     std::unordered_set<u32> addr_deps;
-    z3::expr addr = serialize(info->l1, addr_deps, mode).simplify();
+    z3::expr addr = serialize(info->l1, addr_deps, mode);
     if (!addr.is_bv()) {
       throw z3::exception("symbolic load address is not a bit-vector");
     }
 
     if (mode == SerializeMode::Format) {
+      u32 addr_tsize = tsize_cache[info->l1];
+      if (addr_tsize <= 64) {
+        addr = addr.simplify();
+      }
       std::string addr_rendered = format_simplified_expr(addr, 0);
       z3::symbol load_symbol =
           __z3_context.str_symbol(
               make_display_load_name(info->size, addr_rendered).c_str());
-      if (matches_observed_value(addr, addr_deps, info->op1.i)) {
+      if (addr_tsize > 64 ||
+          matches_observed_value(addr, addr_deps, info->op1.i)) {
         deps.insert(addr_deps.begin(), addr_deps.end());
       }
       if (info->l2 >= CONST_OFFSET) {
@@ -924,7 +997,7 @@ static z3::expr serialize(dfsan_label label, std::unordered_set<u32> &deps,
       z3::expr out = __z3_context.bv_val(
           static_cast<uint64_t>(info->op2.i), info->size);
       if (info->l2 >= CONST_OFFSET) {
-        out = serialize(info->l2, deps, mode).simplify();
+        out = serialize(info->l2, deps, mode);
       }
       tsize_cache[label] = 1;
       return cache_expr(label, out, deps, mode);
@@ -950,7 +1023,7 @@ static z3::expr serialize(dfsan_label label, std::unordered_set<u32> &deps,
     z3::expr out = __z3_context.bv_val(static_cast<uint64_t>(info->op2.i),
                                        info->size);
     if (info->l2 >= CONST_OFFSET) {
-      out = serialize(info->l2, deps, mode).simplify();
+      out = serialize(info->l2, deps, mode);
       if (!out.is_bv()) {
         throw z3::exception("symbolic load value is not a bit-vector");
       }
@@ -977,7 +1050,10 @@ static z3::expr serialize(dfsan_label label, std::unordered_set<u32> &deps,
 
     if (has_load_metadata) {
       if (mode == SerializeMode::Format) {
-        z3::expr addr = serialize(addr_label, deps, mode).simplify();
+        z3::expr addr = serialize(addr_label, deps, mode);
+        if (tsize_cache[addr_label] <= 64) {
+          addr = addr.simplify();
+        }
         std::string addr_rendered = format_simplified_expr(addr, 0);
         z3::symbol load_symbol =
             __z3_context.str_symbol(
@@ -990,7 +1066,7 @@ static z3::expr serialize(dfsan_label label, std::unordered_set<u32> &deps,
 
       out = __z3_context.bv_val(concrete_value, info->size);
       if (__collect_load_expr_deps) {
-        z3::expr addr = serialize(addr_label, deps, mode).simplify();
+        z3::expr addr = serialize(addr_label, deps, mode);
         if (!addr.is_bv()) {
           throw z3::exception("symbolic load address is not a bit-vector");
         }
@@ -1125,7 +1201,7 @@ static z3::expr serialize(dfsan_label label, std::unordered_set<u32> &deps,
   } else if (info->op == Ctz) {
     u32 bits = info->size;
     z3::expr x = (info->l1 >= CONST_OFFSET)
-                     ? serialize(info->l1, deps, mode).simplify()
+                     ? serialize(info->l1, deps, mode)
                      : __z3_context.bv_val(static_cast<uint64_t>(info->op1.i), bits);
     if (x.is_bool()) {
       x = z3::ite(x, __z3_context.bv_val(1, 1), __z3_context.bv_val(0, 1));
@@ -1135,7 +1211,7 @@ static z3::expr serialize(dfsan_label label, std::unordered_set<u32> &deps,
     else if (xw < bits) x = z3::zext(x, bits - xw);
 
     z3::expr fb = (info->l2 >= CONST_OFFSET)
-                      ? serialize(info->l2, deps, mode).simplify()
+                      ? serialize(info->l2, deps, mode)
                       : __z3_context.bv_val(static_cast<uint64_t>(info->op2.i), bits);
     if (fb.is_bool()) {
       fb = z3::ite(fb, __z3_context.bv_val(1, 1), __z3_context.bv_val(0, 1));
@@ -1150,7 +1226,7 @@ static z3::expr serialize(dfsan_label label, std::unordered_set<u32> &deps,
       res = z3::ite(x.extract(b, b) == one1,
                     __z3_context.bv_val(static_cast<uint64_t>(b), bits), res);
     }
-    tsize_cache[label] = tsize_cache[info->l1] + tsize_cache[info->l2];
+    tsize_cache[label] = sat_add_tsize(tsize_cache[info->l1], tsize_cache[info->l2]);
     return cache_expr(label, res, deps, mode);
   } else if (info->op == FAdd || info->op == FSub || info->op == FMul ||
              info->op == FDiv || info->op == FSqrt || info->op == FMin ||
@@ -1208,7 +1284,7 @@ static z3::expr serialize(dfsan_label label, std::unordered_set<u32> &deps,
       return z3::expr(__z3_context, Z3_mk_fpa_to_ieee_bv(zctx, fp_e));
     };
     z3::expr rne(__z3_context, Z3_mk_fpa_rne(zctx));
-    tsize_cache[label] = tsize_cache[info->l1] + tsize_cache[info->l2];
+    tsize_cache[label] = sat_add_tsize(tsize_cache[info->l1], tsize_cache[info->l2]);
 
     if (info->op == FAdd || info->op == FSub || info->op == FMul ||
         info->op == FDiv || info->op == FMin || info->op == FMax) {
@@ -1340,7 +1416,7 @@ static z3::expr serialize(dfsan_label label, std::unordered_set<u32> &deps,
   }
   z3::expr op1 = __z3_context.bv_val((uint64_t)info->op1.i, size);
   if (info->l1 >= CONST_OFFSET) {
-    op1 = serialize(info->l1, deps, mode).simplify();
+    op1 = serialize(info->l1, deps, mode);
   } else if (info->size == 1) {
     op1 = __z3_context.bool_val(info->op1.i == 1);
   }
@@ -1351,13 +1427,13 @@ static z3::expr serialize(dfsan_label label, std::unordered_set<u32> &deps,
   z3::expr op2 = __z3_context.bv_val((uint64_t)info->op2.i, size);
   if (info->l2 >= CONST_OFFSET) {
     std::unordered_set<u32> deps2;
-    op2 = serialize(info->l2, deps2, mode).simplify();
+    op2 = serialize(info->l2, deps2, mode);
     deps.insert(deps2.begin(),deps2.end());
   } else if (info->size == 1) {
     op2 = __z3_context.bool_val(info->op2.i == 1);
   }
-  // update tree_size
-  tsize_cache[label] = tsize_cache[info->l1] + tsize_cache[info->l2];
+  // update tree_size (saturating to prevent u32 wrap on deep shared DAGs)
+  tsize_cache[label] = sat_add_tsize(tsize_cache[info->l1], tsize_cache[info->l2]);
 
   switch((info->op & 0xff)) {
     // llvm doesn't distinguish between logical and bitwise and/or/xor
@@ -1820,8 +1896,11 @@ dfsan_format_simplified_expression(dfsan_label label, char *out, size_t capacity
   std::string rendered;
 
   try {
-    z3::expr simplified = serialize(label, deps, SerializeMode::Format).simplify();
-    rendered = format_simplified_expr(simplified, 0);
+    z3::expr expr = serialize(label, deps, SerializeMode::Format);
+    if (tsize_cache[label] <= 256) {
+      expr = expr.simplify();
+    }
+    rendered = format_simplified_expr(expr, 0);
   } catch (z3::exception const &) {
     return 0;
   }
@@ -1903,13 +1982,14 @@ static void append_model_assignments(z3::model &model,
 }
 
 static void try_minimize_small_model(
-    z3::model &model, std::vector<dfsan_solve_assignment> &assignments) {
+    z3::model &model, std::vector<dfsan_solve_assignment> &assignments,
+    const std::unordered_set<u32> &root_inputs) {
   static const char *disable_env = std::getenv("SYMFIT_DISABLE_SMALL_MODEL");
   if (disable_env != nullptr && disable_env[0] != '\0' &&
       disable_env[0] != '0') {
     return;
   }
-  if (assignments.empty() || assignments.size() > 64) {
+  if (assignments.empty() || assignments.size() > 128) {
     return;
   }
 
@@ -1947,18 +2027,33 @@ static void try_minimize_small_model(
     return;
   }
 
-  // Fast exit: if all assigned bytes are already small (< 16) and there are
-  // no non-zero upper bytes in multi-byte scalars, avoid any extra Z3 work.
+  auto has_seed_mismatch = [&](const dfsan_solve_assignment &a) -> bool {
+    auto sit = input_seed.find(static_cast<u32>(a.offset));
+    return sit != input_seed.end() && sit->second != a.value;
+  };
+  auto is_preserved_seed = [&](const dfsan_solve_assignment &a) -> bool {
+    auto sit = input_seed.find(static_cast<u32>(a.offset));
+    return sit != input_seed.end() && sit->second == a.value;
+  };
+
+  // Fast exit: if all assigned bytes already match the seed (or are small < 16
+  // with zero upper bytes), avoid any extra Z3 work.
   bool needs_refine = false;
   for (size_t i = 0; i < assignments.size(); i++) {
-    if (assignments[i].value >= 16) {
+    if (has_seed_mismatch(assignments[i])) {
       needs_refine = true;
       break;
     }
-    if (i > 0 && assignments[i].offset == assignments[i - 1].offset + 1 &&
-        assignments[i].value != 0) {
-      needs_refine = true;
-      break;
+    if (!is_preserved_seed(assignments[i])) {
+      if (assignments[i].value >= 16) {
+        needs_refine = true;
+        break;
+      }
+      if (i > 0 && assignments[i].offset == assignments[i - 1].offset + 1 &&
+          assignments[i].value != 0) {
+        needs_refine = true;
+        break;
+      }
     }
   }
   if (!needs_refine) {
@@ -1975,9 +2070,102 @@ static void try_minimize_small_model(
   try {
     __z3_solver.set("timeout", 50U);
 
+    // Step 0a: Preserve seed values for all bytes outside root_inputs so
+    // solving a deep branch does not gratuitously corrupt surrounding structured
+    // input (e.g., XML tags, protocol headers, or adjacent fields).
+    std::vector<uint64_t> non_root_offsets;
+    bool any_non_root_changed = false;
+    for (const auto &a : assignments) {
+      if (root_inputs.count(static_cast<u32>(a.offset)) == 0 &&
+          vars.find(a.offset) != vars.end() &&
+          input_seed.find(static_cast<u32>(a.offset)) != input_seed.end()) {
+        non_root_offsets.push_back(a.offset);
+        if (input_seed[static_cast<u32>(a.offset)] != a.value) {
+          any_non_root_changed = true;
+        }
+      }
+    }
+    if (any_non_root_changed && !non_root_offsets.empty()) {
+      __z3_solver.push();
+      for (uint64_t off : non_root_offsets) {
+        __z3_solver.add(vars.at(off) ==
+                        __z3_context.bv_val(input_seed[static_cast<u32>(off)], 8));
+      }
+      if (__z3_solver.check() == z3::sat) {
+        pushes++;
+        refresh_from_solver();
+      } else {
+        __z3_solver.pop();
+        if (non_root_offsets.size() <= 16) {
+          __z3_solver.set("timeout", 20U);
+          for (uint64_t off : non_root_offsets) {
+            __z3_solver.push();
+            __z3_solver.add(
+                vars.at(off) ==
+                __z3_context.bv_val(input_seed[static_cast<u32>(off)], 8));
+            if (__z3_solver.check() == z3::sat) {
+              pushes++;
+              refresh_from_solver();
+            } else {
+              __z3_solver.pop();
+            }
+          }
+          __z3_solver.set("timeout", 50U);
+        }
+      }
+    }
+
+    // Step 0b: For multi-byte root constraints (e.g. v[1] ^ v[2] == c) on
+    // non-zero structured seeds, greedily preserve as many root seed bytes as
+    // possible to produce a minimal mutation (e.g. keep v[1]='A', solve v[2]).
+    if (root_inputs.size() >= 2 && root_inputs.size() <= 16) {
+      std::vector<uint64_t> root_mutated;
+      for (const auto &a : assignments) {
+        if (root_inputs.count(static_cast<u32>(a.offset)) != 0 &&
+            vars.find(a.offset) != vars.end()) {
+          auto sit = input_seed.find(static_cast<u32>(a.offset));
+          if (sit != input_seed.end() && sit->second != 0 &&
+              sit->second != a.value) {
+            root_mutated.push_back(a.offset);
+          }
+        }
+      }
+      if (!root_mutated.empty()) {
+        __z3_solver.set("timeout", 20U);
+        size_t tried_root = 0;
+        for (uint64_t off : root_mutated) {
+          if (tried_root >= 8) {
+            break;
+          }
+          tried_root++;
+          __z3_solver.push();
+          __z3_solver.add(
+              vars.at(off) ==
+              __z3_context.bv_val(input_seed[static_cast<u32>(off)], 8));
+          if (__z3_solver.check() == z3::sat) {
+            pushes++;
+            refresh_from_solver();
+          } else {
+            __z3_solver.pop();
+          }
+        }
+        __z3_solver.set("timeout", 50U);
+      }
+    }
+
+    if (assignments.size() > 64) {
+      while (pushes > 0) {
+        __z3_solver.pop();
+        pushes--;
+      }
+      __z3_solver.set("timeout", 5000U);
+      return;
+    }
+
     // Step 1: Zero out upper bytes of contiguous multi-byte little-endian
-    // scalars (e.g. size_t / uint64_t / int32_t length/count fields) so Z3
-    // prefers compact counts instead of 0x2000 or 0x8000000000000000.
+    // scalars (e.g. size_t / uint64_t / int32_t length/count fields) that were
+    // mutated away from the seed, so Z3 prefers compact counts instead of
+    // 0x2000 or 0x8000000000000000 without corrupting preserved seed bytes.
     bool zeroed_upper = false;
     for (uint64_t stride : {8ULL, 4ULL}) {
       std::vector<z3::expr> upper_zero;
@@ -1993,7 +2181,8 @@ static void try_minimize_small_model(
           uint64_t run_start = assignments[idx].offset;
           for (size_t j = idx; j < end; j++) {
             if ((assignments[j].offset - run_start) % stride != 0 &&
-                assignments[j].value != 0) {
+                assignments[j].value != 0 &&
+                !is_preserved_seed(assignments[j])) {
               auto it = vars.find(assignments[j].offset);
               if (it != vars.end()) {
                 upper_zero.push_back(it->second ==
@@ -2040,7 +2229,8 @@ static void try_minimize_small_model(
         tried++;
         std::vector<z3::expr> word_zero;
         for (const auto &a : assignments) {
-          if (a.offset / 4 == chunk && (a.offset % 4 != 0) && a.value != 0) {
+          if (a.offset / 4 == chunk && (a.offset % 4 != 0) && a.value != 0 &&
+              !is_preserved_seed(a)) {
             auto it = vars.find(a.offset);
             if (it != vars.end()) {
               word_zero.push_back(it->second == __z3_context.bv_val(0, 8));
@@ -2079,7 +2269,8 @@ static void try_minimize_small_model(
         tried++;
         std::vector<z3::expr> hi_zero;
         for (const auto &a : assignments) {
-          if (a.offset / 8 == qw && (a.offset % 8 >= 4) && a.value != 0) {
+          if (a.offset / 8 == qw && (a.offset % 8 >= 4) && a.value != 0 &&
+              !is_preserved_seed(a)) {
             auto it = vars.find(a.offset);
             if (it != vars.end()) {
               hi_zero.push_back(it->second == __z3_context.bv_val(0, 8));
@@ -2108,7 +2299,8 @@ static void try_minimize_small_model(
     // so an ASCII constraint on one byte doesn't block shrinking a length byte.
     std::vector<uint64_t> large_offsets;
     for (const auto &a : assignments) {
-      if (a.value >= 16 && vars.find(a.offset) != vars.end()) {
+      if (a.value >= 16 && !is_preserved_seed(a) &&
+          vars.find(a.offset) != vars.end()) {
         large_offsets.push_back(a.offset);
       }
     }
@@ -2374,9 +2566,10 @@ dfsan_solve_path_constraint(dfsan_label label, u8 desired_taken,
 
   try {
     __serialize_saw_fp = false;
-    std::unordered_map<dfsan_label, z3::expr> solve_memo;
-    __active_solve_memo = &solve_memo;
+    std::unordered_map<dfsan_label, SolveMemoEntry> solve_memo;
+    SolveMemoScope solve_memo_scope(&solve_memo);
     std::vector<z3::expr> assertions;
+    std::vector<z3::expr> nested_load_assertions;
     begin_solve_assumption_collection();
 
     std::unordered_set<u32> root_inputs;
@@ -2409,7 +2602,7 @@ dfsan_solve_path_constraint(dfsan_label label, u8 desired_taken,
       }
       for (auto &expr : nested_load_deps) {
         if (added.insert(expr).second) {
-          assertions.push_back(expr);
+          nested_load_assertions.push_back(expr);
         }
       }
     }
@@ -2426,8 +2619,26 @@ dfsan_solve_path_constraint(dfsan_label label, u8 desired_taken,
     for (auto &expr : assertions) {
       active_solver.add(expr);
     }
+    bool pushed_nested_loads = false;
+    if (!nested_load_assertions.empty()) {
+      active_solver.push();
+      pushed_nested_loads = true;
+      for (auto &expr : nested_load_assertions) {
+        active_solver.add(expr);
+      }
+    }
 
     z3::check_result result = active_solver.check();
+    // If strict concretization of prior symbolic-load addresses (e.g. ctype or
+    // parser byte-class lookup tables like libexpat's latin1_byte_type[c])
+    // over-constrained the input into spurious UNSAT, retry with only the core
+    // path-direction constraints and root load deps. Concolic re-execution
+    // validates whether the resulting concrete input follows the path.
+    if (result == z3::unsat && pushed_nested_loads) {
+      active_solver.pop();
+      pushed_nested_loads = false;
+      result = active_solver.check();
+    }
     solve_assumptions = take_solve_assumptions();
     if (result == z3::unsat) {
       if (assumption_count != nullptr) {
@@ -2456,7 +2667,7 @@ dfsan_solve_path_constraint(dfsan_label label, u8 desired_taken,
       z3::model model = active_solver.get_model();
       append_model_assignments(model, solved_assignments);
       if (!__serialize_saw_fp) {
-        try_minimize_small_model(model, solved_assignments);
+        try_minimize_small_model(model, solved_assignments, root_inputs);
       }
     }
 

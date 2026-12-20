@@ -272,9 +272,9 @@ def workflow_tool_specs() -> list[dict[str, Any]]:
         {
             "name": "probe_stdin",
             "description": (
-                "Single-run concrete or symbolic probe: run target with stdin until any address "
-                "in addresses (or exit/timeout), returning matched_address, state, newest path "
-                "constraints, and optional registers or disassembly."
+                "Single-run concrete or symbolic probe: run target (with stdin or argv/file args) "
+                "until any address in addresses (or exit/timeout), returning matched_address, state, "
+                "newest path constraints, and optional registers or disassembly."
             ),
             "inputSchema": {
                 "type": "object",
@@ -308,10 +308,10 @@ def workflow_tool_specs() -> list[dict[str, Any]]:
                     },
                     "input_length": {
                         "type": "integer",
-                        "minimum": 1,
+                        "minimum": 0,
                         "maximum": _MAX_INPUT_LENGTH,
                         "default": _DEFAULT_INPUT_LENGTH,
-                        "description": "Exact stdin byte length (filled/padded with fill_byte).",
+                        "description": "Exact stdin byte length (0 skips stdin; omitted with args also skips default stdin).",
                     },
                     "fill_byte": {
                         "type": "integer",
@@ -577,6 +577,27 @@ def _cache_best_input(session: Any, target: str, data: bytes) -> None:
     if len(_LAST_BEST_INPUTS) >= _MAX_CACHED_INPUTS:
         _LAST_BEST_INPUTS.clear()
     _LAST_BEST_INPUTS[(id(session), target)] = data
+
+
+def _has_explicit_stdin_seed(arguments: dict[str, Any]) -> bool:
+    """Return True when the caller explicitly requested stdin seed data."""
+    if arguments.get("seed_hex") is not None and str(arguments.get("seed_hex")).strip() != "":
+        return True
+    if arguments.get("seed_utf8") is not None:
+        return True
+    if arguments.get("seed_patches"):
+        return True
+    if bool(arguments.get("use_last_best", False)):
+        return True
+    if bool(arguments.get("append_newline", False)):
+        return True
+    raw_len = arguments.get("input_length")
+    if raw_len is not None:
+        try:
+            return _parse_int(raw_len) > 0
+        except ValueError:
+            return True
+    return False
 
 
 def _build_seed_bytes(
@@ -1223,7 +1244,16 @@ def _run_probe_stdin(arguments: dict[str, Any], session: Any) -> dict[str, Any]:
     )
     target_args = arguments.get("args")
     cwd = arguments.get("cwd")
-    seed_bytes = _build_seed_bytes(arguments, session=session, target=target)
+    has_args = isinstance(target_args, list) and len(target_args) > 0
+    raw_input_length = arguments.get("input_length")
+    explicit_zero_stdin = False
+    if raw_input_length is not None:
+        try:
+            explicit_zero_stdin = _parse_int(raw_input_length) == 0
+        except ValueError:
+            explicit_zero_stdin = False
+    skip_stdin = explicit_zero_stdin or (has_args and not _has_explicit_stdin_seed(arguments))
+    seed_bytes = b"" if skip_stdin else _build_seed_bytes(arguments, session=session, target=target)
     symbolic = bool(arguments.get("symbolic", True))
     close_stdin = bool(arguments.get("close_stdin", True))
     timeout = _clamp_float(arguments.get("timeout"), _DEFAULT_STEP_TIMEOUT, 0.5, _MAX_STEP_TIMEOUT)
@@ -1234,7 +1264,8 @@ def _run_probe_stdin(arguments: dict[str, Any], session: Any) -> dict[str, Any]:
     disassemble_count = _clamp_int(arguments.get("disassemble_count"), 0, 0, 64)
 
     _start_target(session, target, target_args, cwd)
-    session.write_stdin(seed_bytes, symbolic=symbolic)
+    if not skip_stdin:
+        session.write_stdin(seed_bytes, symbolic=symbolic)
     if close_stdin:
         _safe_close_stdin(session)
 
@@ -1331,7 +1362,15 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
     target_args = arguments.get("args")
     cwd = arguments.get("cwd")
     fill_byte = _clamp_int(arguments.get("fill_byte"), _DEFAULT_FILL_BYTE, 0, 255)
-    seed_bytes = _build_seed_bytes(arguments, session=session, target=target)
+    raw_sym_at = arguments.get("symbolize_at_address")
+    explicit_stdin = _has_explicit_stdin_seed(arguments)
+    buffer_mode_requested = raw_sym_at is not None and str(raw_sym_at).strip() != ""
+    send_buffer_mode_stdin = explicit_stdin
+    seed_bytes = (
+        b""
+        if (buffer_mode_requested and not send_buffer_mode_stdin)
+        else _build_seed_bytes(arguments, session=session, target=target)
+    )
     waypoint_addrs, waypoint_addr_ints = _normalize_address_list(
         arguments.get("waypoint_addresses"), field_name="waypoint_addresses", required=False
     )
@@ -1345,14 +1384,13 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
     cfg_edge_max = (max(cfg_max_dist, 1) + 1) * 1000
     cfg_inf = 10**9
 
-    raw_sym_at = arguments.get("symbolize_at_address")
     symbolize_at_addr: str | None = None
     buffer_mode = False
     sym_buf_literal_addr: int | None = None
     sym_buf_reg_expr: str | None = None
     sym_buf_len = 0
     initial_buffer_bytes: bytes | None = None
-    if raw_sym_at is not None and str(raw_sym_at).strip():
+    if buffer_mode_requested:
         _, symbolize_at_addr = _normalize_address(raw_sym_at)
         buffer_mode = True
         raw_buf_unified = arguments.get("symbolize_buffer")
@@ -1508,7 +1546,8 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
         run_timeout = min(step_timeout, remaining)
         sym_offset_base = 0
         if buffer_mode and symbolize_at_addr is not None:
-            session.write_stdin(seed_bytes, symbolic=False)
+            if send_buffer_mode_stdin:
+                session.write_stdin(seed_bytes, symbolic=False)
             _safe_close_stdin(session)
             try:
                 pre_resp = session.break_at_addresses([symbolize_at_addr], timeout=run_timeout)

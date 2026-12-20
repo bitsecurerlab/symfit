@@ -1093,6 +1093,108 @@ class AciInterfaceTests(unittest.TestCase):
         )
         self.assertIn("High UNSAT rate (7/8)", h_unsat or "")
 
+    def test_non_stdin_skips_spurious_default_write_stdin(self) -> None:
+        class _RecordingSession:
+            def __init__(self) -> None:
+                self.write_stdin_calls: list[tuple[bytes, bool]] = []
+                self.close_stdin_calls = 0
+                self.mem: dict[int, bytes] = {0x7000: b"AAAA"}
+
+            def start(self, target: str, args=None, cwd=None) -> dict:
+                return {"ok": True}
+
+            def close(self) -> dict:
+                return {"ok": True}
+
+            def write_stdin(self, data: bytes, *, symbolic: bool = False) -> dict:
+                self.write_stdin_calls.append((data, symbolic))
+                return {"ok": True}
+
+            def close_stdin(self) -> dict:
+                self.close_stdin_calls += 1
+                return {"ok": True}
+
+            def break_at_addresses(self, addresses: list[str], *, timeout: float = 15.0) -> dict:
+                return {
+                    "ok": True,
+                    "result": {"matched": True, "matched_address": addresses[0]},
+                    "state": {"status": "paused", "pc": addresses[0]},
+                }
+
+            def get_registers(self) -> dict:
+                return {"ok": True, "result": {"registers": {"rdi": "0x7000"}}}
+
+            def read_memory(self, address: str, size: int) -> dict:
+                base = int(address, 16)
+                return {"ok": True, "result": {"bytes_hex": self.mem[base][:size].hex()}}
+
+            def write_memory(self, address: str, data: bytes) -> dict:
+                self.mem[int(address, 16)] = data
+                return {"ok": True}
+
+            def symbolize_memory(self, address: str, size: int) -> dict:
+                return {"ok": True, "result": {"base_offset": 0}}
+
+            def recent_path_constraints(self, *, limit: int = 24) -> dict:
+                return {"ok": True, "result": {"constraints": []}}
+
+        # 1) probe_stdin with args and no explicit stdin seed skips write_stdin.
+        s1 = _RecordingSession()
+        p1 = call_tool(
+            "probe_stdin",
+            {"target": "/bin/cli", "args": ["AAAA"], "addresses": ["0x401100"]},
+            s1,
+        )
+        self.assertTrue(p1["matched"])
+        self.assertEqual(s1.write_stdin_calls, [])
+        self.assertEqual(p1["input_length"], 0)
+        self.assertEqual(s1.close_stdin_calls, 1)
+
+        # 2) probe_stdin with explicit input_length=0 also skips write_stdin.
+        s2 = _RecordingSession()
+        p2 = call_tool(
+            "probe_stdin",
+            {"target": "/bin/cli", "addresses": ["0x401100"], "input_length": 0},
+            s2,
+        )
+        self.assertEqual(s2.write_stdin_calls, [])
+        self.assertEqual(p2["input_length"], 0)
+
+        # 3) concolic_search in buffer_mode without explicit stdin seed skips write_stdin.
+        s3 = _RecordingSession()
+        c3 = call_tool(
+            "concolic_search",
+            {
+                "target": "/bin/cli",
+                "args": ["AAAA"],
+                "target_addresses": ["0x401200"],
+                "symbolize_at_address": "0x401100",
+                "symbolize_buffer": "rdi",
+                "symbolize_length": 4,
+            },
+            s3,
+        )
+        self.assertTrue(c3["reached"])
+        self.assertEqual(s3.write_stdin_calls, [])
+        self.assertEqual(s3.close_stdin_calls, 1)
+
+        # 4) concolic_search in buffer_mode WITH explicit seed_hex still writes concrete stdin.
+        s4 = _RecordingSession()
+        c4 = call_tool(
+            "concolic_search",
+            {
+                "target": "/bin/png",
+                "target_addresses": ["0x401200"],
+                "seed_hex": "89504e47",
+                "symbolize_at_address": "0x401100",
+                "symbolize_buffer": "rdi",
+                "symbolize_length": 4,
+            },
+            s4,
+        )
+        self.assertTrue(c4["reached"])
+        self.assertEqual(s4.write_stdin_calls, [(b"\x89PNG", False)])
+
 
 if __name__ == "__main__":
     unittest.main()

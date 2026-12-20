@@ -1784,7 +1784,9 @@ static void ia_ensure_symbolic_mode_active(void)
 }
 
 static dfsan_label ia_create_symbolic_value_label(uint32_t width_bits,
-                                                  uint64_t base_offset, uint64_t pc)
+                                                  uint64_t base_offset,
+                                                  uint64_t concrete_value,
+                                                  uint64_t pc)
 {
     dfsan_label acc = 0;
     uint32_t byte_count;
@@ -1796,7 +1798,9 @@ static dfsan_label ia_create_symbolic_value_label(uint32_t width_bits,
 
     byte_count = width_bits / 8;
     for (i = 0; i < byte_count; i++) {
-        dfsan_label byte_label = dfsan_create_label((off_t)(base_offset + i));
+        uint8_t byte_val = (uint8_t)((concrete_value >> (i * 8)) & 0xffu);
+        dfsan_label byte_label = dfsan_create_label_with_value(
+            (int)(base_offset + i), byte_val);
         if (byte_label == 0) {
             return 0;
         }
@@ -1821,7 +1825,8 @@ static void ia_symbolize_stdin_segment(uint8_t *host_ptr, size_t size,
         return;
     }
     for (i = 0; i < size; i++) {
-        dfsan_label label = dfsan_create_label((int)(stream_offset + i));
+        dfsan_label label = dfsan_create_label_with_value(
+            (int)(stream_offset + i), host_ptr[i]);
         dfsan_store_label(label, host_ptr + i, 1, pc);
     }
     ia_ensure_symbolic_mode_active();
@@ -3906,7 +3911,7 @@ static QDict *ia_handle_symbolize_register(int64_t id, QDict *params)
     ia_state.symbolic_value_next_offset += MAX(1u, width_bits / 8);
     qemu_mutex_unlock(&ia_state.lock);
 
-    reg_label = ia_create_symbolic_value_label(width_bits, base_offset, get_pc(env));
+    reg_label = ia_create_symbolic_value_label(width_bits, base_offset, value, get_pc(env));
     if (reg_label == 0) {
         qobject_unref(result);
         return ia_make_error_response(id, "internal_error", "failed to create symbolic register label");
