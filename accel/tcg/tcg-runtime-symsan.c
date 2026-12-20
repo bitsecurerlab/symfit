@@ -107,12 +107,12 @@ void raise_exception_ra(CPUARMState *env, uint32_t excp, uint32_t syndrome,
 #endif
 
 
-static void symsan_stop_for_watchpoint(CPUArchState *env)
+static void symsan_stop_for_watchpoint(CPUArchState *env, uintptr_t ra)
 {
 #ifdef TARGET_I386
-    raise_exception_err_ra(env, EXCP_SWITCH, 0, GETPC());
+    raise_exception_err_ra(env, EXCP_SWITCH, 0, ra);
 #elif defined(TARGET_ARM)
-    raise_exception_ra(env, EXCP_SWITCH, 0, 1, GETPC());
+    raise_exception_ra(env, EXCP_SWITCH, 0, 1, ra);
 #else
 #error "Unsupported architecture for watchpoints"
 #endif
@@ -1422,7 +1422,7 @@ void HELPER(symsan_watch_store_guest)(CPUArchState *env, target_ulong addr,
     }
     if (ia_rpc_check_write_watchpoint(env_cpu(env), addr, length, get_pc(env))) {
     #ifdef CONFIG_USER_ONLY
-        symsan_stop_for_watchpoint(env);
+        symsan_stop_for_watchpoint(env, GETPC());
     #else
         vm_stop(RUN_STATE_PAUSED);
         cpu_loop_exit_restore(env_cpu(env), GETPC());
@@ -1438,7 +1438,7 @@ void HELPER(symsan_watch_read_guest)(CPUArchState *env, target_ulong addr,
     }
     if (ia_rpc_check_read_watchpoint(env_cpu(env), addr, length, get_pc(env))) {
     #ifdef CONFIG_USER_ONLY
-        symsan_stop_for_watchpoint(env);
+        symsan_stop_for_watchpoint(env, GETPC());
     #else
         vm_stop(RUN_STATE_PAUSED);
         cpu_loop_exit_restore(env_cpu(env), GETPC());

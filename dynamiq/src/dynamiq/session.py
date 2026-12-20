@@ -381,15 +381,34 @@ class AnalysisSession:
             result["pc"] = self.state.pc
         return self._response("advance", result)
 
-    def _wait_for_continue_stop(self, timeout: float) -> dict[str, Any]:
-        deadline = time.time() + timeout
+    def _wait_for_continue_stop(
+        self,
+        timeout: float,
+        *,
+        wait_past_initial_stdin_block: bool = False,
+    ) -> dict[str, Any]:
+        start_time = time.time()
+        deadline = start_time + timeout
+        # When write_stdin just unblocked a read(0) syscall, allow a brief grace
+        # window for the guest thread to leave the previous syscall_block before
+        # treating a blocked read(0) state as a fresh stop.
+        unblock_grace_deadline = start_time + min(0.2, timeout * 0.25)
+        left_initial_block = not wait_past_initial_stdin_block
         while time.time() < deadline:
             state_payload = self.backend.get_state()
             self._merge_state(state_payload)
+            if not left_initial_block:
+                if not self._is_stdin_io_block():
+                    left_initial_block = True
+                elif time.time() < unblock_grace_deadline:
+                    time.sleep(0.01)
+                    continue
+                else:
+                    left_initial_block = True
             if self.state.session_status in {"paused", "idle", "blocked", "exited", "closed"}:
                 result = self._continue_stop_result(state_payload)
                 return self._response("advance", result)
-            time.sleep(0.05)
+            time.sleep(0.02)
         self._merge_state(self.backend.get_state())
         result = {
             "mode": "continue",
@@ -670,9 +689,18 @@ class AnalysisSession:
         except Exception:
             pass
         should_observe_without_resume = self.state.session_status in {"blocked", "running"}
+        was_stdin_blocked = self._is_stdin_io_block()
+        if should_observe_without_resume:
+            if self.breakpoints:
+                self._sync_backend_breakpoints()
+            if self.watchpoints:
+                self._sync_backend_watchpoints()
         write_result = self.write_stdin(data=data, symbolic=symbolic)
         if should_observe_without_resume:
-            advance_result = self._wait_for_continue_stop(timeout)
+            advance_result = self._wait_for_continue_stop(
+                timeout,
+                wait_past_initial_stdin_block=was_stdin_blocked,
+            )
         else:
             advance_result = self.advance(mode="continue", timeout=timeout)
         return self._response(

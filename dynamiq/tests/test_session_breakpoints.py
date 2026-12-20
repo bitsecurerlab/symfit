@@ -929,3 +929,68 @@ def test_session_path_constraint_closure_forwards_backend_result() -> None:
     assert result["result"]["root"]["taken"] is True
     assert result["result"]["constraints"][0]["label"] == "0x6"
     assert result["result"]["constraints"][0]["taken"] is True
+
+
+def test_write_stdin_and_advance_resyncs_breakpoints_and_watchpoints_when_stdin_blocked() -> None:
+    class _StdinBlockedBackend(FakeBackend):
+        def __init__(self) -> None:
+            super().__init__()
+            self.events: list[str] = []
+            self._polls = 0
+            self._unblocked = False
+
+        def set_breakpoints(self, addresses):  # noqa: ANN001
+            self.events.append(f"bp:{list(addresses)}")
+            return super().set_breakpoints(addresses)
+
+        def set_watchpoints(self, watchpoints):  # noqa: ANN001
+            self.events.append(f"wp:{len(watchpoints)}")
+            return super().set_watchpoints(watchpoints)
+
+        def write_stdin(self, data, symbolic=False):  # noqa: ANN001
+            del data, symbolic
+            self.events.append("write_stdin")
+            self._unblocked = True
+            return {"state": {}, "result": {"written": 5, "symbolic": False}}
+
+        def get_state(self):
+            if not self._unblocked:
+                return {
+                    "session_status": "blocked",
+                    "stop_reason": "syscall_block",
+                    "syscall": "read",
+                    "syscall_number": 0,
+                    "syscall_fd": 0,
+                    "pc": "0x7f000010",
+                    "capabilities": self.capabilities(),
+                }
+            self._polls += 1
+            if self._polls == 1:
+                # Simulate brief race where guest hasn't left read(0) yet.
+                return {
+                    "session_status": "blocked",
+                    "stop_reason": "syscall_block",
+                    "syscall": "read",
+                    "syscall_number": 0,
+                    "syscall_fd": 0,
+                    "pc": "0x7f000010",
+                    "capabilities": self.capabilities(),
+                }
+            return {
+                "session_status": "paused",
+                "pc": "0x401372",
+                "capabilities": self.capabilities(),
+            }
+
+    backend = _StdinBlockedBackend()
+    session = AnalysisSession(backend=backend)
+    session.start("target.bin")
+    session.bp_add("0x401372")
+    session.watch("0x500000", 4, mode="write")
+    backend.events.clear()
+
+    result = session.write_stdin_and_advance("hello", timeout=1.0)
+
+    assert backend.events == ["bp:['0x401372']", "wp:1", "write_stdin"]
+    assert result["result"]["advance"]["stop_reason"] == "breakpoint"
+    assert result["result"]["advance"]["pc"] == "0x401372"

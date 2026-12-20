@@ -213,6 +213,7 @@ static QDict *ia_make_error_response(int64_t id, const char *code,
                                      const char *message);
 static QDict *ia_make_ok_response(int64_t id, QDict *result);
 static void ia_clear_watchpoint_match_locked(void);
+static void ia_clear_read_watchpoint_match_locked(void);
 static void ia_clear_watchpoint_skip_locked(void);
 static bool ia_inspection_available_locked(void);
 
@@ -308,6 +309,7 @@ static void ia_clear_run_control_locked(void)
     ia_state.last_matched_pc = 0;
     ia_state.pause_pending = false;
     ia_clear_watchpoint_match_locked();
+    ia_clear_read_watchpoint_match_locked();
 }
 
 static void ia_clear_read_watchpoint_match_locked(void)
@@ -2465,6 +2467,13 @@ static QDict *ia_handle_query_status(int64_t id)
     qdict_put_int(result, "pending_stdin_bytes", ia_state.pending_stdin_bytes);
     qdict_put_int(result, "pending_symbolic_stdin_bytes",
                   ia_state.pending_symbolic_stdin_bytes);
+    if (ia_state.current_cpu &&
+        (ia_state.exec_state == IA_EXEC_PAUSED ||
+         (ia_state.exec_state == IA_EXEC_RUNNING && ia_state.syscall_blocked))) {
+        g_autofree char *pc_hex = g_strdup_printf(
+            "0x%" PRIx64, (uint64_t)get_pc(ia_state.current_cpu->env_ptr));
+        qdict_put_str(result, "pc", pc_hex);
+    }
     if (ia_state.exec_state == IA_EXEC_RUNNING && ia_state.syscall_blocked) {
         qdict_put_str(result, "stop_reason", "syscall_block");
         qdict_put_int(result, "syscall_number", ia_state.syscall_blocked_nr);
@@ -2640,10 +2649,12 @@ static QDict *ia_handle_resume(int64_t id)
 
     qemu_mutex_lock(&ia_state.lock);
     ia_clear_watchpoint_match_locked();
+    ia_clear_read_watchpoint_match_locked();
+    ia_state.last_insn_pc = 0;
+    ia_current_insn_pc = 0;
+    ia_state.start_paused = false;
     ia_state.run_requested = true;
-    if (ia_state.pending_termination) {
-        ia_state.start_paused = false;
-    } else {
+    if (!ia_state.pending_termination) {
         ia_state.exec_state = IA_EXEC_RUNNING;
     }
     ia_update_active_flag_locked();
@@ -2835,6 +2846,15 @@ static QDict *ia_handle_set_breakpoints(int64_t id, QDict *params)
     ia_state.stop_address_matched = false;
     ia_state.stop_address = 0;
     ia_state.last_matched_pc = 0;
+    ia_update_active_flag_locked();
+    if (atomic_read(&ia_instrumentation_active)) {
+        CPUState *flush_cpu = ia_state.current_cpu;
+        if (flush_cpu) {
+            qemu_mutex_unlock(&ia_state.lock);
+            tb_flush(flush_cpu);
+            qemu_mutex_lock(&ia_state.lock);
+        }
+    }
     qdict_put_str(result, "status", ia_status_string_locked());
     qdict_put_bool(result, "armed", count > 0);
     qdict_put(result, "breakpoints", installed);
@@ -2965,6 +2985,14 @@ static QDict *ia_handle_set_watchpoints(int64_t id, QDict *params)
     ia_clear_read_watchpoint_match_locked();
     ia_clear_read_watchpoint_skip_locked();
     ia_update_active_flag_locked();
+    if (atomic_read(&ia_instrumentation_active)) {
+        CPUState *flush_cpu = ia_state.current_cpu;
+        if (flush_cpu) {
+            qemu_mutex_unlock(&ia_state.lock);
+            tb_flush(flush_cpu);
+            qemu_mutex_lock(&ia_state.lock);
+        }
+    }
     qdict_put_str(result, "status", ia_status_string_locked());
     qdict_put_bool(result, "armed", (write_count > 0 || read_count > 0));
     qdict_put(result, "watchpoints", installed);
@@ -3052,7 +3080,16 @@ static QDict *ia_handle_resume_until_address(int64_t id, QDict *params)
                ia_state.exec_state != IA_EXEC_EXITED && ia_state.exec_state != IA_EXEC_PAUSED &&
                !ia_state.shutting_down) {
             if (!ia_cond_timedwait_deadline_locked(&deadline)) {
+                bool blocked_on_stdin =
+                    ia_state.syscall_blocked && ia_state.syscall_blocked_fd == 0;
                 timed_out = true;
+                if (blocked_on_stdin) {
+                    /* Guest is blocked in read(0) waiting for interactive stdin;
+                     * keep breakpoints armed so a subsequent write_stdin unblocks
+                     * and still traps at the installed breakpoints. */
+                    ia_update_active_flag_locked();
+                    break;
+                }
                 ia_state.stop_address_enabled = false;
                 ia_state.stop_address_set_enabled = false;
                 ia_state.stop_address_count = 0;
@@ -3227,7 +3264,16 @@ static QDict *ia_handle_resume_until_any_address(int64_t id, QDict *params)
                ia_state.exec_state != IA_EXEC_EXITED && ia_state.exec_state != IA_EXEC_PAUSED &&
                !ia_state.shutting_down) {
             if (!ia_cond_timedwait_deadline_locked(&deadline)) {
+                bool blocked_on_stdin =
+                    ia_state.syscall_blocked && ia_state.syscall_blocked_fd == 0;
                 timed_out = true;
+                if (blocked_on_stdin) {
+                    /* Guest is blocked in read(0) waiting for interactive stdin;
+                     * keep breakpoints armed so a subsequent write_stdin unblocks
+                     * and still traps at the installed breakpoints. */
+                    ia_update_active_flag_locked();
+                    break;
+                }
                 ia_state.stop_address_enabled = false;
                 ia_state.stop_address_set_enabled = false;
                 ia_state.stop_address_count = 0;
@@ -4636,6 +4682,20 @@ void ia_rpc_set_exec_state(IAExecState state)
         ia_clear_blocked_syscall_locked();
     }
     if (state == IA_EXEC_PAUSED) {
+        if (ia_state.current_cpu) {
+            uint64_t live_pc = (uint64_t)get_pc(ia_state.current_cpu->env_ptr);
+            ia_state.last_block_pc = live_pc;
+            ia_state.last_insn_pc = live_pc;
+            ia_current_insn_pc = live_pc;
+            if (ia_state.write_watchpoint_matched) {
+                ia_state.write_watchpoint_hit_pc = live_pc;
+                ia_state.write_watchpoint_skip_pc = live_pc;
+            }
+            if (ia_state.read_watchpoint_matched) {
+                ia_state.read_watchpoint_hit_pc = live_pc;
+                ia_state.read_watchpoint_skip_pc = live_pc;
+            }
+        }
         ia_state.pause_pending = false;
         qemu_cond_broadcast(&ia_state.cond);
     } else if (state == IA_EXEC_EXITED) {
@@ -4777,6 +4837,7 @@ bool ia_rpc_check_write_watchpoint(CPUState *cpu, uint64_t address,
             ia_state.write_watchpoint_hit_address = address;
             ia_state.write_watchpoint_hit_size = size;
             ia_state.write_watchpoint_hit_pc = current_pc;
+            ia_state.last_block_pc = current_pc;
             ia_state.write_watchpoint_skip_once = true;
             ia_state.write_watchpoint_skip_address = address;
             ia_state.write_watchpoint_skip_size = size;
@@ -4840,6 +4901,7 @@ bool ia_rpc_check_read_watchpoint(CPUState *cpu, uint64_t address,
             ia_state.read_watchpoint_hit_address = address;
             ia_state.read_watchpoint_hit_size = size;
             ia_state.read_watchpoint_hit_pc = current_pc;
+            ia_state.last_block_pc = current_pc;
             ia_state.read_watchpoint_skip_once = true;
             ia_state.read_watchpoint_skip_address = address;
             ia_state.read_watchpoint_skip_size = size;

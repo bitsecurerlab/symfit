@@ -24,7 +24,7 @@ Use this skill when operating the `dynamiq` MCP tools for dynamic binary analysi
 | Reach `target_addresses` via automated concolic search | `concolic_search` | `workflows` |
 | Run once to verify an input, check taint reachability, or inspect stops | `probe_target` | `workflows` |
 | Interactive debugging, breakpoints, backtraces, memory/register inspection & patching | `start`, `close`, `state`, `advance`, `bp_add`, `send_bytes`, `close_stdin`, `regs`, `mem`, `mem_write`, `disasm`, `bt` | `debug` |
-| Watchpoints, symbol/map queries, memory search, atomic I/O, low-level SMT, VMs, tracing | Enable via `DYNAMIQ_MCP_CATEGORIES` or `DYNAMIQ_MCP_PROFILE=full` | `debug_extra`, `symbolic`, `system` |
+| Watchpoints, symbol/map queries, memory search, atomic I/O, low-level SMT, VMs, tracing | Call `enable_tools {"categories": ["debug_extra" | "symbolic" | "system"]}` mid-session | `debug_extra`, `symbolic`, `system` |
 
 ## Core Workflows (`workflows` Category)
 
@@ -43,7 +43,7 @@ Runs the target once until any address in `addresses` (or exit/timeout), returni
 
 ## Specialized Reference Guides (Read On Demand)
 
-Default MCP profile is `DYNAMIQ_MCP_PROFILE=core` (`workflows` + `debug`: 14 tools). Select presets with `--profile core|workflows|full|primitives` or exact categories with `--categories` (`DYNAMIQ_MCP_CATEGORIES`).
+Default MCP profile is `DYNAMIQ_MCP_PROFILE=core` (`workflows` + `debug` + `enable_tools`). Load additional categories dynamically mid-session with `enable_tools {"categories": ["..."]}` (or at startup via `--profile` / `--categories`).
 
 | Reference Guide | Paired Categories | Read when... |
 |---|---|---|

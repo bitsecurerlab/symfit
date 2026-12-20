@@ -1533,7 +1533,7 @@ def test_mcp_tool_categories_partition_all_tools_and_profiles(monkeypatch) -> No
     assert len(seen) == len(set(seen)), "duplicate tool across MCP_TOOL_CATEGORIES"
     assert set(seen) == all_tool_names
 
-    # Default profile is lean `core` (workflows + debug = 13 tools), with workflows listed first.
+    # Default profile is lean `core` (workflows + debug + enable_tools = 15 tools), with workflows listed first.
     monkeypatch.delenv("DYNAMIQ_MCP_PROFILE", raising=False)
     monkeypatch.delenv("DYNAMIQ_MCP_CATEGORIES", raising=False)
     monkeypatch.delenv("DYNAMIQ_MCP_PRIMITIVES_ONLY", raising=False)
@@ -1542,7 +1542,7 @@ def test_mcp_tool_categories_partition_all_tools_and_profiles(monkeypatch) -> No
     assert listed is not None
     ordered_names = [item["name"] for item in listed["result"]["tools"]]
     assert ordered_names[:2] == ["concolic_search", "probe_target"]
-    expected_core = set(MCP_TOOL_CATEGORIES["workflows"]) | set(MCP_TOOL_CATEGORIES["debug"])
+    expected_core = set(MCP_TOOL_CATEGORIES["workflows"]) | set(MCP_TOOL_CATEGORIES["debug"]) | {"enable_tools"}
     assert set(ordered_names) == expected_core
     assert "start_system" not in set(ordered_names)
     assert "trace_start" not in set(ordered_names)
@@ -1551,16 +1551,21 @@ def test_mcp_tool_categories_partition_all_tools_and_profiles(monkeypatch) -> No
     )
     assert err_resp is not None and err_resp["result"]["isError"] is True
 
-    # Workflow-only profile exposes just the 2 workflows.
+    # Workflow-only profile exposes the 2 workflows + enable_tools.
     wf_server = InteractiveAnalysisMcpServer(session_factory=FakeSession, profile="workflows")
-    assert set(wf_server._tools.keys()) == {"concolic_search", "probe_target"}
+    assert set(wf_server._tools.keys()) == {"concolic_search", "probe_target", "enable_tools"}
 
-    # Composable categories via env var.
+    # Composable categories via env var also include enable_tools when partial.
     monkeypatch.setenv("DYNAMIQ_MCP_CATEGORIES", "workflows,symbolic")
     custom_server = InteractiveAnalysisMcpServer(session_factory=FakeSession)
     assert set(custom_server._tools.keys()) == (
-        set(MCP_TOOL_CATEGORIES["workflows"]) | set(MCP_TOOL_CATEGORIES["symbolic"])
+        set(MCP_TOOL_CATEGORIES["workflows"]) | set(MCP_TOOL_CATEGORIES["symbolic"]) | {"enable_tools"}
     )
+
+    # Full and primitives-only profiles omit enable_tools.
+    assert "enable_tools" not in full_server._tools
+    prim_server = InteractiveAnalysisMcpServer(session_factory=FakeSession, profile="primitives")
+    assert "enable_tools" not in prim_server._tools
 
     # Invalid profile / category raises ValueError.
     for kwargs, needle in (
@@ -1574,3 +1579,106 @@ def test_mcp_tool_categories_partition_all_tools_and_profiles(monkeypatch) -> No
         else:
             raise AssertionError(f"expected ValueError for {kwargs}")
     assert set(MCP_PROFILES.keys()) == {"core", "workflows", "full", "primitives"}
+
+
+def test_mcp_enable_tools_dynamic_unlock_and_list_changed_notification(monkeypatch) -> None:  # noqa: ANN001
+    import io
+
+    monkeypatch.delenv("DYNAMIQ_MCP_PROFILE", raising=False)
+    monkeypatch.delenv("DYNAMIQ_MCP_CATEGORIES", raising=False)
+    monkeypatch.delenv("DYNAMIQ_MCP_PRIMITIVES_ONLY", raising=False)
+
+    server = InteractiveAnalysisMcpServer(session_factory=FakeSession)
+    init_resp = server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    assert init_resp is not None
+    assert init_resp["result"]["capabilities"]["tools"]["listChanged"] is True
+
+    # Unlock debug_extra dynamically mid-session.
+    resp = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "enable_tools", "arguments": {"categories": ["debug_extra"]}},
+        }
+    )
+    assert resp is not None and resp["result"]["isError"] is False
+    payload = json.loads(resp["result"]["content"][0]["text"])["result"]
+    assert payload["list_changed"] is True
+    assert "watch" in payload["added_tools"]
+    assert "debug_extra" in payload["enabled_categories"]
+    assert server.drain_notifications() == [{"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}]
+    assert server.drain_notifications() == []
+
+    # Now `watch` is callable immediately.
+    listed = server.handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})
+    assert listed is not None
+    listed_names = {item["name"] for item in listed["result"]["tools"]}
+    assert "watch" in listed_names
+    assert "enable_tools" in listed_names
+
+    # Re-enabling the same category is a no-op with no notification.
+    resp_noop = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "enable_tools", "arguments": {"categories": ["debug_extra"]}},
+        }
+    )
+    assert resp_noop is not None and resp_noop["result"]["isError"] is False
+    noop_payload = json.loads(resp_noop["result"]["content"][0]["text"])["result"]
+    assert noop_payload["list_changed"] is False
+    assert noop_payload["added_tools"] == []
+    assert server.drain_notifications() == []
+
+    # Invalid category returns an error without mutating tools.
+    resp_err = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "enable_tools", "arguments": {"categories": ["nonexistent"]}},
+        }
+    )
+    assert resp_err is not None and resp_err["result"]["isError"] is True
+    assert server.drain_notifications() == []
+
+    # Unlocking "all" exposes every tool and removes `enable_tools` once complete.
+    resp_all = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {"name": "enable_tools", "arguments": {"categories": ["all"]}},
+        }
+    )
+    assert resp_all is not None and resp_all["result"]["isError"] is False
+    all_payload = json.loads(resp_all["result"]["content"][0]["text"])["result"]
+    assert all_payload["list_changed"] is True
+    assert all_payload["remaining_categories"] == []
+    assert "enable_tools" not in server._tools
+    assert server.drain_notifications() == [{"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}]
+
+    # Verify run_stdio emits the list_changed notification line over stdio.
+    import sys
+    from dynamiq.mcp_server import run_stdio
+
+    stdio_server = InteractiveAnalysisMcpServer(session_factory=FakeSession)
+    req_line = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "enable_tools", "arguments": {"categories": ["symbolic"]}},
+        }
+    ) + "\n"
+    in_buf = io.StringIO(req_line)
+    out_buf = io.StringIO()
+    monkeypatch.setattr(sys, "stdin", in_buf)
+    monkeypatch.setattr(sys, "stdout", out_buf)
+    assert run_stdio(stdio_server) == 0
+    lines = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
+    assert len(lines) == 2
+    assert lines[0]["id"] == 7 and lines[0]["result"]["isError"] is False
+    assert lines[1] == {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}

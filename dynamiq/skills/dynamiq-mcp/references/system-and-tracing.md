@@ -1,7 +1,7 @@
 # System-Mode VMs & Tracing (`system` Category)
 
 **MCP tools (5):** `start_system`, `trace_start`, `trace_stop`, `trace_status`, `trace_get`  
-**Enable:** `--categories debug,system` (`DYNAMIQ_MCP_CATEGORIES`) or `--profile full`.
+**Enable:** `enable_tools {"categories":["system"]}` mid-session, `--categories debug,system`, or `--profile full`.
 
 ## Full-System QEMU VMs (`start_system`)
 - Launch with explicit QEMU args, e.g.:

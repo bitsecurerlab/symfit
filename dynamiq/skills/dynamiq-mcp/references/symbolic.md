@@ -1,7 +1,7 @@
 # Low-Level Symbolic & SMT Primitives (`symbolic` Category)
 
 **MCP tools (6):** `symbolize_mem`, `symbolize_reg`, `expr`, `recent_path_constraints`, `path_constraint_closure`, `solve_path_constraint`  
-**Enable:** `--categories workflows,debug,symbolic` (`DYNAMIQ_MCP_CATEGORIES`) or `--profile full`.
+**Enable:** `enable_tools {"categories":["symbolic"]}` mid-session, `--categories workflows,debug,symbolic`, or `--profile full`.
 
 Use these when a target does not fit `concolic_search` (e.g., multi-turn interactive protocols, custom register symbolization, or inspecting individual value expressions).
 

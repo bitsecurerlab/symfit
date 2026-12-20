@@ -1342,16 +1342,25 @@ TCGTemp *tcg_global_mem_new_internal(TCGType type, TCGv_ptr base,
     #endif
 
     else if (strstart(name, "global", NULL)) {
-        printf("[TCG-CONFIG] HATS! Name: %s, Offset: offset %ld\n", name, (long)offset);
+        if (getenv("SYMFIT_TCG_DEBUG")) {
+            fprintf(stderr, "[TCG-CONFIG] HATS! Name: %s, Offset: offset %ld\n",
+                    name, (long)offset);
+        }
         ts_expr->mem_offset = offset + sizeof(target_ulong);
-    } 
+    }
     else {
-        if (name) {
-             printf("[TCG-CONFIG] Fallthrough Global: %s | Offset: %ld | Base: %s\n", 
-                    name, (long)offset, (base_ts && base_ts->name) ? base_ts->name : "NULL");
-        } else {
-             printf("[TCG-CONFIG] Fallthrough Global: [NULL NAME] | Offset: %ld | Base: %s\n", 
-                    (long)offset, (base_ts && base_ts->name) ? base_ts->name : "NULL");
+        if (getenv("SYMFIT_TCG_DEBUG")) {
+            if (name) {
+                fprintf(stderr,
+                        "[TCG-CONFIG] Fallthrough Global: %s | Offset: %ld | Base: %s\n",
+                        name, (long)offset,
+                        (base_ts && base_ts->name) ? base_ts->name : "NULL");
+            } else {
+                fprintf(stderr,
+                        "[TCG-CONFIG] Fallthrough Global: [NULL NAME] | Offset: %ld | Base: %s\n",
+                        (long)offset,
+                        (base_ts && base_ts->name) ? base_ts->name : "NULL");
+            }
         }
         ts_expr->mem_offset = base_ts->sym_offset + expr_idx * sizeof(void *);
     }

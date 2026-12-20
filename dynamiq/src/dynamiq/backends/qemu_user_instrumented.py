@@ -1274,6 +1274,13 @@ class QemuUserInstrumentedBackend:
         if "watchpoint" in payload:
             watchpoint = payload.get("watchpoint")
             self._state["watchpoint"] = dict(watchpoint) if isinstance(watchpoint, dict) else None
+        pc = payload.get("pc")
+        if isinstance(pc, str) and pc:
+            self._state["pc"] = pc
+        elif isinstance(self._state.get("watchpoint"), dict):
+            wp_pc = self._state["watchpoint"].get("pc")
+            if isinstance(wp_pc, str) and wp_pc:
+                self._state["pc"] = wp_pc
 
     def _apply_trace_status(self, payload: dict[str, Any]) -> None:
         if not isinstance(payload, dict):

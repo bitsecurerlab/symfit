@@ -226,26 +226,73 @@ class InteractiveAnalysisMcpServer:
         self._stderr_cursor = 0
         self._max_advance_timeout = self._read_max_advance_timeout()
         self._rpc_timeout = self._read_rpc_timeout()
+        resolved_profile = (profile or os.environ.get("DYNAMIQ_MCP_PROFILE") or "").strip().lower()
+        self._primitives_only = self._primitives_only_enabled() or (
+            categories is None and resolved_profile == "primitives"
+        )
         self._enabled_categories: tuple[str, ...] = resolve_enabled_categories(
             profile=profile,
             categories=categories,
             primitives_only=self._primitives_only_enabled(),
         )
+        self._pending_notifications: list[JSON] = []
+        self._workflow_tool_names: set[str] = set()
+        self._all_primitive_tools: dict[str, ToolSpec] = {tool.name: tool for tool in self._build_tools()}
+        self._all_workflow_tools: dict[str, ToolSpec] = {
+            raw["name"]: ToolSpec(raw["name"], raw["description"], raw["inputSchema"])
+            for raw in workflow_tool_specs()
+        }
+        self._enable_tools_spec = ToolSpec(
+            name="enable_tools",
+            description=(
+                "Dynamically enable additional Dynamiq MCP tool categories mid-session "
+                "(debug, debug_extra, symbolic, system, workflows, or all) and emit "
+                "notifications/tools/list_changed."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "categories": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": [*MCP_TOOL_CATEGORIES.keys(), "all"],
+                        },
+                        "minItems": 1,
+                        "description": "Tool categories to enable for the current session.",
+                    }
+                },
+                "required": ["categories"],
+                "additionalProperties": False,
+            },
+        )
+        self._tools: dict[str, ToolSpec] = {}
+        self._rebuild_enabled_tools()
+
+    def _rebuild_enabled_tools(self) -> None:
         allowed_tool_names: set[str] = set()
         for cat in self._enabled_categories:
             allowed_tool_names.update(MCP_TOOL_CATEGORIES[cat])
 
-        self._workflow_tool_names: set[str] = set()
-        self._tools: dict[str, ToolSpec] = {}
+        tools: dict[str, ToolSpec] = {}
+        wf_names: set[str] = set()
         if "workflows" in self._enabled_categories:
-            for raw in workflow_tool_specs():
-                if raw["name"] in allowed_tool_names:
-                    spec = ToolSpec(raw["name"], raw["description"], raw["inputSchema"])
-                    self._tools[spec.name] = spec
-                    self._workflow_tool_names.add(spec.name)
-        for tool in self._build_tools():
-            if tool.name in allowed_tool_names:
-                self._tools[tool.name] = tool
+            for name, spec in self._all_workflow_tools.items():
+                if name in allowed_tool_names:
+                    tools[name] = spec
+                    wf_names.add(name)
+        for name, spec in self._all_primitive_tools.items():
+            if name in allowed_tool_names:
+                tools[name] = spec
+        if not self._primitives_only and len(self._enabled_categories) < len(MCP_TOOL_CATEGORIES):
+            tools[self._enable_tools_spec.name] = self._enable_tools_spec
+        self._tools = tools
+        self._workflow_tool_names = wf_names
+
+    def drain_notifications(self) -> list[JSON]:
+        notes = list(self._pending_notifications)
+        self._pending_notifications.clear()
+        return notes
 
     def handle_request(self, request: JSON) -> JSON | None:
         method = request.get("method")
@@ -266,7 +313,7 @@ class InteractiveAnalysisMcpServer:
                 {
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-                    "capabilities": {"tools": {}},
+                    "capabilities": {"tools": {"listChanged": True}},
                 },
             )
 
@@ -329,6 +376,56 @@ class InteractiveAnalysisMcpServer:
 
         _debug_log(f"tool call name={name} args={arguments!r} has_session={self._session is not None}")
         try:
+            if name == "enable_tools":
+                raw_cats = arguments.get("categories")
+                if not isinstance(raw_cats, list) or not raw_cats:
+                    return self._tool_error("enable_tools requires a non-empty `categories` list")
+                requested: list[str] = []
+                for item in raw_cats:
+                    if not isinstance(item, str) or not item.strip():
+                        return self._tool_error("enable_tools categories must be non-empty strings")
+                    cat = item.strip().lower()
+                    if cat == "all":
+                        for k in MCP_TOOL_CATEGORIES:
+                            if k not in requested:
+                                requested.append(k)
+                        continue
+                    if cat not in MCP_TOOL_CATEGORIES:
+                        valid = ", ".join([*MCP_TOOL_CATEGORIES.keys(), "all"])
+                        return self._tool_error(f"unknown category {cat!r}; expected one of: {valid}")
+                    if cat not in requested:
+                        requested.append(cat)
+                if self._primitives_only_enabled():
+                    requested = [c for c in requested if c != "workflows"]
+                before_tools = set(self._tools.keys())
+                new_cats = list(self._enabled_categories)
+                for cat in requested:
+                    if cat not in new_cats:
+                        new_cats.append(cat)
+                changed = tuple(new_cats) != self._enabled_categories
+                self._enabled_categories = tuple(new_cats)
+                self._rebuild_enabled_tools()
+                added_tools = sorted(
+                    t for t in self._tools.keys() if t not in before_tools and t != "enable_tools"
+                )
+                if changed or added_tools:
+                    self._pending_notifications.append(
+                        {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+                    )
+                remaining = [c for c in MCP_TOOL_CATEGORIES if c not in self._enabled_categories]
+                return self._tool_ok(
+                    {
+                        "ok": True,
+                        "command": "enable_tools",
+                        "result": {
+                            "enabled_categories": list(self._enabled_categories),
+                            "remaining_categories": remaining,
+                            "added_tools": added_tools,
+                            "tool_count": len(self._tools),
+                            "list_changed": bool(changed or added_tools),
+                        },
+                    }
+                )
             if name == "start":
                 session = self._ensure_session()
                 qemu_config: JSON = {"launch": True, "instrumentation_rpc_timeout": self._rpc_timeout}
@@ -1971,6 +2068,9 @@ def run_stdio(server: InteractiveAnalysisMcpServer) -> int:
                     response = server.handle_request(request)
             if response is not None:
                 sys.stdout.write(json.dumps(response) + "\n")
+                sys.stdout.flush()
+            for notification in server.drain_notifications():
+                sys.stdout.write(json.dumps(notification) + "\n")
                 sys.stdout.flush()
     finally:
         server.shutdown()
