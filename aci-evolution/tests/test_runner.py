@@ -149,6 +149,8 @@ class RunnerSmokeTest(unittest.TestCase):
                 {path.relative_to(workspace).as_posix() for path in workspace.rglob("*") if path.is_file()},
                 {"target.elf", "task.json", "README.md",
                  "docs/dynamiq-mcp.md", "docs/dynamiq-scripting.md",
+                 "docs/references/debugging.md", "docs/references/symbolic.md",
+                 "docs/references/system-and-tracing.md",
                  "interface/README.md", "interface/aci_interface/__init__.py"},
             )
             self.assertTrue(os.access(workspace / "answer", os.W_OK))

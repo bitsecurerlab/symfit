@@ -62,12 +62,21 @@ class InterfaceMcpServer(InteractiveAnalysisMcpServer):
         return True
 
     def __init__(self) -> None:
-        super().__init__()
-        self._init_api_log()
         self._interface_module = importlib.import_module("aci_interface")
+        custom_cats = getattr(self._interface_module, "MCP_BASE_CATEGORIES", None)
+        if custom_cats is not None:
+            # Allow an interface bundle to scope base primitive categories (e.g.
+            # ("debug",) for the lean `core` 13-tool profile) while still keeping
+            # workflows strictly owned by `aci_interface.mcp_tools()`.
+            filtered = tuple(c for c in custom_cats if c != "workflows")
+            super().__init__(categories=filtered)
+        else:
+            super().__init__()
+        self._init_api_log()
         self._extension_names: set[str] = set()
         self._extension_proxy_session_id: int | None = None
         self._extension_proxy: _ExtensionSessionProxy | None = None
+        ext_tools: dict[str, ToolSpec] = {}
         for raw in self._interface_module.mcp_tools():
             if not isinstance(raw, dict):
                 raise TypeError("interface mcp_tools entries must be objects")
@@ -80,8 +89,11 @@ class InterfaceMcpServer(InteractiveAnalysisMcpServer):
                 raise ValueError(f"duplicate interface tool name: {name}")
             if not isinstance(description, str) or not isinstance(schema, dict):
                 raise TypeError(f"invalid tool definition for {name}")
-            self._tools[name] = ToolSpec(name, description, schema)
+            ext_tools[name] = ToolSpec(name, description, schema)
             self._extension_names.add(name)
+        if ext_tools:
+            # Place workflow extensions first in tools/list for lower scanning friction.
+            self._tools = {**ext_tools, **self._tools}
 
     @staticmethod
     def _init_api_log() -> None:

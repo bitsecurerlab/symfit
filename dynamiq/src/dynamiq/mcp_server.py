@@ -54,6 +54,7 @@ MCP_TOOL_CATEGORIES: dict[str, tuple[str, ...]] = {
         "mem",
         "mem_write",
         "disasm",
+        "bt",
     ),
     "debug_extra": (
         "bp_del",
@@ -67,7 +68,6 @@ MCP_TOOL_CATEGORIES: dict[str, tuple[str, ...]] = {
         "send_line_advance",
         "stdout",
         "stderr",
-        "bt",
         "maps",
         "syms",
         "mem_search",
@@ -106,11 +106,8 @@ def resolve_enabled_categories(
     primitives_only: bool = False,
 ) -> tuple[str, ...]:
     """Resolve active MCP tool categories from explicit args or environment."""
-    if primitives_only:
-        return MCP_PROFILES["primitives"]
-
     raw_cats = categories
-    if raw_cats is None and profile is None:
+    if raw_cats is None and profile is None and not primitives_only:
         env_cats = os.getenv(MCP_CATEGORIES_ENV, "").strip()
         if env_cats:
             raw_cats = env_cats
@@ -120,6 +117,8 @@ def resolve_enabled_categories(
             parsed = [c.strip().lower() for c in raw_cats.split(",") if c.strip()]
         else:
             parsed = [str(c).strip().lower() for c in raw_cats if str(c).strip()]
+        if primitives_only:
+            parsed = [c for c in parsed if c != "workflows"]
         if not parsed:
             raise ValueError("categories must include at least one valid category")
         ordered: list[str] = []
@@ -130,6 +129,9 @@ def resolve_enabled_categories(
             if cat not in ordered:
                 ordered.append(cat)
         return tuple(ordered)
+
+    if primitives_only:
+        return MCP_PROFILES["primitives"]
 
     chosen_profile = (profile or os.getenv(MCP_PROFILE_ENV, "").strip() or DEFAULT_MCP_PROFILE).lower()
     if chosen_profile not in MCP_PROFILES:

@@ -1,7 +1,7 @@
 # Interactive Debugging (`debug` & `debug_extra` Categories)
 
-- **`debug` (default `core` profile, 11 tools):** `start`, `close`, `state`, `advance`, `bp_add`, `send_bytes`, `close_stdin`, `regs`, `mem`, `mem_write`, `disasm`
-- **`debug_extra` (`--categories debug,debug_extra` or `--profile full`, 17 tools):** `bp_del`, `bp_list`, `bp_clear`, `watch`, `watch_clear`, `send_line`, `send_file`, `send_bytes_advance`, `send_line_advance`, `stdout`, `stderr`, `bt`, `maps`, `syms`, `mem_search`, `pause`, `caps`
+- **`debug` (default `core` profile, 12 tools):** `start`, `close`, `state`, `advance`, `bp_add`, `send_bytes`, `close_stdin`, `regs`, `mem`, `mem_write`, `disasm`, `bt`
+- **`debug_extra` (`--categories debug,debug_extra` or `--profile full`, 16 tools):** `bp_del`, `bp_list`, `bp_clear`, `watch`, `watch_clear`, `send_line`, `send_file`, `send_bytes_advance`, `send_line_advance`, `stdout`, `stderr`, `maps`, `syms`, `mem_search`, `pause`, `caps`
 
 ## Core Patterns (`debug`)
 - **Race multiple PCs:** `advance {"mode":"continue", "until_any_address":["0x...", "0x..."]}` (1–64 addresses; returns `matched`, `matched_pc`, `last_insn_pc`).

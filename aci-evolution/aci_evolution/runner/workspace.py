@@ -42,6 +42,9 @@ def prepare_public_workspace(task_dir: Path, destination: Path,
         (repo_root / "dynamiq" / "skills" / "dynamiq-scripting" / "SKILL.md", "dynamiq-scripting.md"),
     ):
         shutil.copy2(source, docs / name)
+    refs_src = repo_root / "dynamiq" / "skills" / "dynamiq-mcp" / "references"
+    if refs_src.is_dir():
+        shutil.copytree(refs_src, docs / "references")
     selected_interface = (interface_dir or repo_root / "aci-evolution" / "interface" / "baseline").resolve(strict=True)
     if not selected_interface.is_dir():
         raise ValueError("interface bundle must be a directory")
@@ -52,8 +55,12 @@ def prepare_public_workspace(task_dir: Path, destination: Path,
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     # QEMU user mode requires the guest ELF to have an execute bit.
     (destination / binary_name).chmod(0o555)
-    for path in (destination / "task.json", *docs.iterdir()):
-        path.chmod(0o444)
+    (destination / "task.json").chmod(0o444)
+    for path in docs.rglob("*"):
+        if path.is_file():
+            path.chmod(0o444)
+        elif path.is_dir():
+            path.chmod(0o555)
     for path in interface_target.rglob("*"):
         if path.is_file():
             path.chmod(0o444)
