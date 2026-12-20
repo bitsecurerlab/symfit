@@ -117,7 +117,7 @@ def workflow_tool_specs() -> list[dict[str, Any]]:
                 "Bounded concolic search to reach any address in target_addresses. "
                 "Taints stdin symbolically by default, steers multi-function binaries via static "
                 "CFG edge distances (cfg_guidance), and flips path constraints with SymFit's SMT "
-                "solver. For checksummed, compressed, or decoded inputs (CRC32, zlib, Base64), "
+                "solver. For inputs behind an opaque transform (checksums, compression, encoding, encryption), "
                 "pass a valid concrete envelope in seed_hex/seed_utf8 and set "
                 "symbolize_at_address + symbolize_buffer + symbolize_length to symbolize the "
                 "decoded guest memory buffer mid-execution and return solved_buffer_hex."
@@ -252,7 +252,7 @@ def workflow_tool_specs() -> list[dict[str, Any]]:
                     },
                     "symbolize_buffer": {
                         "type": "string",
-                        "description": "Buffer location at symbolize_at_address: hex address ('0x407100'), register expr ('rdi', 'rbp-0x40'), or pointer deref ('[rsi+8]' for argv[1], '[rdi+0x10]').",
+                        "description": "Buffer location at symbolize_at_address: hex address ('0x...'), register expr ('rdi', 'rbp-0x40'), or pointer deref ('[rsi+8]', '[rdi+0x10]').",
                     },
                     "symbolize_length": {
                         "type": "integer",
@@ -1495,6 +1495,7 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
     best_cfg_dist = cfg_inf
     best_item_depth = -1
     best_input = initial_item_data if initial_item_data else seed_bytes
+    seen_app_constraints = False
     last_buffer_address: str | None = None
     best_constraints: list[dict[str, Any]] = []
     last_stop_reason = "frontier_exhausted"
@@ -1658,20 +1659,40 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
         raw_constraints = _safe_get_constraints(session, constraint_limit)
         raw_depth_here = len(raw_constraints)
         is_saturated = raw_depth_here >= constraint_limit
-        if is_saturated:
-            saturated_runs += 1
 
         app_constraints, lib_constraints, dup_labels, tautologies = _classify_constraints(
             raw_constraints, ref_addr_ints
         )
+        # If shared-library branches filled the tail window and starved app constraints,
+        # automatically widen to _MAX_CONSTRAINT_LIMIT so earlier app branches stay visible.
+        if (
+            is_saturated
+            and len(app_constraints) <= 4
+            and len(lib_constraints) > len(app_constraints)
+            and constraint_limit < _MAX_CONSTRAINT_LIMIT
+        ):
+            raw_constraints = _safe_get_constraints(session, _MAX_CONSTRAINT_LIMIT)
+            raw_depth_here = len(raw_constraints)
+            is_saturated = raw_depth_here >= _MAX_CONSTRAINT_LIMIT
+            app_constraints, lib_constraints, dup_labels, tautologies = _classify_constraints(
+                raw_constraints, ref_addr_ints
+            )
+        if is_saturated:
+            saturated_runs += 1
         filtered_duplicate_labels += dup_labels
         filtered_tautology_constraints += tautologies
 
         used_lib_primary = False
         if app_constraints:
+            seen_app_constraints = True
             constraints = app_constraints
             filtered_library_constraints += len(lib_constraints)
         elif lib_constraints:
+            if seen_app_constraints and (frontier or explore_frontier):
+                # A mutation broke outer library parsing before reaching app code;
+                # skip library-only expansion while valid app-reaching items remain.
+                filtered_library_constraints += len(lib_constraints)
+                continue
             constraints = lib_constraints
             used_lib_primary = True
             lib_fallback_runs += 1
@@ -1942,7 +1963,8 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
             )
             solve_key = (prefix_sig, ckey)
 
-            if solve_key in solved_cache:
+            expr_is_dynamic = "..." in ckey[2] or "load" in ckey[2]
+            if not expr_is_dynamic and solve_key in solved_cache:
                 cached_assignments = solved_cache[solve_key]
                 if cached_assignments is None:
                     continue
@@ -1956,20 +1978,23 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                     last_solve_error = f"{type(exc).__name__}: {exc}"
                     unsat_solves += 1
                     pc_unsat_counts[pc_norm] = pc_unsat_counts.get(pc_norm, 0) + 1
-                    solved_cache[solve_key] = None
+                    if not expr_is_dynamic:
+                        solved_cache[solve_key] = None
                     continue
 
                 solve_res = _unwrap_result(solve_resp)
                 if solve_res.get("status") != "sat":
                     unsat_solves += 1
                     pc_unsat_counts[pc_norm] = pc_unsat_counts.get(pc_norm, 0) + 1
-                    solved_cache[solve_key] = None
+                    if not expr_is_dynamic:
+                        solved_cache[solve_key] = None
                     continue
 
                 sat_solves += 1
                 pc_sat_counts[pc_norm] = pc_sat_counts.get(pc_norm, 0) + 1
                 assignments = solve_res.get("assignments")
-                solved_cache[solve_key] = assignments
+                if not expr_is_dynamic:
+                    solved_cache[solve_key] = assignments
 
             candidate = _apply_assignments(
                 item.data,

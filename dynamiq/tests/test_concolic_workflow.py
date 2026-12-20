@@ -1195,6 +1195,78 @@ class AciInterfaceTests(unittest.TestCase):
         self.assertTrue(c4["reached"])
         self.assertEqual(s4.write_stdin_calls, [(b"\x89PNG", False)])
 
+    def test_dynamic_load_bypasses_stale_cache_and_widens_lib_window(self) -> None:
+        class _StrcmpStepSession:
+            def __init__(self) -> None:
+                self.cur = b""
+                self.limits_seen: list[int] = []
+                self.solves = 0
+
+            def start(self, target: str, args=None, cwd=None) -> dict:
+                return {"ok": True}
+
+            def close(self) -> dict:
+                return {"ok": True}
+
+            def write_stdin(self, data: bytes, *, symbolic: bool = False) -> dict:
+                self.cur = bytes(data)
+                return {"ok": True}
+
+            def close_stdin(self) -> dict:
+                return {"ok": True}
+
+            def break_at_addresses(self, addresses: list[str], *, timeout: float = 15.0) -> dict:
+                hit = self.cur == b"adm"
+                return {
+                    "ok": True,
+                    "result": {"matched": hit, "matched_address": addresses[0] if hit else None},
+                    "state": {"status": "paused", "pc": addresses[0] if hit else "0x4013d6"},
+                }
+
+            def recent_path_constraints(self, *, limit: int = 24) -> dict:
+                self.limits_seen.append(limit)
+                # Simulate shared-library noise saturating default limit=64 while app strcmp
+                # branch sits past index 64, AND has identical truncated load8(...) preview.
+                lib_noise = [
+                    {"pc": f"0x7f0000{i:04x}", "label": f"0x{i+1:x}", "taken": True, "expression": f"input(0)=={i}"}
+                    for i in range(135)
+                ]
+                app_branch = {
+                    "pc": "0x4013cd",
+                    "label": f"0x9{len(self.limits_seen):02x}",
+                    "taken": True,
+                    "expression": "(!(load8((0x407064 + ...)) == 0x61))",
+                }
+                all_c = lib_noise + [app_branch]
+                return {"ok": True, "result": {"constraints": all_c[:limit]}}
+
+            def solve_path_constraint(self, label: str, negate: bool = True) -> dict:
+                self.solves += 1
+                target = b"adm"
+                for i in range(3):
+                    if self.cur[i:i+1] != target[i:i+1]:
+                        return {
+                            "ok": True,
+                            "result": {"status": "sat", "assignments": [{"offset": i, "value": target[i]}]},
+                        }
+                return {"ok": True, "result": {"status": "unsat", "assignments": []}}
+
+        sess = _StrcmpStepSession()
+        res = call_tool(
+            "concolic_search",
+            {
+                "target": "/bin/mock_strcmp",
+                "target_addresses": ["0x401170"],
+                "seed_utf8": "usr",
+                "max_iterations": 10,
+            },
+            sess,
+        )
+        self.assertTrue(res["reached"])
+        self.assertEqual(bytes.fromhex(res["input_hex"]), b"adm")
+        self.assertIn(256, sess.limits_seen)
+        self.assertEqual(sess.solves, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

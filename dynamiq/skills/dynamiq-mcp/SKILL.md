@@ -1,57 +1,52 @@
 ---
 name: dynamiq-mcp
-description: 'Use when driving the Dynamiq MCP server (`dynamiq`) for live binary sessions: concolic reachability (`concolic_search`), single-run probing (`probe_target`), interactive debugging, mid-execution buffer symbolization, and path-constraint solving.'
+description: 'Use when driving the Dynamiq MCP server (`dynamiq`) for live binary analysis: concolic reachability (`concolic_search`), single-run probing (`probe_target`), interactive debugging, mid-execution buffer symbolization, and path-constraint solving.'
 ---
 
 # Dynamiq MCP Skill
 
-Use this skill when operating the `dynamiq` MCP tools for live binary debugging and SymFit concolic analysis.
+Use this skill when operating the `dynamiq` MCP tools for dynamic binary analysis, debugging, and SymFit concolic execution.
 
-## Quick Routing
+## Strategy
 
-| Task | Start with | Category |
+1. **Understand the target before searching.** Briefly inspect the binary statically when helpful to learn how input enters (stdin, arguments, files), its rough framing/length, goal addresses, and early-exit or failure addresses.
+2. **Choose the lightest mechanism that fits:**
+   - **Concrete verification or one-shot inspection** → `probe_target` (`symbolic: false` when taint is unnecessary).
+   - **Automated path exploration** → `concolic_search` (works best when symbolic taint flows cleanly into branch conditions).
+   - **Input behind an opaque stage** (checksums, compression, decoding, encryption, or non-stdin sources like arguments/files) → run concretely past the boundary and symbolize the resulting in-memory buffer via `symbolize_at_address` + `symbolize_buffer` + `symbolize_length`.
+   - **Opaque/unsolvable constraints** → if `probe_target` or `concolic_search` yields `0` application constraints or persistent solver `unknown`/UNSAT, pivot to mid-execution buffer symbolization, interactive debugging, or static analysis rather than repeating blind searches.
+3. **Iterate from evidence.** Use `probe_target` to confirm whether taint reaches the code of interest, inspect `state`/`regs`/`mem`/`bt` when execution diverges, and always verify candidate inputs concretely.
+
+## Tool Routing
+
+| Goal | Primary tools | Category |
 |---|---|---|
-| Find stdin bytes reaching `target_addresses` (multi-branch checks, CSP, SSE2 FP, CFG mazes) | `concolic_search` (default `cfg_guidance: true`) | `workflows` |
-| Stdin goes through CRC32, `zlib`, Base64, or input arrives via `argv[1]` / a file | `concolic_search` + `symbolize_at_address` + `symbolize_buffer` (`"rdi"`, `"rbp-0x40"`, `"0x..."`, `"[rsi+8]"`) + `symbolize_length` | `workflows` |
-| Single concrete/symbolic run to test a seed, verify a witness, or inspect state/regs/disasm/constraints | `probe_target` (`symbolic: false` for fast verification) | `workflows` |
-| Interactive debugging, multi-turn I/O, breakpoints, backtraces, memory inspection/patching | `start`, `close`, `state`, `advance`, `bp_add`, `send_bytes`, `close_stdin`, `regs`, `mem`, `mem_write`, `disasm`, `bt` | `debug` |
-| Watchpoints, ASLR `syms`/`maps`, `mem_search`, atomic `send_*_advance`, low-level SMT, system VMs, tracing | Enable needed categories (`DYNAMIQ_MCP_CATEGORIES` or `DYNAMIQ_MCP_PROFILE=full`) | `debug_extra`, `symbolic`, `system` |
+| Reach `target_addresses` via automated concolic search | `concolic_search` | `workflows` |
+| Run once to verify an input, check taint reachability, or inspect stops | `probe_target` | `workflows` |
+| Interactive debugging, breakpoints, backtraces, memory/register inspection & patching | `start`, `close`, `state`, `advance`, `bp_add`, `send_bytes`, `close_stdin`, `regs`, `mem`, `mem_write`, `disasm`, `bt` | `debug` |
+| Watchpoints, symbol/map queries, memory search, atomic I/O, low-level SMT, VMs, tracing | Enable via `DYNAMIQ_MCP_CATEGORIES` or `DYNAMIQ_MCP_PROFILE=full` | `debug_extra`, `symbolic`, `system` |
 
-> **Tip:** Briefly inspect the binary (`objdump`/`readelf`) first when helpful to learn input framing, approximate length, goal `target_addresses`, and failure `avoid_addresses`. If `concolic_search` or `probe_target` reports `0` app constraints or solver `unknown` on opaque checks, switch to mid-execution buffer symbolization or static analysis rather than repeating blind searches.
+## Core Workflows (`workflows` Category)
 
-## Core Workflows (`workflows` Category — Always Enabled in `core`)
+### `concolic_search`
+- **Declarative seeds:** prefer compact specifications (`input_length`, `fill_byte`, short `seed_hex`/`seed_utf8` prefixes, sparse `seed_patches`, `append_newline`, or `use_last_best: true`) over large inline hex buffers.
+- **Prune & steer:** pass early-exit or failure PCs in `avoid_addresses`; keep `cfg_guidance: true` (default) on multi-function targets and supply `waypoint_addresses` for intermediate milestones when helpful.
+- **Mid-execution buffer & non-stdin mode:** set `symbolize_at_address` to a post-transform or entry PC, `symbolize_buffer` to the buffer location (literal address, register expression, or single pointer dereference), and `symbolize_length` to its byte length. Supply concrete framing via `args` (default stdin is skipped automatically when no stdin seed is given) or a concrete stdin seed. The search returns `solved_buffer_hex`, which you can re-wrap into the outer format if needed and verify concretely.
 
-### 1. Direct stdin search (`concolic_search`)
-- **Compact declarative seeds:** prefer `input_length` + `fill_byte` (default `0`; use `65` + `append_newline: true` for line-buffered ASCII), short `seed_hex`/`seed_utf8` prefixes, `seed_patches`, or `use_last_best: true` over long inline hex strings.
-- **Avoid dead paths:** pass failure/exit PCs in `avoid_addresses` to stop dead paths early.
-- **Large multi-function binaries:** `cfg_guidance: true` (default) builds a static CFG edge-distance map from `target_addresses` (and optional `waypoint_addresses`) via `objdump` to steer through call-graph mazes and exit self-loops early.
+### `probe_target`
+Runs the target once until any address in `addresses` (or exit/timeout), returning `matched`, `matched_address`, `state`, newest path `constraints`, and optional `registers` or `disassembly`. Skips default stdin automatically when `args` is passed without an explicit stdin seed (or with `input_length: 0`).
 
-### 2. Mid-execution buffer, `argv[1]`, and file-input symbolization (`concolic_search`)
-When raw stdin passes through CRC32, `zlib` `uncompress`/`inflate`, Base64, or decryption — or when input arrives via `argv[1]` or a file — do **not** symbolize raw stdin through the decoder:
-1. Find the post-decode or entry PC (`symbolize_at_address`), buffer location (`symbolize_buffer`: hex `"0x407100"`, register expr `"rdi"` / `"rbp-0x40"`, or single pointer deref `"[rsi+8]"` for `argv[1]` at `main` / `"[rdi+0x10]"`), and byte length (`symbolize_length`).
-2. Pass `args` (omitting stdin seeds skips default stdin automatically) or a valid concrete envelope in `seed_hex`/`seed_utf8` (e.g., compressed/encoded dummy zeros):
-   ```json
-   {"target":"./target.elf", "target_addresses":["0x..."], "seed_hex":"<valid_envelope>",
-    "symbolize_at_address":"<post_decode_pc>", "symbolize_buffer":"rdi", "symbolize_length":68}
-   ```
-   Optional: `buffer_seed_hex` overrides initial decoded buffer bytes on iteration 1.
-3. `concolic_search` runs concretely to `symbolize_at_address`, mutates and symbolizes guest memory, solves the inner logic, and returns `solved_buffer_hex`. Re-encode or re-checksum `solved_buffer_hex` into the outer envelope and verify with `probe_target {"symbolic": false}` or `gdb`.
+## Session Rules
+1. **Trust observed state.** Check `state` after stops; a blocked syscall (`stop_reason: "syscall_block"`) is inspectable, not an error.
+2. **Use the configured runtime.** Do not override the emulator binary unless explicitly requested.
+3. **Clean up & recover.** Call `close` when finished with manual sessions. If a session becomes inconsistent, `state` → `close` → `start` fresh.
 
-### 3. Single-run probe (`probe_target`)
-Starts/restarts the target, writes stdin (skipped automatically when `args` is passed without a stdin seed, or with `input_length: 0`), breaks at `addresses` (or exit/timeout), and returns `matched`, `matched_address`, `state`, newest `constraints`, and optional `registers` / `disassembly` in one call.
+## Specialized Reference Guides (Read On Demand)
 
-## Core Rules
-1. **Trust session state, not guesses.** Check `state` after stops; `status: "blocked"` (`stop_reason: "syscall_block"`) is inspectable, not an error.
-2. **Do not override the runtime binary** unless the user explicitly provides one — the MCP launcher selects `symfit-x86_64` / `qemu-user`.
-3. **Close when done:** call `close` at the end of a manual session. (Calling `start` while running automatically closes the previous session.)
-4. **Recovery:** If a session becomes stale or inconsistent: `state` → `close` → `start` again.
+Default MCP profile is `DYNAMIQ_MCP_PROFILE=core` (`workflows` + `debug`: 14 tools). Select presets with `--profile core|workflows|full|primitives` or exact categories with `--categories` (`DYNAMIQ_MCP_CATEGORIES`).
 
-## Specialized Category Guides (Read On Demand)
-
-Default profile is `DYNAMIQ_MCP_PROFILE=core` (`workflows` + `debug`: **14 tools**). Select presets with `--profile core|workflows|full|primitives` or exact categories with `--categories` (`DYNAMIQ_MCP_CATEGORIES`).
-
-| Reference Guide | Paired MCP Categories | Read when... |
+| Reference Guide | Paired Categories | Read when... |
 |---|---|---|
-| [references/debugging.md](references/debugging.md) | `debug`, `debug_extra` | Driving manual interactive sessions, multi-turn protocols, ASLR/`dlopen` module breakpoints, watchpoints, `mem_search`, or `stdout`/`stderr` polling |
-| [references/symbolic.md](references/symbolic.md) | `symbolic` | Manually symbolizing memory/registers (`symbolize_mem`, `symbolize_reg`), querying value `expr`, or stepping through `solve_path_constraint` |
-| [references/system-and-tracing.md](references/system-and-tracing.md) | `system` | Booting full-system QEMU VMs (`start_system`), reading physical memory, recording traces (`trace_*`), or scripting replay harnesses (`dynamiq-scripting`) |
+| [references/debugging.md](references/debugging.md) | `debug`, `debug_extra` | Driving manual interactive sessions, multi-turn protocols, shared-library breakpoints, watchpoints, memory search, or output polling |
+| [references/symbolic.md](references/symbolic.md) | `symbolic` | Manually symbolizing memory/registers, inspecting symbolic expressions, or stepping through individual SMT solves |
+| [references/system-and-tracing.md](references/system-and-tracing.md) | `system` | Running full-system VMs, reading physical memory, recording execution traces, or building scripted replay harnesses |

@@ -13,4 +13,4 @@
 - Start basic-block or branch tracing with `trace_start`, inspect state via `trace_status`, stop with `trace_stop`, and retrieve recorded entries with `trace_get`.
 
 ## Complex External Harnesses
-- For multi-file or custom-protocol harnesses (e.g., FFmpeg or scripted multi-stage replay adapters), see the sibling skill [dynamiq-scripting/SKILL.md](../../dynamiq-scripting/SKILL.md) and its `solve_for` helper.
+- For multi-file or custom-protocol harnesses requiring scripted replay adapters, see the sibling skill [dynamiq-scripting/SKILL.md](../../dynamiq-scripting/SKILL.md) and its `solve_for` helper.

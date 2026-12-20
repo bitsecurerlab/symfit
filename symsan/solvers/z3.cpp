@@ -2569,6 +2569,7 @@ dfsan_solve_path_constraint(dfsan_label label, u8 desired_taken,
     std::unordered_map<dfsan_label, SolveMemoEntry> solve_memo;
     SolveMemoScope solve_memo_scope(&solve_memo);
     std::vector<z3::expr> assertions;
+    std::vector<z3::expr> root_load_assertions;
     std::vector<z3::expr> nested_load_assertions;
     begin_solve_assumption_collection();
 
@@ -2581,7 +2582,7 @@ dfsan_solve_path_constraint(dfsan_label label, u8 desired_taken,
     assertions.push_back(direction_expr(root, desired_taken != 0));
     for (auto &expr : root_load_deps) {
       if (added.insert(expr).second) {
-        assertions.push_back(expr);
+        root_load_assertions.push_back(expr);
       }
     }
 
@@ -2619,6 +2620,14 @@ dfsan_solve_path_constraint(dfsan_label label, u8 desired_taken,
     for (auto &expr : assertions) {
       active_solver.add(expr);
     }
+    bool pushed_root_loads = false;
+    if (!root_load_assertions.empty()) {
+      active_solver.push();
+      pushed_root_loads = true;
+      for (auto &expr : root_load_assertions) {
+        active_solver.add(expr);
+      }
+    }
     bool pushed_nested_loads = false;
     if (!nested_load_assertions.empty()) {
       active_solver.push();
@@ -2629,14 +2638,23 @@ dfsan_solve_path_constraint(dfsan_label label, u8 desired_taken,
     }
 
     z3::check_result result = active_solver.check();
-    // If strict concretization of prior symbolic-load addresses (e.g. ctype or
-    // parser byte-class lookup tables like libexpat's latin1_byte_type[c])
-    // over-constrained the input into spurious UNSAT, retry with only the core
-    // path-direction constraints and root load deps. Concolic re-execution
-    // validates whether the resulting concrete input follows the path.
+    // Tiered relaxation of concretized symbolic-load address equalities on
+    // strict UNSAT:
+    //  1) Drop nested_load_assertions (e.g. ctype / byte-class lookup tables
+    //     such as libexpat's latin1_byte_type[c] pinning earlier bytes).
+    //  2) If still UNSAT, drop root_load_assertions (e.g. glibc SSE2 strcmp
+    //     returning s1[idx]-s2[idx] where idx=ctz(mismatch) pins s1[0]!=s2[0]
+    //     while the negated branch wants s1[0]==s2[0]).
+    // Core path directions remain enforced, and concolic replay validates the
+    // resulting concrete input.
     if (result == z3::unsat && pushed_nested_loads) {
       active_solver.pop();
       pushed_nested_loads = false;
+      result = active_solver.check();
+    }
+    if (result == z3::unsat && pushed_root_loads) {
+      active_solver.pop();
+      pushed_root_loads = false;
       result = active_solver.check();
     }
     solve_assumptions = take_solve_assumptions();

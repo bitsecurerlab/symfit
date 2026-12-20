@@ -12,7 +12,7 @@
 - **Memory RPC limit:** `mem` and `mem_write` support up to **4096 bytes** per call (chunk larger regions across calls).
 
 ## Extended Patterns (`debug_extra`)
-- **ASLR / `dlopen` shared libraries:** resolve symbols with `syms` (`loaded_address`), and prefer module-relative breakpoints (`bp_add {"module":"libfoo.so", "offset":"0xad1548"}` or `"symbol":"..."`) over cached absolute addresses.
+- **ASLR / dynamically loaded libraries:** resolve symbols with `syms` (`loaded_address`), and prefer module-relative breakpoints (`bp_add {"module":"<libname>", "offset":"<hex_offset>"}` or `"symbol":"<name>"`) over cached absolute addresses.
 - **Interactive / atomic I/O:** use `send_line`, `send_file`, or atomic `send_bytes_advance` / `send_line_advance` when input may immediately trigger a breakpoint or watchpoint. Poll output with `stdout` / `stderr`.
-- **Memory search:** `mem_search {"pattern_hex":"0000000c6a502020"}` (optional `start`/`end`; searches readable `maps` by default).
+- **Memory search:** `mem_search {"pattern_hex":"<hex_bytes>"}` (optional `start`/`end`; searches readable `maps` by default).
 - **Watchpoints:** `watch {"address":"0x...", "size":8, "mode":"write"}` (`"read"` or `"write"`, up to 1024 each). Persistent until `watch_clear`; traps before the overlapping access (`state.stop_reason == "watchpoint"`, `state.watchpoint.pc`/`hit_address`/`hit_size`), and continuing executes that access once without re-trapping.
