@@ -9,6 +9,7 @@
 
 #include "cpu.h"
 #include "dfsan_interface.h"
+#include "disas/capstone.h"
 #include "exec/address-spaces.h"
 #include "exec/cpu-all.h"
 #include "exec/exec-all.h"
@@ -1308,7 +1309,11 @@ static QDict *ia_handle_capabilities(int64_t id)
     qdict_put_bool(caps, "close", true);
     qdict_put_bool(caps, "symbolize_memory", true);
     qdict_put_bool(caps, "symbolize_register", register_access);
+#ifdef CONFIG_CAPSTONE
+    qdict_put_bool(caps, "disassemble", true);
+#else
     qdict_put_bool(caps, "disassemble", false);
+#endif
     qdict_put_bool(caps, "list_memory_maps", false);
     qdict_put_bool(caps, "take_snapshot", true);
     qdict_put_bool(caps, "restore_snapshot", true);
@@ -4047,6 +4052,192 @@ static QDict *ia_handle_get_constraint_pc_filter(int64_t id, QDict *params)
     return ia_make_ok_response(id, result);
 }
 
+static QDict *ia_handle_disassemble(int64_t id, QDict *params)
+{
+#ifndef CONFIG_CAPSTONE
+    return ia_make_error_response(id, "unsupported_feature",
+                                  "qemu was built without capstone support");
+#else
+    const char *addr_str;
+    uint64_t pc;
+    int64_t count;
+    CPUState *cpu;
+    csh handle;
+    cs_insn *insn = NULL;
+#if defined(TARGET_X86_64)
+    cs_arch arch = CS_ARCH_X86;
+    cs_mode mode = CS_MODE_64;
+#elif defined(TARGET_I386)
+    cs_arch arch = CS_ARCH_X86;
+    cs_mode mode = CS_MODE_32;
+#elif defined(TARGET_AARCH64)
+    cs_arch arch = CS_ARCH_ARM64;
+    cs_mode mode = CS_MODE_ARM;
+#else
+    cs_arch arch = -1;
+    cs_mode mode = 0;
+#endif
+    QDict *result = qdict_new();
+    QList *instructions = qlist_new();
+
+    if (!params) {
+        qobject_unref(instructions);
+        qobject_unref(result);
+        return ia_make_error_response(id, "invalid_params", "params are required");
+    }
+    addr_str = qdict_get_try_str(params, "address");
+    if (!addr_str || qemu_strtou64(addr_str, NULL, 0, &pc) != 0) {
+        qobject_unref(instructions);
+        qobject_unref(result);
+        return ia_make_error_response(id, "invalid_params",
+                                      "address must be a hex string");
+    }
+    count = qdict_get_try_int(params, "count", -1);
+    if (count <= 0 || count > 64) {
+        qobject_unref(instructions);
+        qobject_unref(result);
+        return ia_make_error_response(id, "invalid_params",
+                                      "count must be between 1 and 64");
+    }
+
+    qemu_mutex_lock(&ia_state.lock);
+    if (!ia_state.attached || !ia_state.current_cpu) {
+        qemu_mutex_unlock(&ia_state.lock);
+        qobject_unref(instructions);
+        qobject_unref(result);
+        return ia_make_error_response(id, "not_attached", "backend is not attached");
+    }
+    if (!ia_inspection_available_locked()) {
+        qemu_mutex_unlock(&ia_state.lock);
+        qobject_unref(instructions);
+        qobject_unref(result);
+        return ia_make_error_response(id, "invalid_state",
+                                      "disassembly is only available while paused");
+    }
+    cpu = ia_query_cpu();
+#if defined(TARGET_X86_64)
+    {
+        CPUX86State *env = (CPUX86State *)cpu->env_ptr;
+        mode = (env->hflags & HF_CS64_MASK ? CS_MODE_64
+                : env->hflags & HF_CS32_MASK ? CS_MODE_32
+                : CS_MODE_16);
+    }
+#elif defined(TARGET_I386)
+    mode = CS_MODE_32;
+#endif
+    qemu_mutex_unlock(&ia_state.lock);
+
+#if defined(TARGET_WORDS_BIGENDIAN)
+    mode += CS_MODE_BIG_ENDIAN;
+#else
+    mode += CS_MODE_LITTLE_ENDIAN;
+#endif
+
+    if (arch < 0) {
+        qobject_unref(instructions);
+        qobject_unref(result);
+        return ia_make_error_response(id, "unsupported_arch",
+                                      "disassemble is not implemented for this target");
+    }
+    if (cs_open(arch, mode, &handle) != CS_ERR_OK) {
+        qobject_unref(instructions);
+        qobject_unref(result);
+        return ia_make_error_response(id, "internal_error",
+                                      "failed to initialize capstone");
+    }
+    cs_option(handle, CS_OPT_DETAIL, CS_OPT_OFF);
+    if (arch == CS_ARCH_X86) {
+        cs_option(handle, CS_OPT_SYNTAX, CS_OPT_SYNTAX_ATT);
+    }
+    insn = cs_malloc(handle);
+    if (!insn) {
+        cs_close(&handle);
+        qobject_unref(instructions);
+        qobject_unref(result);
+        return ia_make_error_response(id, "internal_error",
+                                      "failed to allocate capstone instruction");
+    }
+
+    for (int64_t i = 0; i < count; i++) {
+        uint8_t buf[32] = {0};
+        const uint8_t *code = buf;
+        size_t code_size = sizeof(buf);
+        uint64_t cur_pc = pc;
+        QDict *entry;
+        g_autofree char *addr_hex = NULL;
+        g_autofree char *bytes_hex = NULL;
+        g_autofree char *text_repr = NULL;
+        uint64_t insn_addr = cur_pc;
+        size_t insn_size = 0;
+        const uint8_t *insn_bytes = buf;
+
+        if (cpu_memory_rw_debug(cpu, (target_ulong)cur_pc, buf, sizeof(buf), 0) != 0) {
+            if (!ia_read_physical_memory(cur_pc, buf, sizeof(buf))) {
+                code_size = 0;
+                while (code_size < sizeof(buf) &&
+                       cpu_memory_rw_debug(cpu, (target_ulong)(cur_pc + code_size),
+                                           buf + code_size, 1, 0) == 0) {
+                    code_size++;
+                }
+                if (code_size == 0) {
+                    if (i == 0) {
+                        cs_free(insn, 1);
+                        cs_close(&handle);
+                        qobject_unref(instructions);
+                        qobject_unref(result);
+                        return ia_make_error_response(
+                            id, "invalid_address",
+                            "guest memory read failed during disassembly");
+                    }
+                    break;
+                }
+            }
+        }
+        if (cs_disasm_iter(handle, &code, &code_size, &pc, insn)) {
+            insn_addr = insn->address;
+            insn_size = insn->size;
+            insn_bytes = insn->bytes;
+            if (insn->op_str[0] != '\0') {
+                text_repr = g_strdup_printf("%s %s", insn->mnemonic, insn->op_str);
+            } else {
+                text_repr = g_strdup(insn->mnemonic);
+            }
+        } else if (arch == CS_ARCH_X86 && code_size >= 4 &&
+                   buf[0] == 0xf3 && buf[1] == 0x0f && buf[2] == 0x1e &&
+                   (buf[3] == 0xfa || buf[3] == 0xfb)) {
+            insn_addr = cur_pc;
+            insn_size = 4;
+            insn_bytes = buf;
+            text_repr = g_strdup(buf[3] == 0xfa ? "endbr64" : "endbr32");
+            pc = cur_pc + 4;
+        } else {
+            insn_addr = cur_pc;
+            insn_size = 1;
+            insn_bytes = buf;
+            text_repr = g_strdup_printf(".byte 0x%02x", buf[0]);
+            pc = cur_pc + 1;
+        }
+
+        entry = qdict_new();
+        addr_hex = g_strdup_printf("0x%" PRIx64, insn_addr);
+        bytes_hex = g_malloc0(insn_size * 2 + 1);
+        for (size_t j = 0; j < insn_size; j++) {
+            sprintf(bytes_hex + (j * 2), "%02x", insn_bytes[j]);
+        }
+        qdict_put_str(entry, "address", addr_hex);
+        qdict_put_int(entry, "size", insn_size);
+        qdict_put_str(entry, "bytes", bytes_hex);
+        qdict_put_str(entry, "text", text_repr);
+        qlist_append(instructions, entry);
+    }
+
+    cs_free(insn, 1);
+    cs_close(&handle);
+    qdict_put(result, "instructions", instructions);
+    return ia_make_ok_response(id, result);
+#endif
+}
+
 static QDict *ia_dispatch_request(QDict *request)
 {
     QObject *id_obj = qdict_get(request, "id");
@@ -4175,12 +4366,14 @@ static QDict *ia_dispatch_request(QDict *request)
     if (strcmp(method, "restore_snapshot") == 0) {
         return ia_handle_restore_snapshot(id, params);
     }
+    if (strcmp(method, "disassemble") == 0) {
+        return ia_handle_disassemble(id, params);
+    }
 
     if (strcmp(method, "queue_stdin_chunk") == 0 ||
         strcmp(method, "set_breakpoints") == 0 ||
         //strcmp(method, "set_watchpoints") == 0 || // Commented out for experimental watchpoint support
-        strcmp(method, "list_memory_maps") == 0 ||
-        strcmp(method, "disassemble") == 0) {
+        strcmp(method, "list_memory_maps") == 0) {
         return ia_handle_unsupported(id, method);
     }
     return ia_make_error_response(id, "unknown_method",

@@ -24,6 +24,13 @@ _MEM_CFG_CACHE: dict[tuple[str, int, int], "PersistentBinaryCFG"] = {}
 _DIST_CACHE: dict[tuple[str, int, tuple[int, ...]], tuple[list[int], dict[int, int], int, dict[tuple[int, bool], int]]] = {}
 
 
+def _safe_home_dir() -> Path | None:
+    try:
+        return Path.home()
+    except (RuntimeError, OSError):
+        return None
+
+
 def find_rizin_binary() -> str | None:
     """Locate the Rizin executable (env override, PATH, venv sibling, or ~/.local/bin)."""
     env_path = os.environ.get("DYNAMIQ_RIZIN_PATH")
@@ -35,9 +42,11 @@ def find_rizin_binary() -> str | None:
     venv_sibling = Path(sys.executable).resolve().parent / "rizin"
     if venv_sibling.is_file() and os.access(venv_sibling, os.X_OK):
         return str(venv_sibling)
-    local_bin = Path.home() / ".local" / "bin" / "rizin"
-    if local_bin.is_file() and os.access(local_bin, os.X_OK):
-        return str(local_bin)
+    home = _safe_home_dir()
+    if home is not None:
+        local_bin = home / ".local" / "bin" / "rizin"
+        if local_bin.is_file() and os.access(local_bin, os.X_OK):
+            return str(local_bin)
     return None
 
 
@@ -46,7 +55,9 @@ def _resolve_cache_dir() -> Path:
     candidates: list[Path] = []
     if env_dir and env_dir.strip():
         candidates.append(Path(env_dir.strip()))
-    candidates.append(Path.home() / ".cache" / "dynamiq" / "cfg")
+    home = _safe_home_dir()
+    if home is not None:
+        candidates.append(home / ".cache" / "dynamiq" / "cfg")
     candidates.append(Path(tempfile.gettempdir()) / "dynamiq-cfg-cache")
     for cand in candidates:
         try:

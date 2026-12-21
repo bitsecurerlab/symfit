@@ -189,6 +189,24 @@ class AnalysisSession:
     def bp_run(self, timeout: float = 5.0, max_steps: int = 10000) -> dict[str, Any]:
         if not self.breakpoints:
             raise InvalidStateError("no breakpoints configured")
+        # GDB continue semantics: if already paused on a breakpoint, step 1
+        # instruction past it before continuing so we do not immediately re-trap
+        # on the exact same PC forever.
+        current_pc = self._parse_optional_address(self.state.pc)
+        if current_pc is not None and current_pc in self.breakpoints:
+            step_resp = self.step(1, timeout=timeout)
+            new_pc = self._parse_optional_address(
+                step_resp.get("result", {}).get("pc") or self.state.pc
+            )
+            if new_pc is not None and new_pc != current_pc and new_pc in self.breakpoints:
+                return self._response(
+                    "bp_run",
+                    {
+                        "matched": True,
+                        "matched_address": hex(new_pc),
+                        "breakpoints": [hex(item) for item in self.breakpoints],
+                    },
+                )
         result = self.break_at_addresses([hex(item) for item in self.breakpoints], timeout=timeout, max_steps=max_steps)
         return self._response("bp_run", dict(result.get("result", {})))
 
@@ -861,13 +879,23 @@ class AnalysisSession:
             return self._forward("read_memory", self.backend.read_memory(address, size))
         return self._forward("read_memory", self.backend.read_memory(address, size, address_space=address_space))
 
-    def write_memory(self, address: str, data: str | bytes) -> dict[str, Any]:
+    def write_memory(
+        self,
+        address: str,
+        data: str | bytes,
+        address_space: str | None = None,
+    ) -> dict[str, Any]:
         payload_len = len(data) if isinstance(data, bytes) else len(str(data).strip().removeprefix("0x").removeprefix("0X")) // 2
         if payload_len < 1 or payload_len > 4096:
             raise InvalidStateError("memory write must be between 1 and 4096 bytes")
         backend_method = getattr(self.backend, "write_memory", None)
         if not callable(backend_method):
             raise UnsupportedOperationError("backend does not support memory writes")
+        if address_space is not None:
+            return self._forward(
+                "write_memory",
+                backend_method(address=address, data=data, address_space=address_space),
+            )
         return self._forward("write_memory", backend_method(address=address, data=data))
 
     def read_symbolic_memory(self, address: str, size: int) -> dict[str, Any]:

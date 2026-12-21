@@ -648,10 +648,12 @@ class InteractiveAnalysisMcpServer:
             if name == "mem_write":
                 address = self._parse_nonempty_string(arguments, "address")
                 data_hex = self._parse_nonempty_string(arguments, "data_hex")
+                address_space = self._parse_optional_string(arguments, "address_space", default=None)
                 return self._tool_ok(
                     self._ensure_session().write_memory(
                         address=address,
                         data=data_hex,
+                        address_space=address_space,
                     )
                 )
             if name == "symbolize_mem":
@@ -1598,10 +1600,15 @@ class InteractiveAnalysisMcpServer:
                 input_schema={
                     "type": "object",
                     "properties": {
-                        "address": {"type": "string", "description": "Guest virtual address (hex string)."},
+                        "address": {"type": "string", "description": "Guest memory address (hex string)."},
                         "data_hex": {
                             "type": "string",
                             "description": "Hex-encoded bytes to write (1..4096 bytes).",
+                        },
+                        "address_space": {
+                            "type": "string",
+                            "enum": ["virtual", "physical"],
+                            "description": "Optional address space (system mode supports 'physical'; default 'virtual').",
                         },
                     },
                     "required": ["address", "data_hex"],

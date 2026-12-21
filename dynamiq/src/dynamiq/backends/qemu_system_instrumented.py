@@ -381,7 +381,12 @@ class QemuSystemInstrumentedBackend:
                 timeout=timeout + 5.0,
             )
         except Exception as exc:
-            if "unknown instrumentation RPC method" in str(exc):
+            msg = str(exc).lower()
+            if (
+                "unknown instrumentation rpc method" in msg
+                or "not supported in system mode" in msg
+                or msg.startswith("unsupported:")
+            ):
                 raise UnsupportedOperationError("backend RPC does not support resume_until_any_address") from exc
             raise
 
@@ -408,7 +413,12 @@ class QemuSystemInstrumentedBackend:
         try:
             result = self._rpc_request("set_breakpoints", {"addresses": normalized})
         except Exception as exc:
-            if "unknown instrumentation RPC method" in str(exc):
+            msg = str(exc).lower()
+            if (
+                "unknown instrumentation rpc method" in msg
+                or "not supported in system mode" in msg
+                or msg.startswith("unsupported:")
+            ):
                 raise UnsupportedOperationError("backend RPC does not support set_breakpoints") from exc
             raise
 
@@ -442,7 +452,12 @@ class QemuSystemInstrumentedBackend:
         try:
             result = self._rpc_request("set_watchpoints", {"watchpoints": normalized})
         except Exception as exc:
-            if "unknown instrumentation RPC method" in str(exc):
+            msg = str(exc).lower()
+            if (
+                "unknown instrumentation rpc method" in msg
+                or "not supported in system mode" in msg
+                or msg.startswith("unsupported:")
+            ):
                 raise UnsupportedOperationError("backend RPC does not support set_watchpoints") from exc
             raise
 

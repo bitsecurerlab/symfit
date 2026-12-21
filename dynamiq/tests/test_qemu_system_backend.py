@@ -188,3 +188,57 @@ def test_system_backend_socket_timeout_includes_qemu_exit_summary() -> None:
         match=r"start timed out waiting for QMP socket after 0.2s: /tmp/qmp\.sock; qemu-system exited with code 1; stderr: bind qmp socket failed",
     ):
         backend._raise_launch_socket_timeout("/tmp/qmp.sock", 0.2, "QMP")
+
+
+def test_system_set_breakpoints_maps_unsupported_rpc_to_unsupported_error() -> None:
+    from dynamiq.errors import UnsupportedOperationError
+
+    class _FakeRpc:
+        def request(self, method: str, params=None, timeout: float = 5.0):
+            raise RuntimeError("unsupported: set_breakpoints is not supported in system mode")
+
+    backend = QemuSystemInstrumentedBackend(instrumentation_rpc_client=_FakeRpc())
+    backend._started = True
+    with pytest.raises(UnsupportedOperationError):
+        backend.set_breakpoints(["0x7c00"])
+
+
+def test_bp_run_steps_past_current_breakpoint_before_continuing() -> None:
+    from dynamiq.session import AnalysisSession
+
+    calls: list[tuple[str, object]] = []
+
+    class _FakeBpBackend:
+        def __init__(self) -> None:
+            self.pc = "0x40080154"
+
+        def start(self, target: str, args=None, cwd=None, qemu_config=None):
+            return {"state": {"session_status": "paused", "pc": self.pc, "target": target}}
+
+        def capabilities(self):
+            return {"result": {"capabilities": {"read_registers": True}}}
+
+        def get_state(self):
+            return {"session_status": "paused", "pc": self.pc}
+
+        def step(self, count: int = 1, timeout: float = 5.0):
+            calls.append(("step", count))
+            self.pc = "0x40080158"
+            return {"result": {"pc": self.pc}, "state": {"session_status": "paused", "pc": self.pc}}
+
+        def break_at_addresses(self, addresses: list[str], timeout: float = 5.0, max_steps: int = 10000):
+            calls.append(("break_at_addresses", list(addresses)))
+            self.pc = "0x40080124"
+            return {
+                "result": {"matched": True, "matched_address": self.pc},
+                "state": {"session_status": "paused", "pc": self.pc},
+            }
+
+    sess = AnalysisSession(_FakeBpBackend())
+    sess.start("qemu-system")
+    sess.bp_add("0x40080154")
+    sess.bp_add("0x40080124")
+    resp = sess.bp_run(timeout=5.0)
+    assert calls[0] == ("step", 1)
+    assert calls[1][0] == "break_at_addresses"
+    assert resp["result"]["matched_address"] == "0x40080124"

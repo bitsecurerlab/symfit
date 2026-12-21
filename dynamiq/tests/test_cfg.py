@@ -223,3 +223,14 @@ def test_persistent_branch_history_roundtrip_and_cross_run_coverage() -> None:
                 os.environ.pop("DYNAMIQ_CFG_CACHE_DIR", None)
             else:
                 os.environ["DYNAMIQ_CFG_CACHE_DIR"] = prev_env
+
+
+def test_cfg_and_branch_history_work_without_home_env(monkeypatch) -> None:
+    from dynamiq.cfg import _resolve_cache_dir, find_rizin_binary
+
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.delenv("DYNAMIQ_CFG_CACHE_DIR", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: (_ for _ in ()).throw(RuntimeError("Could not determine home directory."))))
+    cache_dir = _resolve_cache_dir()
+    assert cache_dir.is_dir()
+    _ = find_rizin_binary()
