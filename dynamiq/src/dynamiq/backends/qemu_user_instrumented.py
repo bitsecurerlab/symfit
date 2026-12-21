@@ -615,6 +615,10 @@ class QemuUserInstrumentedBackend:
             self._state["recent_symbolic_pcs"] = []
         return self._response(result)
 
+    def get_indirect_edges(self) -> dict[str, Any]:
+        self._require_started()
+        return self._response(self._rpc_request("get_indirect_edges", {}), refresh_live_status=False)
+
     def path_constraint_closure(self, label: str) -> dict[str, Any]:
         self._require_started()
         return self._response(self._rpc_request("get_path_constraints", {"label": label}))

@@ -154,6 +154,19 @@ Live agent runs exposed real bugs in SymFit and Dynamiq that we tracked down and
   - Across the **3 cleanly completed pairs** (`h5_0003`, `h5_0004`, `h5_0007`), `core-15` was **-26.6% faster** (`274.8s` vs `374.3s`) with **-9.8% fewer tokens** (`172.3k` vs `191.0k`) — including `-36.3%` time / `-46.9%` tokens on `libpng16` and `-34.9%` time on 3-stage `protocol_vault_game`.
   - **Voluntary Dynamiq adoption**: `0/5` (`0` MCP calls) on `baseline` vs. **`4/4` (`100%`)** of completed runs on `core-15`.
 
+### 12. Persistent Rizin+SymFit CFG, Dynamic `icall` Recording, Exploration `strategy` & Runtime `waypoint_addresses`
+- **SymFit runtime `icall`/`ijmp` recording (`linux-user/ia-rpc.c`, `target/i386/translate.c`, `target/arm/translate-a64.c`)**: Added a lock-free fast-path open-addressed hash table (`8192` slots / `4096` unique edges) recording `(from_pc, to_pc, icall|ijmp)` on x86-64 `call Ev`/`jmp Ev` and AArch64 `BLR`/`BR`, exposed via IA-RPC `get_indirect_edges` (`QemuUserInstrumentedBackend.get_indirect_edges`, `AnalysisSession.get_indirect_edges`).
+- **Persistent per-binary Rizin CFG (`dynamiq/src/dynamiq/cfg.py`)**: Installed **Rizin `v0.9.1`** and replaced the brittle `objdump` regex parser with `PersistentBinaryCFG` keyed by binary SHA-256 (`~/.cache/dynamiq/cfg/<sha256>.json`).
+  - Resolves cross-ISA basic blocks, `callrefs`/`codexrefs`, tail-jumps/cold-split blocks, and switch jump tables out of the box (e.g., `s3_clnt_2` jumped from **`1` → `60`** edge distances in **`25 ms`** cold / **`0.9 ms`** persistent disk reload, recovering all 178 switch cases).
+  - Automatically merges SymFit's runtime `icall`/`ijmp` edges after every `concolic_search` / `probe_target` run, analyzes newly discovered callee functions via Rizin, persists `<sha256>.json` atomically across runs, and recomputes CFG distances in-flight (verified on unresolved function-pointer target `qa_icall.elf`: `dist_map` expands from `{reach_error: 0}` → `{reach_error: 0, handler_a: 1, main: 2}` and persists across reloads).
+- **Agent-controlled path exploration (`dynamiq/src/dynamiq/workflows/concolic.py`, `SKILL.md`)**:
+  - Added `strategy` (`"auto"` default, `"dfs"`, `"bfs"`, `"directed"`) so the agent can explicitly choose adaptive search, deep multi-pass/protocol diving (`grew_state_depth`), breadth-/coverage-first fan-out, or strict CFG-directed search.
+  - Upgraded `waypoint_addresses` to **runtime milestones**: unreached waypoints are armed alongside targets/avoids; hitting a waypoint records the milestone, disarms it, immediately continues the same guest state toward subsequent waypoints/targets, boosts milestone-reaching candidates in the frontier, and re-anchors CFG distances onto remaining unreached milestones.
+- **Verified results (all natively verified, `0` solve errors)**:
+  - OpenSSL `s3_clnt_2` (stripped `-O2` multi-pass SM): **FAIL (`21.2s`, 120 iters) → solved blind in `7.25s`** (`auto`, `40` iters, `36/42` SAT, `icalls+=6`; `dfs`: `8.88s`, `icalls+=0` from persistent cache).
+  - OpenSSL `s3_clnt_3` (`1.80s`, `10` iters, `9/9` SAT, `icalls+=6`) & `s3_srvr_1` (`2.54s`, `14` iters, `13/13` SAT, `icalls+=11`).
+  - 260-function RERS `Problem12`: **`4.43s` (`auto`) / `3.57s` (`directed`, persistent cache hit)** (`19` iters, `30/39` SAT); RERS `Problem10` (`0.78s`), `minepump` (`2.02s`), `aim200` (`12.10s`), `QuickJS` (`1.09s`), `libxml2` (`1.44s`), `qa_icall` (`0.73s`, `icalls+=3`), and 3-stage `protocol_vault` with runtime waypoints `['0x40124a', '0x40136c']` (`9.21s`, `24/24` SAT).
+
 ---
 
 ## What's Next

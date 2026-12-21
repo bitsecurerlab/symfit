@@ -60,6 +60,9 @@ DEF_HELPER_1(check_breakpoints, void, env)
 DEF_HELPER_2(ia_tb_start, void, env, tl)
 DEF_HELPER_2(ia_insn_start, void, env, tl)
 #endif
+#ifdef CONFIG_USER_ONLY
+DEF_HELPER_4(ia_record_indirect, void, env, tl, tl, i32)
+#endif
 
 DEF_HELPER_3(cpsr_write, void, env, i32, i32)
 DEF_HELPER_2(cpsr_write_eret, void, env, i32)

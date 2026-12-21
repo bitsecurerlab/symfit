@@ -995,40 +995,38 @@ class AciInterfaceTests(unittest.TestCase):
             self.assertEqual(bytes.fromhex(res2["solved_buffer_hex"]), b"OKAY")
 
     def test_cfg_edge_distance_and_self_loop_early_exit(self) -> None:
-        from unittest import mock
-        from dynamiq.workflows import concolic as concolic_mod
+        from pathlib import Path
+        import tempfile
+        from dynamiq.cfg import PersistentBinaryCFG
 
-        fake_objdump = "\n".join(
-            [
-                "Disassembly of section .text:",
-                "  401000:\tendbr64",
-                "  401004:\tcall   401100",
-                "  401009:\tret",
-                "  401100:\tendbr64",
-                "  401104:\ttest   %al,%al",
-                "  401106:\tje     401110",
-                "  401108:\tjmp    401200",
-                "  401110:\tjmp    401100",
-                "  401200:\tendbr64",
-                "  401204:\tjmp    401300",
-                "  401300:\tendbr64",
-                "  401304:\tjmp    401400",
-                "  401400:\tendbr64",
-                "  401404:\tret",
-            ]
-        )
-
-        class _FakeProc:
-            returncode = 0
-            stdout = fake_objdump
-
-        concolic_mod._CFG_DIST_CACHE.clear()
-        with mock.patch("os.path.isfile", return_value=True), mock.patch(
-            "os.stat", return_value=mock.Mock(st_mtime_ns=12345)
-        ), mock.patch("subprocess.run", return_value=_FakeProc()):
-            fn_list, dist_map, max_dist, edge_dist = concolic_mod._build_cfg_distance_map(
-                "/tmp/mock_cfg.elf", {0x401400}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = PersistentBinaryCFG(
+                binary_path="/tmp/mock_cfg.elf",
+                binary_sha256="deadbeef0001",
+                cache_path=Path(tmpdir) / "deadbeef0001.json",
+                rizin_bin=None,
+                code_min=0x401000,
+                code_max=0x401500,
+                functions={
+                    0x401000: {"offset": 0x401000, "size": 0x10, "name": "f0", "callrefs": [{"from": 0x401004, "to": 0x401100, "type": "CALL"}], "codexrefs": []},
+                    0x401100: {"offset": 0x401100, "size": 0x20, "name": "f1", "callrefs": [], "codexrefs": []},
+                    0x401200: {"offset": 0x401200, "size": 0x10, "name": "f2", "callrefs": [{"from": 0x401204, "to": 0x401300, "type": "CODE"}], "codexrefs": []},
+                    0x401300: {"offset": 0x401300, "size": 0x10, "name": "f3", "callrefs": [{"from": 0x401304, "to": 0x401400, "type": "CODE"}], "codexrefs": []},
+                    0x401400: {"offset": 0x401400, "size": 0x10, "name": "f4", "callrefs": [], "codexrefs": []},
+                },
+                blocks={
+                    0x401000: [{"addr": 0x401000, "size": 0x10, "opaddr": 0x401009}],
+                    0x401100: [
+                        {"addr": 0x401100, "size": 0x8, "opaddr": 0x401106, "jump": 0x401110, "fail": 0x401108},
+                        {"addr": 0x401108, "size": 0x8, "opaddr": 0x401108, "jump": 0x401200},
+                        {"addr": 0x401110, "size": 0x8, "opaddr": 0x401110, "jump": 0x401100},
+                    ],
+                    0x401200: [{"addr": 0x401200, "size": 0x10, "opaddr": 0x401204, "jump": 0x401300}],
+                    0x401300: [{"addr": 0x401300, "size": 0x10, "opaddr": 0x401304, "jump": 0x401400}],
+                    0x401400: [{"addr": 0x401400, "size": 0x10, "opaddr": 0x401404}],
+                },
             )
+            fn_list, dist_map, max_dist, edge_dist = cfg.compute_distance_map({0x401400})
 
         self.assertEqual(max_dist, 4)
         self.assertEqual(dist_map[0x401400], 0)
@@ -1266,6 +1264,189 @@ class AciInterfaceTests(unittest.TestCase):
         self.assertEqual(bytes.fromhex(res["input_hex"]), b"adm")
         self.assertIn(256, sess.limits_seen)
         self.assertEqual(sess.solves, 3)
+
+    def test_multipass_state_machine_advances_through_revisited_edges(self) -> None:
+        # Simulate a two-pass state machine where Pass 2 revisits the exact same
+        # branch PCs/directions (0x401400, 0x401410, 0x401420) on fresh input bytes
+        # (offsets 3..5 instead of 0..2), while a Pass-1 side branch offers a dead-end
+        # with more unique CFG edges to try to distract the frontier.
+        class _MultiPassStateMachineSession:
+            def __init__(self) -> None:
+                self.cur = b""
+                self._constraints: list[dict] = []
+                self._solve_map: dict[str, dict] = {}
+
+            def start(self, target: str, args=None, cwd=None) -> dict:
+                return {"ok": True, "command": "start", "result": {"target": target}}
+
+            def close(self) -> dict:
+                return {"ok": True, "command": "close", "result": {}}
+
+            def write_stdin(self, data: bytes, symbolic: bool = False) -> dict:
+                self.cur = bytes(data)
+                return {"ok": True, "command": "write_stdin", "result": {"written": len(data)}}
+
+            def close_stdin(self) -> dict:
+                return {"ok": True, "command": "close_stdin", "result": {"closed": True}}
+
+            def get_state(self) -> dict:
+                return {"ok": True, "command": "get_state", "result": {"status": "paused"}}
+
+            def break_at_addresses(self, addresses: list[str], timeout: float = 5.0) -> dict:
+                pcs = ["0x401400", "0x401410", "0x401420"]
+                want = [1, 2, 3, 4, 5, 6]
+                self._constraints = []
+                self._solve_map = {}
+                # Distractor side branch on Pass 1 byte 0 == 99 with extra unique edges.
+                if len(self.cur) >= 1 and self.cur[0] == 99:
+                    for j in range(5):
+                        self._constraints.append(
+                            {"pc": f"0x4018{j:02x}", "label": f"dead_{j}", "taken": True, "expression": f"(input(6)=={j})"}
+                        )
+                    self._constraints.reverse()
+                    return {"ok": True, "command": "break_at_addresses", "result": {"matched": False, "matched_address": None}}
+
+                for step, expected_val in enumerate(want):
+                    pc = pcs[step % 3]
+                    ok = len(self.cur) > step and self.cur[step] == expected_val
+                    lbl = f"s{step}_{ok}"
+                    self._constraints.append(
+                        {"pc": pc, "label": lbl, "taken": ok, "expression": f"(input({step}) == {expected_val})"}
+                    )
+                    if not ok:
+                        self._solve_map[lbl] = {
+                            "status": "sat",
+                            "assignments": [{"offset": step, "value": expected_val}],
+                        }
+                        self._constraints.reverse()
+                        return {"ok": True, "command": "break_at_addresses", "result": {"matched": False, "matched_address": None}}
+                    if step == 0:
+                        # Offer a Pass-1 distractor flip to test priority over revisited Pass-2 edges.
+                        self._solve_map[lbl] = {"status": "sat", "assignments": [{"offset": 0, "value": 99}]}
+
+                self._constraints.reverse()
+                return {
+                    "ok": True,
+                    "command": "break_at_addresses",
+                    "result": {"matched": True, "matched_address": addresses[0]},
+                    "state": {"status": "paused", "pc": addresses[0]},
+                }
+
+            def recent_path_constraints(self, *, limit: int = 24) -> dict:
+                return {"ok": True, "command": "recent_path_constraints", "result": {"constraints": self._constraints[:limit]}}
+
+            def solve_path_constraint(self, label: str, negate: bool = True) -> dict:
+                res = self._solve_map.get(label, {"status": "unsat", "assignments": []})
+                return {"ok": True, "command": "solve_path_constraint", "result": res}
+
+        sess = _MultiPassStateMachineSession()
+        res = call_tool(
+            "concolic_search",
+            {
+                "target": "/bin/mock_multipass_sm",
+                "target_addresses": ["0x401999"],
+                "input_length": 8,
+                "max_iterations": 12,
+                "max_solves": 16,
+            },
+            sess,
+        )
+        self.assertTrue(res["reached"])
+        self.assertEqual(bytes.fromhex(res["input_hex"])[:6], bytes([1, 2, 3, 4, 5, 6]))
+        self.assertLessEqual(res["stats"]["iterations"], 10)
+
+    def test_runtime_waypoint_milestones_and_strategy_modes(self) -> None:
+        # Simulate a two-stage binary where hitting waypoint 0x401500 requires byte 0 == 0x2a,
+        # and then continuing from 0x401500 to target 0x401999 requires byte 1 == 0x77.
+        class _WaypointSession:
+            def __init__(self) -> None:
+                self.cur = b""
+                self._stage = 0
+                self._constraints: list[dict] = []
+                self._solve_map: dict[str, dict] = {}
+
+            def start(self, target: str, args=None, cwd=None) -> dict:
+                self._stage = 0
+                return {"ok": True, "command": "start", "result": {"target": target}}
+
+            def close(self) -> dict:
+                return {"ok": True, "command": "close", "result": {}}
+
+            def write_stdin(self, data: bytes, symbolic: bool = False) -> dict:
+                self.cur = bytes(data)
+                return {"ok": True, "command": "write_stdin", "result": {"written": len(data)}}
+
+            def close_stdin(self) -> dict:
+                return {"ok": True, "command": "close_stdin", "result": {"closed": True}}
+
+            def get_state(self) -> dict:
+                return {"ok": True, "command": "get_state", "result": {"status": "paused"}}
+
+            def break_at_addresses(self, addresses: list[str], timeout: float = 5.0) -> dict:
+                addrs = {int(a, 16) for a in addresses}
+                self._constraints = []
+                self._solve_map = {}
+                ok0 = len(self.cur) >= 1 and self.cur[0] == 0x2A
+                self._constraints.append(
+                    {"pc": "0x401400", "label": f"s0_{ok0}", "taken": ok0, "expression": "(input(0) == 0x2a)"}
+                )
+                if not ok0:
+                    self._solve_map[f"s0_{ok0}"] = {"status": "sat", "assignments": [{"offset": 0, "value": 0x2A}]}
+                    return {"ok": True, "command": "break_at_addresses", "result": {"matched": False, "matched_address": None}}
+                if 0x401500 in addrs and self._stage == 0:
+                    self._stage = 1
+                    return {
+                        "ok": True,
+                        "command": "break_at_addresses",
+                        "result": {"matched": True, "matched_address": "0x401500"},
+                        "state": {"status": "paused", "pc": "0x401500"},
+                    }
+                ok1 = len(self.cur) >= 2 and self.cur[1] == 0x77
+                self._constraints.append(
+                    {"pc": "0x401600", "label": f"s1_{ok1}", "taken": ok1, "expression": "(input(1) == 0x77)"}
+                )
+                self._constraints.reverse()
+                if not ok1:
+                    self._solve_map[f"s1_{ok1}"] = {"status": "sat", "assignments": [{"offset": 1, "value": 0x77}]}
+                    return {"ok": True, "command": "break_at_addresses", "result": {"matched": False, "matched_address": None}}
+                return {
+                    "ok": True,
+                    "command": "break_at_addresses",
+                    "result": {"matched": True, "matched_address": "0x401999"},
+                    "state": {"status": "paused", "pc": "0x401999"},
+                }
+
+            def recent_path_constraints(self, *, limit: int = 24) -> dict:
+                return {"ok": True, "command": "recent_path_constraints", "result": {"constraints": self._constraints[:limit]}}
+
+            def solve_path_constraint(self, label: str, negate: bool = True) -> dict:
+                return {"ok": True, "command": "solve_path_constraint", "result": self._solve_map.get(label, {"status": "unsat", "assignments": []})}
+
+        for strat in ("auto", "dfs", "bfs", "directed"):
+            sess = _WaypointSession()
+            res = call_tool(
+                "concolic_search",
+                {
+                    "target": "/bin/mock_wp",
+                    "target_addresses": ["0x401999"],
+                    "waypoint_addresses": ["0x401500"],
+                    "strategy": strat,
+                    "input_length": 4,
+                    "max_iterations": 10,
+                },
+                sess,
+            )
+            self.assertTrue(res["reached"], f"strategy={strat} failed: {res}")
+            self.assertEqual(bytes.fromhex(res["input_hex"])[:2], bytes([0x2A, 0x77]))
+            self.assertEqual(res["stats"]["strategy"], strat)
+            self.assertIn("0x401500", res["stats"]["reached_waypoints"])
+
+        with self.assertRaises(ValueError):
+            call_tool(
+                "concolic_search",
+                {"target": "/bin/mock_wp", "target_addresses": ["0x401999"], "strategy": "invalid_mode"},
+                _WaypointSession(),
+            )
 
 
 if __name__ == "__main__":

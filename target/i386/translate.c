@@ -5103,6 +5103,15 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             tcg_gen_movi_tl(s->T1, next_eip);
             // gen_helper_symsan_notify_call(s->T1);
             gen_push_v(s, s->T1);
+#ifdef CONFIG_USER_ONLY
+            {
+                TCGv tmp_from = tcg_const_tl(s->pc_start);
+                TCGv_i32 tmp_call = tcg_const_i32(1);
+                gen_helper_ia_record_indirect(cpu_env, tmp_from, s->T0, tmp_call);
+                tcg_temp_free(tmp_from);
+                tcg_temp_free_i32(tmp_call);
+            }
+#endif
             gen_op_jmp_v(s->T0);
             gen_bnd_jmp(s);
             gen_jr(s, s->T0);
@@ -5130,6 +5139,15 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             if (dflag == MO_16) {
                 tcg_gen_ext16u_tl(s->T0, s->T0);
             }
+#ifdef CONFIG_USER_ONLY
+            {
+                TCGv tmp_from = tcg_const_tl(s->pc_start);
+                TCGv_i32 tmp_call = tcg_const_i32(0);
+                gen_helper_ia_record_indirect(cpu_env, tmp_from, s->T0, tmp_call);
+                tcg_temp_free(tmp_from);
+                tcg_temp_free_i32(tmp_call);
+            }
+#endif
             gen_op_jmp_v(s->T0);
             gen_bnd_jmp(s);
             gen_jr(s, s->T0);

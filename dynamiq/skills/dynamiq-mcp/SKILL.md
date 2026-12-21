@@ -30,7 +30,7 @@ Use this skill when operating the `dynamiq` MCP tools for dynamic binary analysi
 
 ### `concolic_search`
 - **Declarative seeds:** prefer compact specifications (`input_length`, `fill_byte`, short `seed_hex`/`seed_utf8` prefixes, sparse `seed_patches`, `append_newline`, or `use_last_best: true`) over large inline hex buffers.
-- **Prune & steer:** pass early-exit or failure PCs in `avoid_addresses`; keep `cfg_guidance: true` (default) on multi-function targets and supply `waypoint_addresses` for intermediate milestones when helpful.
+- **Prune & steer:** pass early-exit or failure PCs in `avoid_addresses`, choose `strategy` (`auto` default, `dfs` for deep sequential/protocol state machines, `bfs` for wide dispatchers or escaping deep loops, `directed` for CFG-guided search), and supply `waypoint_addresses` for intermediate runtime milestones (`W1 → W2 → target`).
 - **Mid-execution buffer & non-stdin mode:** set `symbolize_at_address` to a post-transform or entry PC, `symbolize_buffer` to the buffer location (literal address, register expression, or single pointer dereference), and `symbolize_length` to its byte length. Supply concrete framing via `args` (default stdin is skipped automatically when no stdin seed is given) or a concrete stdin seed. The search returns `solved_buffer_hex`, which you can re-wrap into the outer format if needed and verify concretely.
 
 ### `probe_target`

@@ -33,6 +33,7 @@ void ia_wait_if_paused(void);
 bool ia_should_stop_before_instruction(CPUState *cpu, vaddr pc);
 uint64_t ia_get_current_insn_pc(uint64_t fallback_pc);
 void ia_on_basic_block_executed(CPUState *cpu, vaddr pc);
+void ia_rpc_record_indirect_branch(uint64_t from_pc, uint64_t to_pc, bool is_call);
 bool ia_rpc_check_write_watchpoint(CPUState *cpu, uint64_t address,
                                    uint64_t size, uint64_t pc);
 bool ia_rpc_check_read_watchpoint(CPUState *cpu, uint64_t address,

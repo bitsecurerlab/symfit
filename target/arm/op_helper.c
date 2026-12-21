@@ -83,6 +83,15 @@ void HELPER(ia_tb_start)(CPUARMState *env, target_ulong pc)
     ia_on_basic_block_executed(cs, pc);
 }
 
+#ifdef CONFIG_USER_ONLY
+void HELPER(ia_record_indirect)(CPUARMState *env, target_ulong from_pc,
+                                target_ulong to_pc, uint32_t is_call)
+{
+    (void)env;
+    ia_rpc_record_indirect_branch((uint64_t)from_pc, (uint64_t)to_pc, is_call != 0);
+}
+#endif
+
 void HELPER(ia_insn_start)(CPUARMState *env, target_ulong pc)
 {
     CPUState *cs = env_cpu(env);

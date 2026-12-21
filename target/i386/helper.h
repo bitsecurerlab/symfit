@@ -85,6 +85,9 @@ DEF_HELPER_1(cpuid, void, env)
 DEF_HELPER_2(ia_tb_start, void, env, tl)
 DEF_HELPER_2(ia_insn_start, void, env, tl)
 #endif
+#ifdef CONFIG_USER_ONLY
+DEF_HELPER_4(ia_record_indirect, void, env, tl, tl, i32)
+#endif
 DEF_HELPER_1(rdtsc, void, env)
 DEF_HELPER_1(rdtscp, void, env)
 DEF_HELPER_1(rdpmc, void, env)

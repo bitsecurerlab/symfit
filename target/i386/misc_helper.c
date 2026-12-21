@@ -222,6 +222,15 @@ void helper_ia_tb_start(CPUX86State *env, target_ulong pc)
     ia_on_basic_block_executed(cs, pc);
 }
 
+#ifdef CONFIG_USER_ONLY
+void helper_ia_record_indirect(CPUX86State *env, target_ulong from_pc,
+                               target_ulong to_pc, uint32_t is_call)
+{
+    (void)env;
+    ia_rpc_record_indirect_branch((uint64_t)from_pc, (uint64_t)to_pc, is_call != 0);
+}
+#endif
+
 void helper_ia_insn_start(CPUX86State *env, target_ulong pc)
 {
     if (!atomic_read(&ia_instrumentation_active)) {

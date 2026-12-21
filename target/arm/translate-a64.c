@@ -2033,6 +2033,15 @@ static void disas_uncond_b_reg(DisasContext *s, uint32_t insn)
         if (opc == 1) {
             tcg_gen_movi_i64(cpu_reg(s, 30), s->pc);
         }
+#ifdef CONFIG_USER_ONLY
+        if (opc == 0 || opc == 1) {
+            TCGv_i64 tmp_from = tcg_const_i64(s->pc - 4);
+            TCGv_i32 tmp_call = tcg_const_i32(opc == 1 ? 1 : 0);
+            gen_helper_ia_record_indirect(cpu_env, tmp_from, dst, tmp_call);
+            tcg_temp_free_i64(tmp_from);
+            tcg_temp_free_i32(tmp_call);
+        }
+#endif
         break;
 
     case 8: /* BRAA */

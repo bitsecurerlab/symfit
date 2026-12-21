@@ -197,6 +197,17 @@ typedef struct IAState {
     uint64_t symbolic_value_next_offset;
     uint64_t pending_stdin_bytes;
     uint64_t pending_symbolic_stdin_bytes;
+#define IA_INDIRECT_EDGE_SLOTS 8192
+#define IA_INDIRECT_EDGE_MAX 4096
+
+    struct {
+        uint64_t from_pc;
+        uint64_t to_pc;
+        uint8_t is_call;
+        uint8_t used;
+    } indirect_edges[IA_INDIRECT_EDGE_SLOTS];
+    size_t indirect_edges_count;
+
     QemuThread server_thread;
 } IAState;
 
@@ -2588,7 +2599,37 @@ static QDict *ia_handle_capabilities(int64_t id)
     qdict_put_bool(caps, "get_path_constraint_smt2", dfsan_get_path_constraint_text != NULL);
     qdict_put_bool(caps, "get_path_constraint_evaluated", dfsan_get_path_constraint_text != NULL);
     qdict_put_bool(caps, "export_value_solver", dfsan_export_value_solver != NULL);
+    qdict_put_bool(caps, "indirect_edges", true);
     qdict_put(result, "capabilities", caps);
+    return ia_make_ok_response(id, result);
+}
+
+static QDict *ia_handle_get_indirect_edges(int64_t id)
+{
+    QDict *result = qdict_new();
+    QList *edges = qlist_new();
+    size_t i;
+
+    qemu_mutex_lock(&ia_state.lock);
+    for (i = 0; i < IA_INDIRECT_EDGE_SLOTS; i++) {
+        if (!ia_state.indirect_edges[i].used) {
+            continue;
+        }
+        QDict *entry = qdict_new();
+        g_autofree char *from_hex = g_strdup_printf(
+            "0x%" PRIx64, ia_state.indirect_edges[i].from_pc);
+        g_autofree char *to_hex = g_strdup_printf(
+            "0x%" PRIx64, ia_state.indirect_edges[i].to_pc);
+        qdict_put_str(entry, "from", from_hex);
+        qdict_put_str(entry, "to", to_hex);
+        qdict_put_str(entry, "kind",
+                      ia_state.indirect_edges[i].is_call ? "icall" : "ijmp");
+        qlist_append(edges, entry);
+    }
+    qdict_put_int(result, "count", ia_state.indirect_edges_count);
+    qemu_mutex_unlock(&ia_state.lock);
+
+    qdict_put(result, "edges", edges);
     return ia_make_ok_response(id, result);
 }
 
@@ -4334,6 +4375,9 @@ static QDict *ia_dispatch_request(QDict *request)
     if (strcmp(method, "get_recent_path_constraints") == 0) {
         return ia_handle_get_recent_path_constraints(id, params);
     }
+    if (strcmp(method, "get_indirect_edges") == 0) {
+        return ia_handle_get_indirect_edges(id);
+    }
     if (strcmp(method, "queue_stdin_chunk") == 0) {
         return ia_handle_queue_stdin_chunk(id, params);
     }
@@ -4519,6 +4563,8 @@ void ia_rpc_init(CPUState *cpu)
     ia_state.last_block_pc = 0;
     ia_state.last_insn_pc = 0;
     ia_state.last_matched_pc = 0;
+    memset(ia_state.indirect_edges, 0, sizeof(ia_state.indirect_edges));
+    ia_state.indirect_edges_count = 0;
     ia_state.trace_seq = 0;
     ia_trace_close_locked();
     g_clear_pointer(&ia_state.trace_path, g_free);
@@ -5043,4 +5089,57 @@ void ia_on_basic_block_executed(CPUState *cpu, vaddr pc)
     if (request_exit) {
         cpu_exit(cpu);
     }
+}
+
+void ia_rpc_record_indirect_branch(uint64_t from_pc, uint64_t to_pc, bool is_call)
+{
+    uint64_t h;
+    size_t idx, probe;
+    uint8_t call_flag = is_call ? 1 : 0;
+
+    if (!ia_state.enabled || from_pc == 0 || to_pc == 0) {
+        return;
+    }
+
+    h = (from_pc * 0x9e3779b97f4a7c15ULL) ^ (to_pc * 0xbf58476d1ce4e5b9ULL);
+    idx = (size_t)((h >> 51) & (IA_INDIRECT_EDGE_SLOTS - 1));
+
+    /* Lock-free fast path: already recorded in this run. */
+    for (probe = 0; probe < 16; probe++) {
+        size_t slot = (idx + probe) & (IA_INDIRECT_EDGE_SLOTS - 1);
+        uint8_t used = atomic_read(&ia_state.indirect_edges[slot].used);
+        if (!used) {
+            break;
+        }
+        if (ia_state.indirect_edges[slot].from_pc == from_pc &&
+            ia_state.indirect_edges[slot].to_pc == to_pc &&
+            ia_state.indirect_edges[slot].is_call == call_flag) {
+            return;
+        }
+    }
+
+    if (atomic_read(&ia_state.indirect_edges_count) >= IA_INDIRECT_EDGE_MAX) {
+        return;
+    }
+
+    qemu_mutex_lock(&ia_state.lock);
+    if (ia_state.indirect_edges_count < IA_INDIRECT_EDGE_MAX) {
+        for (probe = 0; probe < IA_INDIRECT_EDGE_SLOTS; probe++) {
+            size_t slot = (idx + probe) & (IA_INDIRECT_EDGE_SLOTS - 1);
+            if (!ia_state.indirect_edges[slot].used) {
+                ia_state.indirect_edges[slot].from_pc = from_pc;
+                ia_state.indirect_edges[slot].to_pc = to_pc;
+                ia_state.indirect_edges[slot].is_call = call_flag;
+                atomic_set(&ia_state.indirect_edges[slot].used, 1);
+                ia_state.indirect_edges_count++;
+                break;
+            }
+            if (ia_state.indirect_edges[slot].from_pc == from_pc &&
+                ia_state.indirect_edges[slot].to_pc == to_pc &&
+                ia_state.indirect_edges[slot].is_call == call_flag) {
+                break;
+            }
+        }
+    }
+    qemu_mutex_unlock(&ia_state.lock);
 }

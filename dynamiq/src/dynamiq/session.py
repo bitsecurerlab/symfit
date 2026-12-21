@@ -954,6 +954,12 @@ class AnalysisSession:
             raise UnsupportedOperationError("backend does not support recent path-constraint lookup")
         return self._forward("recent_path_constraints", backend_method(limit=limit))
 
+    def get_indirect_edges(self) -> dict[str, Any]:
+        backend_method = getattr(self.backend, "get_indirect_edges", None)
+        if not callable(backend_method):
+            raise UnsupportedOperationError("backend does not support indirect-edge lookup")
+        return self._forward("get_indirect_edges", backend_method())
+
     def path_constraint_closure(self, label: str) -> dict[str, Any]:
         backend_method = getattr(self.backend, "path_constraint_closure", None)
         if not callable(backend_method):
