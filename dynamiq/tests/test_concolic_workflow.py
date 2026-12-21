@@ -1355,18 +1355,34 @@ class AciInterfaceTests(unittest.TestCase):
         self.assertEqual(bytes.fromhex(res["input_hex"])[:6], bytes([1, 2, 3, 4, 5, 6]))
         self.assertLessEqual(res["stats"]["iterations"], 10)
 
-    def test_runtime_waypoint_milestones_and_strategy_modes(self) -> None:
-        # Simulate a two-stage binary where hitting waypoint 0x401500 requires byte 0 == 0x2a,
-        # and then continuing from 0x401500 to target 0x401999 requires byte 1 == 0x77.
-        class _WaypointSession:
+    def test_directed_coverage_modes_and_branch_policies(self) -> None:
+        # Schema parsimony: target_addresses is optional (directed vs coverage),
+        # strategy/cfg_guidance/waypoint_addresses are not exposed, and branch_policy
+        # exposes context_sensitive (default) and path_sensitive.
+        concolic_spec = next(
+            spec for spec in mcp_tools() if spec["name"] == "concolic_search"
+        )
+        schema = concolic_spec["inputSchema"]
+        props = schema["properties"]
+        self.assertEqual(schema["required"], ["target"])
+        self.assertNotIn("waypoint_addresses", props)
+        self.assertNotIn("strategy", props)
+        self.assertNotIn("cfg_guidance", props)
+        self.assertEqual(
+            props["branch_policy"]["enum"], ["context_sensitive", "path_sensitive"]
+        )
+        self.assertEqual(props["branch_policy"]["default"], "context_sensitive")
+
+        # Shared helper branch PC 0x401400 called from two distinct calling contexts
+        # (0x1111 for byte 0 == 0x2a, 0x2222 for byte 1 == 0x77).
+        class _ContextHelperSession:
             def __init__(self) -> None:
                 self.cur = b""
-                self._stage = 0
                 self._constraints: list[dict] = []
                 self._solve_map: dict[str, dict] = {}
+                self.advance_calls = 0
 
             def start(self, target: str, args=None, cwd=None) -> dict:
-                self._stage = 0
                 return {"ok": True, "command": "start", "result": {"target": target}}
 
             def close(self) -> dict:
@@ -1382,38 +1398,63 @@ class AciInterfaceTests(unittest.TestCase):
             def get_state(self) -> dict:
                 return {"ok": True, "command": "get_state", "result": {"status": "paused"}}
 
-            def break_at_addresses(self, addresses: list[str], timeout: float = 5.0) -> dict:
-                addrs = {int(a, 16) for a in addresses}
+            def _eval(self) -> bool:
                 self._constraints = []
                 self._solve_map = {}
                 ok0 = len(self.cur) >= 1 and self.cur[0] == 0x2A
+                ok1 = len(self.cur) >= 2 and self.cur[1] == 0x77
                 self._constraints.append(
-                    {"pc": "0x401400", "label": f"s0_{ok0}", "taken": ok0, "expression": "(input(0) == 0x2a)"}
+                    {
+                        "pc": "0x401400",
+                        "context": "0x1111",
+                        "label": f"c0_{ok0}",
+                        "taken": ok0,
+                        "expression": "(input(0) == 0x2a)",
+                    }
                 )
-                if not ok0:
-                    self._solve_map[f"s0_{ok0}"] = {"status": "sat", "assignments": [{"offset": 0, "value": 0x2A}]}
-                    return {"ok": True, "command": "break_at_addresses", "result": {"matched": False, "matched_address": None}}
-                if 0x401500 in addrs and self._stage == 0:
-                    self._stage = 1
+                self._constraints.append(
+                    {
+                        "pc": "0x401400",
+                        "context": "0x2222",
+                        "label": f"c1_{ok1}",
+                        "taken": ok1,
+                        "expression": "(input(1) == 0x77)",
+                    }
+                )
+                self._constraints.reverse()
+                self._solve_map[f"c0_{ok0}"] = {
+                    "status": "sat",
+                    "assignments": [{"offset": 0, "value": 0x00 if ok0 else 0x2A}],
+                }
+                self._solve_map[f"c1_{ok1}"] = {
+                    "status": "sat",
+                    "assignments": [{"offset": 1, "value": 0x00 if ok1 else 0x77}],
+                }
+                return ok0 and ok1
+
+            def advance(self, mode: str, count: int | None = None, timeout: float = 5.0) -> dict:
+                self.advance_calls += 1
+                self._eval()
+                return {
+                    "ok": True,
+                    "command": "advance",
+                    "result": {"mode": mode, "stop_reason": "exited"},
+                    "state": {"status": "exited"},
+                }
+
+            def break_at_addresses(self, addresses: list[str], timeout: float = 5.0) -> dict:
+                hit = self._eval()
+                if hit and "0x401999" in addresses:
                     return {
                         "ok": True,
                         "command": "break_at_addresses",
-                        "result": {"matched": True, "matched_address": "0x401500"},
-                        "state": {"status": "paused", "pc": "0x401500"},
+                        "result": {"matched": True, "matched_address": "0x401999"},
+                        "state": {"status": "paused", "pc": "0x401999"},
                     }
-                ok1 = len(self.cur) >= 2 and self.cur[1] == 0x77
-                self._constraints.append(
-                    {"pc": "0x401600", "label": f"s1_{ok1}", "taken": ok1, "expression": "(input(1) == 0x77)"}
-                )
-                self._constraints.reverse()
-                if not ok1:
-                    self._solve_map[f"s1_{ok1}"] = {"status": "sat", "assignments": [{"offset": 1, "value": 0x77}]}
-                    return {"ok": True, "command": "break_at_addresses", "result": {"matched": False, "matched_address": None}}
                 return {
                     "ok": True,
                     "command": "break_at_addresses",
-                    "result": {"matched": True, "matched_address": "0x401999"},
-                    "state": {"status": "paused", "pc": "0x401999"},
+                    "result": {"matched": False, "matched_address": None},
                 }
 
             def recent_path_constraints(self, *, limit: int = 24) -> dict:
@@ -1422,30 +1463,73 @@ class AciInterfaceTests(unittest.TestCase):
             def solve_path_constraint(self, label: str, negate: bool = True) -> dict:
                 return {"ok": True, "command": "solve_path_constraint", "result": self._solve_map.get(label, {"status": "unsat", "assignments": []})}
 
-        for strat in ("auto", "dfs", "bfs", "directed"):
-            sess = _WaypointSession()
+        # 1. Directed mode (both context_sensitive and path_sensitive)
+        for pol in ("context_sensitive", "path_sensitive"):
+            sess = _ContextHelperSession()
             res = call_tool(
                 "concolic_search",
                 {
-                    "target": "/bin/mock_wp",
+                    "target": "/bin/mock_ctx",
                     "target_addresses": ["0x401999"],
-                    "waypoint_addresses": ["0x401500"],
-                    "strategy": strat,
+                    "branch_policy": pol,
                     "input_length": 4,
                     "max_iterations": 10,
                 },
                 sess,
             )
-            self.assertTrue(res["reached"], f"strategy={strat} failed: {res}")
+            self.assertEqual(res["mode"], "directed")
+            self.assertEqual(res["branch_policy"], pol)
+            self.assertTrue(res["reached"], f"branch_policy={pol} failed: {res}")
             self.assertEqual(bytes.fromhex(res["input_hex"])[:2], bytes([0x2A, 0x77]))
-            self.assertEqual(res["stats"]["strategy"], strat)
-            self.assertIn("0x401500", res["stats"]["reached_waypoints"])
+            self.assertEqual(res["stats"]["mode"], "directed")
+            self.assertEqual(res["stats"]["branch_policy"], pol)
 
+        # 2. Coverage mode (no target_addresses) covers all 4 (pc, dir, context) triples
+        cov_sess = _ContextHelperSession()
+        cov_res = call_tool(
+            "concolic_search",
+            {
+                "target": "/bin/mock_ctx",
+                "input_length": 4,
+                "max_iterations": 8,
+                "max_solves": 12,
+            },
+            cov_sess,
+        )
+        self.assertEqual(cov_res["mode"], "coverage")
+        self.assertEqual(cov_res["branch_policy"], "context_sensitive")
+        self.assertNotIn("reached", cov_res)
+        self.assertGreater(cov_sess.advance_calls, 0)
+        self.assertEqual(cov_res["stats"]["unique_edges"], 2)
+        self.assertEqual(cov_res["stats"]["unique_contexts"], 4)
+        self.assertGreaterEqual(len(cov_res["corpus"]), 2)
+
+        # 3. Path-sensitive coverage distinguishes full branch traces (> 4 contexts)
+        path_cov_sess = _ContextHelperSession()
+        path_cov_res = call_tool(
+            "concolic_search",
+            {
+                "target": "/bin/mock_ctx",
+                "branch_policy": "path_sensitive",
+                "input_length": 4,
+                "max_iterations": 8,
+                "max_solves": 12,
+            },
+            path_cov_sess,
+        )
+        self.assertEqual(path_cov_res["mode"], "coverage")
+        self.assertEqual(path_cov_res["branch_policy"], "path_sensitive")
+        self.assertGreater(
+            path_cov_res["stats"]["unique_branch_units"],
+            path_cov_res["stats"]["unique_contexts"],
+        )
+
+        # 4. Invalid branch_policy fails fast
         with self.assertRaises(ValueError):
             call_tool(
                 "concolic_search",
-                {"target": "/bin/mock_wp", "target_addresses": ["0x401999"], "strategy": "invalid_mode"},
-                _WaypointSession(),
+                {"target": "/bin/mock_ctx", "branch_policy": "invalid_policy"},
+                _ContextHelperSession(),
             )
 
 

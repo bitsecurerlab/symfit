@@ -90,6 +90,18 @@ void HELPER(ia_record_indirect)(CPUARMState *env, target_ulong from_pc,
     (void)env;
     ia_rpc_record_indirect_branch((uint64_t)from_pc, (uint64_t)to_pc, is_call != 0);
 }
+
+void HELPER(ia_record_call)(CPUARMState *env, target_ulong callsite_pc,
+                            target_ulong ret_pc)
+{
+    ia_rpc_record_call((uint64_t)callsite_pc, (uint64_t)ret_pc,
+                       (uint64_t)env->xregs[31], false);
+}
+
+void HELPER(ia_record_ret)(CPUARMState *env, target_ulong ret_pc)
+{
+    ia_rpc_record_ret((uint64_t)ret_pc, (uint64_t)env->xregs[31]);
+}
 #endif
 
 void HELPER(ia_insn_start)(CPUARMState *env, target_ulong pc)

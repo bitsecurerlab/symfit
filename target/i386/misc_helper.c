@@ -229,6 +229,18 @@ void helper_ia_record_indirect(CPUX86State *env, target_ulong from_pc,
     (void)env;
     ia_rpc_record_indirect_branch((uint64_t)from_pc, (uint64_t)to_pc, is_call != 0);
 }
+
+void helper_ia_record_call(CPUX86State *env, target_ulong callsite_pc,
+                           target_ulong ret_pc)
+{
+    ia_rpc_record_call((uint64_t)callsite_pc, (uint64_t)ret_pc,
+                       (uint64_t)env->regs[R_ESP], true);
+}
+
+void helper_ia_record_ret(CPUX86State *env, target_ulong ret_pc)
+{
+    ia_rpc_record_ret((uint64_t)ret_pc, (uint64_t)env->regs[R_ESP]);
+}
 #endif
 
 void helper_ia_insn_start(CPUX86State *env, target_ulong pc)

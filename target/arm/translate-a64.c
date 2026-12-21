@@ -1255,6 +1255,15 @@ static void disas_uncond_b_imm(DisasContext *s, uint32_t insn)
     if (insn & (1U << 31)) {
         /* BL Branch with link */
         tcg_gen_movi_i64(cpu_reg(s, 30), s->pc);
+#ifdef CONFIG_USER_ONLY
+        {
+            TCGv_i64 tmp_from = tcg_const_i64(s->pc - 4);
+            TCGv_i64 tmp_ret = tcg_const_i64(s->pc);
+            gen_helper_ia_record_call(cpu_env, tmp_from, tmp_ret);
+            tcg_temp_free_i64(tmp_from);
+            tcg_temp_free_i64(tmp_ret);
+        }
+#endif
     }
 
     /* B Branch / BL Branch with link */
@@ -2038,8 +2047,15 @@ static void disas_uncond_b_reg(DisasContext *s, uint32_t insn)
             TCGv_i64 tmp_from = tcg_const_i64(s->pc - 4);
             TCGv_i32 tmp_call = tcg_const_i32(opc == 1 ? 1 : 0);
             gen_helper_ia_record_indirect(cpu_env, tmp_from, dst, tmp_call);
+            if (opc == 1) {
+                TCGv_i64 tmp_ret = tcg_const_i64(s->pc);
+                gen_helper_ia_record_call(cpu_env, tmp_from, tmp_ret);
+                tcg_temp_free_i64(tmp_ret);
+            }
             tcg_temp_free_i64(tmp_from);
             tcg_temp_free_i32(tmp_call);
+        } else if (opc == 2) {
+            gen_helper_ia_record_ret(cpu_env, dst);
         }
 #endif
         break;

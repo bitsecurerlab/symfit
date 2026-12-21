@@ -180,6 +180,7 @@ typedef struct IAState {
     uint64_t trace_seq;
     struct {
         uint64_t pc;
+        uint64_t context;
         dfsan_label label;
         bool taken;
     } path_constraints[256];
@@ -217,6 +218,31 @@ static IAState ia_state = {
 
 /* Updated by the per-instruction helper before symbolic helpers execute. */
 static __thread uint64_t ia_current_insn_pc;
+
+#define IA_CALLSTACK_MAX 256
+typedef struct IACallFrame {
+    uint64_t callsite_pc;
+    uint64_t ret_pc;
+    uint64_t sp;
+    uint64_t hash;
+} IACallFrame;
+
+static __thread IACallFrame ia_callstack[IA_CALLSTACK_MAX];
+static __thread size_t ia_callstack_depth;
+static __thread uint64_t ia_callstack_hash;
+
+#define IA_EXEC_MAP_MAX 256
+typedef struct IAExecMap {
+    uint64_t guest_start;
+    uint64_t guest_end;
+    uint64_t file_offset;
+    uint64_t module_hash;
+} IAExecMap;
+
+static __thread IAExecMap ia_exec_maps[IA_EXEC_MAP_MAX];
+static __thread size_t ia_exec_map_count;
+static __thread size_t ia_last_exec_map_idx;
+static __thread uint64_t ia_exec_map_last_miss_pc;
 
 bool ia_instrumentation_active = false;
 
@@ -1170,12 +1196,15 @@ static QDict *ia_make_symbolic_label_entry(dfsan_label label)
 }
 
 static void ia_append_path_constraint_entry(QList *entries, uint64_t pc,
-                                            dfsan_label label, bool taken)
+                                            dfsan_label label, bool taken,
+                                            uint64_t context)
 {
     QDict *entry = ia_make_symbolic_label_entry(label);
     g_autofree char *pc_hex = g_strdup_printf("0x%" PRIx64, pc);
+    g_autofree char *ctx_hex = g_strdup_printf("0x%" PRIx64, context);
 
     qdict_put_str(entry, "pc", pc_hex);
+    qdict_put_str(entry, "context", ctx_hex);
     qdict_put_bool(entry, "taken", taken);
     qlist_append(entries, entry);
 }
@@ -1726,7 +1755,8 @@ static QDict *ia_handle_get_recent_path_constraints(int64_t id, QDict *params)
         ia_append_path_constraint_entry(entries,
                                         ia_state.path_constraints[idx].pc,
                                         ia_state.path_constraints[idx].label,
-                                        ia_state.path_constraints[idx].taken);
+                                        ia_state.path_constraints[idx].taken,
+                                        ia_state.path_constraints[idx].context);
     }
     qemu_mutex_unlock(&ia_state.lock);
 
@@ -2600,6 +2630,7 @@ static QDict *ia_handle_capabilities(int64_t id)
     qdict_put_bool(caps, "get_path_constraint_evaluated", dfsan_get_path_constraint_text != NULL);
     qdict_put_bool(caps, "export_value_solver", dfsan_export_value_solver != NULL);
     qdict_put_bool(caps, "indirect_edges", true);
+    qdict_put_bool(caps, "branch_calling_context", true);
     qdict_put(result, "capabilities", caps);
     return ia_make_ok_response(id, result);
 }
@@ -4565,6 +4596,11 @@ void ia_rpc_init(CPUState *cpu)
     ia_state.last_matched_pc = 0;
     memset(ia_state.indirect_edges, 0, sizeof(ia_state.indirect_edges));
     ia_state.indirect_edges_count = 0;
+    ia_callstack_depth = 0;
+    ia_callstack_hash = 0;
+    ia_exec_map_count = 0;
+    ia_last_exec_map_idx = 0;
+    ia_exec_map_last_miss_pc = 0;
     ia_state.trace_seq = 0;
     ia_trace_close_locked();
     g_clear_pointer(&ia_state.trace_path, g_free);
@@ -4990,6 +5026,7 @@ void symsan_record_path_constraint(uint64_t pc, dfsan_label label, bool taken)
     qemu_mutex_lock(&ia_state.lock);
     idx = ia_state.path_constraints_head;
     ia_state.path_constraints[idx].pc = pc;
+    ia_state.path_constraints[idx].context = ia_callstack_hash;
     ia_state.path_constraints[idx].label = label;
     ia_state.path_constraints[idx].taken = taken;
     ia_state.path_constraints_head = (idx + 1) % G_N_ELEMENTS(ia_state.path_constraints);
@@ -5142,4 +5179,211 @@ void ia_rpc_record_indirect_branch(uint64_t from_pc, uint64_t to_pc, bool is_cal
         }
     }
     qemu_mutex_unlock(&ia_state.lock);
+}
+
+static inline uint64_t ia_mix64(uint64_t x)
+{
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+static uint64_t ia_fnv1a_64(const char *s)
+{
+    uint64_t h = 0xcbf29ce484222325ULL;
+    if (!s || *s == '\0') {
+        return 0;
+    }
+    while (*s) {
+        h ^= (uint8_t)(*s++);
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+static void ia_refresh_exec_maps(void)
+{
+    FILE *maps = fopen("/proc/self/maps", "r");
+    char *line = NULL;
+    size_t line_cap = 0;
+    size_t count = 0;
+
+    if (!maps) {
+        return;
+    }
+
+    while (count < IA_EXEC_MAP_MAX && getline(&line, &line_cap, maps) > 0) {
+        unsigned long long start_addr = 0;
+        unsigned long long end_addr = 0;
+        unsigned long long offset = 0;
+        unsigned long long inode = 0;
+        char perms[5] = {0};
+        char dev[16] = {0};
+        char name_raw[4096] = {0};
+        int fields;
+        abi_ulong guest_start;
+        abi_ulong guest_end;
+        int flags;
+        const char *path = "";
+        uint64_t mod_hash;
+        size_t pos;
+
+        fields = sscanf(line,
+                        "%llx-%llx %4s %llx %15s %llu %4095[^\n]",
+                        &start_addr, &end_addr, perms, &offset, dev, &inode,
+                        name_raw);
+        if (fields < 6 || perms[2] != 'x') {
+            continue;
+        }
+        if (!h2g_valid(start_addr)) {
+            continue;
+        }
+        guest_start = h2g(start_addr);
+        guest_end = h2g_valid(end_addr - 1)
+            ? h2g(end_addr - 1) + 1
+            : GUEST_ADDR_MAX + 1;
+        flags = page_get_flags(guest_start);
+        if (!(flags & PAGE_VALID)) {
+            continue;
+        }
+        if (fields >= 7) {
+            char *p = name_raw;
+            while (*p == ' ' || *p == '\t') {
+                p++;
+            }
+            path = p;
+        }
+        mod_hash = ia_fnv1a_64(path);
+
+        /* Insert sorted by guest_start for binary search. */
+        pos = count;
+        while (pos > 0 && ia_exec_maps[pos - 1].guest_start > (uint64_t)guest_start) {
+            ia_exec_maps[pos] = ia_exec_maps[pos - 1];
+            pos--;
+        }
+        ia_exec_maps[pos].guest_start = (uint64_t)guest_start;
+        ia_exec_maps[pos].guest_end = (uint64_t)guest_end;
+        ia_exec_maps[pos].file_offset = (uint64_t)offset;
+        ia_exec_maps[pos].module_hash = mod_hash;
+        count++;
+    }
+
+    free(line);
+    fclose(maps);
+    ia_exec_map_count = count;
+    ia_last_exec_map_idx = 0;
+}
+
+static const IAExecMap *ia_lookup_exec_map(uint64_t pc)
+{
+    size_t lo, hi;
+
+    if (ia_exec_map_count == 0) {
+        return NULL;
+    }
+    if (ia_last_exec_map_idx < ia_exec_map_count) {
+        const IAExecMap *m = &ia_exec_maps[ia_last_exec_map_idx];
+        if (pc >= m->guest_start && pc < m->guest_end) {
+            return m;
+        }
+    }
+
+    lo = 0;
+    hi = ia_exec_map_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const IAExecMap *m = &ia_exec_maps[mid];
+        if (pc < m->guest_start) {
+            hi = mid;
+        } else if (pc >= m->guest_end) {
+            lo = mid + 1;
+        } else {
+            ia_last_exec_map_idx = mid;
+            return m;
+        }
+    }
+    return NULL;
+}
+
+/* Normalize callsite PC to ASLR-invariant (module_hash, file_relative_offset). */
+static uint64_t ia_normalize_callsite_aslr(uint64_t callsite_pc)
+{
+    const IAExecMap *m = ia_lookup_exec_map(callsite_pc);
+
+    if (!m && callsite_pc != ia_exec_map_last_miss_pc) {
+        ia_refresh_exec_maps();
+        m = ia_lookup_exec_map(callsite_pc);
+        if (!m) {
+            ia_exec_map_last_miss_pc = callsite_pc;
+        }
+    }
+    if (m) {
+        uint64_t rel_off = (callsite_pc - m->guest_start) + m->file_offset;
+        return ia_mix64(m->module_hash ^ ia_mix64(rel_off));
+    }
+    return ia_mix64(callsite_pc);
+}
+
+void ia_rpc_record_call(uint64_t callsite_pc, uint64_t ret_pc, uint64_t sp,
+                        bool pushed_ret)
+{
+    uint64_t parent_hash;
+    uint64_t callsite_token;
+    uint64_t new_hash;
+
+    if (!ia_state.enabled) {
+        return;
+    }
+
+    if (pushed_ret) {
+        while (ia_callstack_depth > 0 &&
+               ia_callstack[ia_callstack_depth - 1].sp <= sp) {
+            ia_callstack_depth--;
+        }
+    } else {
+        while (ia_callstack_depth > 0 &&
+               ia_callstack[ia_callstack_depth - 1].sp < sp) {
+            ia_callstack_depth--;
+        }
+    }
+
+    parent_hash = ia_callstack_depth > 0 ?
+                  ia_callstack[ia_callstack_depth - 1].hash : 0;
+    callsite_token = ia_normalize_callsite_aslr(callsite_pc);
+    new_hash = ia_mix64(parent_hash ^ callsite_token);
+
+    if (ia_callstack_depth < IA_CALLSTACK_MAX) {
+        ia_callstack[ia_callstack_depth].callsite_pc = callsite_pc;
+        ia_callstack[ia_callstack_depth].ret_pc = ret_pc;
+        ia_callstack[ia_callstack_depth].sp = sp;
+        ia_callstack[ia_callstack_depth].hash = new_hash;
+        ia_callstack_depth++;
+    }
+    ia_callstack_hash = new_hash;
+}
+
+void ia_rpc_record_ret(uint64_t ret_pc, uint64_t sp)
+{
+    if (!ia_state.enabled || ia_callstack_depth == 0) {
+        return;
+    }
+
+    while (ia_callstack_depth > 0 &&
+           ia_callstack[ia_callstack_depth - 1].sp < sp) {
+        ia_callstack_depth--;
+    }
+    if (ia_callstack_depth > 0 &&
+        ia_callstack[ia_callstack_depth - 1].sp == sp &&
+        ia_callstack[ia_callstack_depth - 1].ret_pc == ret_pc) {
+        ia_callstack_depth--;
+    }
+
+    ia_callstack_hash = ia_callstack_depth > 0 ?
+                        ia_callstack[ia_callstack_depth - 1].hash : 0;
+}
+
+uint64_t ia_rpc_get_calling_context(void)
+{
+    return ia_callstack_hash;
 }

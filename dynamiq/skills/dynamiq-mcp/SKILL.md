@@ -21,7 +21,7 @@ Use this skill when operating the `dynamiq` MCP tools for dynamic binary analysi
 
 | Goal | Primary tools | Category |
 |---|---|---|
-| Reach `target_addresses` via automated concolic search | `concolic_search` | `workflows` |
+| Reach `target_addresses` (directed) or maximize coverage via concolic search | `concolic_search` | `workflows` |
 | Run once to verify an input, check taint reachability, or inspect stops | `probe_target` | `workflows` |
 | Interactive debugging, breakpoints, backtraces, memory/register inspection & patching | `start`, `close`, `state`, `advance`, `bp_add`, `send_bytes`, `close_stdin`, `regs`, `mem`, `mem_write`, `disasm`, `bt` | `debug` |
 | Watchpoints, symbol/map queries, memory search, atomic I/O, low-level SMT, VMs, tracing | Call `enable_tools {"categories": ["debug_extra" | "symbolic" | "system"]}` mid-session | `debug_extra`, `symbolic`, `system` |
@@ -30,7 +30,7 @@ Use this skill when operating the `dynamiq` MCP tools for dynamic binary analysi
 
 ### `concolic_search`
 - **Declarative seeds:** prefer compact specifications (`input_length`, `fill_byte`, short `seed_hex`/`seed_utf8` prefixes, sparse `seed_patches`, `append_newline`, or `use_last_best: true`) over large inline hex buffers.
-- **Prune & steer:** pass early-exit or failure PCs in `avoid_addresses`, choose `strategy` (`auto` default, `dfs` for deep sequential/protocol state machines, `bfs` for wide dispatchers or escaping deep loops, `directed` for CFG-guided search), and supply `waypoint_addresses` for intermediate runtime milestones (`W1 → W2 → target`).
+- **Mode & branch policy:** pass `target_addresses` for directed search (CFG-gradient guided toward targets), or omit `target_addresses` to maximize code coverage and discover indirect call targets. Pass failure/early-exit PCs in `avoid_addresses`. Branch flipping defaults to `branch_policy: "context_sensitive"` `(pc, direction, calling_context)` and persists covered tuples/traces per binary across runs; switch to `"path_sensitive"` (full symbolic branch trace) when a target revisits the same branches along distinct stateful paths. For multi-stage targets, chain calls via `use_last_best: true` or `seed_hex`.
 - **Mid-execution buffer & non-stdin mode:** set `symbolize_at_address` to a post-transform or entry PC, `symbolize_buffer` to the buffer location (literal address, register expression, or single pointer dereference), and `symbolize_length` to its byte length. Supply concrete framing via `args` (default stdin is skipped automatically when no stdin seed is given) or a concrete stdin seed. The search returns `solved_buffer_hex`, which you can re-wrap into the outer format if needed and verify concretely.
 
 ### `probe_target`

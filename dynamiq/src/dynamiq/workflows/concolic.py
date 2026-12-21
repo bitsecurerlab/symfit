@@ -11,7 +11,7 @@ import re
 import time
 from typing import Any
 
-from dynamiq.cfg import PersistentBinaryCFG
+from dynamiq.cfg import PersistentBinaryCFG, PersistentBranchHistory, hash_path_branch
 
 
 _DEFAULT_INPUT_LENGTH = 32
@@ -92,7 +92,8 @@ _SMT_CONSTANT_KEYWORDS = frozenset(
 
 _LAST_BEST_INPUTS: dict[tuple[int, str], bytes] = {}
 _REG_EXPR_RE = re.compile(r"^%?([a-zA-Z][a-zA-Z0-9]*)\s*(?:([+-])\s*(0x[0-9a-fA-F]+|\d+))?$")
-_VALID_STRATEGIES = frozenset({"auto", "dfs", "bfs", "directed"})
+_VALID_BRANCH_POLICIES = frozenset({"context_sensitive", "path_sensitive"})
+_MAX_COVERAGE_CORPUS = 32
 
 
 @dataclass(frozen=True)
@@ -102,7 +103,6 @@ class _FrontierItem:
     locked_keys: frozenset[tuple[str, bool, str]] = frozenset()
     start_idx: int = 0
     continuation_count: int = 0
-    milestones: int = 0
 
 
 def workflow_tool_specs() -> list[dict[str, Any]]:
@@ -111,12 +111,15 @@ def workflow_tool_specs() -> list[dict[str, Any]]:
         {
             "name": "concolic_search",
             "description": (
-                "Bounded concolic search to reach any address in target_addresses. "
-                "Taints stdin symbolically by default, steers multi-function binaries via static "
-                "CFG edge distances (cfg_guidance), and flips path constraints with SymFit's SMT "
-                "solver. For inputs behind an opaque transform (checksums, compression, encoding, encryption), "
-                "pass a valid concrete envelope in seed_hex/seed_utf8 and set "
-                "symbolize_at_address + symbolize_buffer + symbolize_length to symbolize the "
+                "Bounded concolic search over target execution paths with SymFit's SMT solver. "
+                "When target_addresses is provided, runs in directed mode using persistent Rizin+dynamic "
+                "CFG gradients to prioritize testcases toward target_addresses. When target_addresses is "
+                "omitted/empty, runs in coverage mode to maximize code coverage (and discover dynamic "
+                "indirect call targets). Branch flipping is context-sensitive by default "
+                "(pc, direction, calling_context), or path-sensitive (full symbolic branch trace) when "
+                "requested via branch_policy. For inputs behind an opaque transform (checksums, "
+                "compression, encoding, encryption), pass a valid concrete envelope in seed_hex/seed_utf8 "
+                "and set symbolize_at_address + symbolize_buffer + symbolize_length to symbolize the "
                 "decoded guest memory buffer mid-execution and return solved_buffer_hex."
             ),
             "inputSchema": {
@@ -129,8 +132,11 @@ def workflow_tool_specs() -> list[dict[str, Any]]:
                     "target_addresses": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "minItems": 1,
-                        "description": "Goal hex addresses to reach.",
+                        "description": (
+                            "Optional goal hex addresses to reach. When specified, runs in directed mode "
+                            "(prioritizing testcases via persistent CFG gradients). When omitted or empty, "
+                            "runs in coverage mode to maximize code coverage."
+                        ),
                     },
                     "avoid_addresses": {
                         "type": "array",
@@ -233,27 +239,14 @@ def workflow_tool_specs() -> list[dict[str, Any]]:
                         "default": _DEFAULT_TIME_BUDGET_S,
                         "description": "Total wall-clock budget in seconds.",
                     },
-                    "strategy": {
+                    "branch_policy": {
                         "type": "string",
-                        "enum": ["auto", "dfs", "bfs", "directed"],
-                        "default": "auto",
+                        "enum": ["context_sensitive", "path_sensitive"],
+                        "default": "context_sensitive",
                         "description": (
-                            "Path exploration strategy: 'auto' (adaptive), 'dfs' (deep state/protocol diving), "
-                            "'bfs' (breadth/coverage-first across shallower branches), or 'directed' "
-                            "(CFG distance-guided toward targets/waypoints)."
-                        ),
-                    },
-                    "cfg_guidance": {
-                        "type": "boolean",
-                        "default": True,
-                        "description": "Use persistent Rizin+dynamic CFG edge-distance guidance toward targets/waypoints.",
-                    },
-                    "waypoint_addresses": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": (
-                            "Optional intermediate hex milestones enforced both at runtime (prioritizing "
-                            "inputs that reach waypoints and continuing toward targets) and for CFG guidance."
+                            "Branch flipping policy: 'context_sensitive' (default; identifies branches "
+                            "by 3-tuple (pc, direction, calling_context)) or 'path_sensitive' (full "
+                            "symbolic branch trace for fine-grained path-dependent exploration)."
                         ),
                     },
                     "symbolize_at_address": {
@@ -275,7 +268,7 @@ def workflow_tool_specs() -> list[dict[str, Any]]:
                         "description": "Optional initial hex override for the symbolized buffer (default: live guest bytes).",
                     },
                 },
-                "required": ["target", "target_addresses"],
+                "required": ["target"],
                 "additionalProperties": False,
             },
         },
@@ -404,7 +397,7 @@ def _normalize_workflow_arguments(arguments: Any) -> dict[str, Any]:
     for key, value in arguments.items():
         if value is None:
             continue
-        if key in {"target_addresses", "avoid_addresses", "waypoint_addresses", "addresses"}:
+        if key in {"target_addresses", "avoid_addresses", "addresses"}:
             if isinstance(value, (tuple, set)):
                 value = list(value)
         elif key == "args":
@@ -448,7 +441,7 @@ def _compute_workflow_hint(
         return None
 
     if workflow == "concolic_search":
-        if payload.get("reached"):
+        if payload.get("reached") or payload.get("mode") == "coverage":
             return None
         stats = payload.get("stats") if isinstance(payload.get("stats"), dict) else {}
         stop_reason = str(payload.get("stop_reason") or "").strip().lower()
@@ -733,16 +726,29 @@ def _apply_offset_map(base: bytes, patches: dict[int, int]) -> bytes:
     return bytes(buf)
 
 
+def _normalize_context(raw_ctx: Any) -> str:
+    if raw_ctx is None or raw_ctx == "":
+        return "0x0"
+    try:
+        _, norm = _normalize_address(raw_ctx)
+        return norm
+    except ValueError:
+        return str(raw_ctx)
+
+
 def _compact_constraint(item: dict[str, Any]) -> dict[str, Any]:
     expr = str(item.get("expression", ""))
     if len(expr) > _MAX_EXPR_PREVIEW:
         expr = expr[: _MAX_EXPR_PREVIEW - 3] + "..."
-    return {
+    out: dict[str, Any] = {
         "label": str(item.get("label", "")),
         "pc": str(item.get("pc", "")),
         "taken": bool(item.get("taken", False)),
         "expression": expr,
     }
+    if item.get("context") is not None:
+        out["context"] = _normalize_context(item.get("context"))
+    return out
 
 
 def _constraint_key(item: dict[str, Any], trace_pos: int) -> tuple[str, bool, str]:
@@ -1191,11 +1197,13 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
         raise ValueError("target must be a non-empty string")
 
     target_addrs, target_addr_ints = _normalize_address_list(
-        arguments.get("target_addresses"), field_name="target_addresses", required=True
+        arguments.get("target_addresses"), field_name="target_addresses", required=False
     )
     avoid_addrs, avoid_addr_ints = _normalize_address_list(
         arguments.get("avoid_addresses"), field_name="avoid_addresses", required=False
     )
+    directed_mode = bool(target_addr_ints)
+    mode = "directed" if directed_mode else "coverage"
     # Combine target and avoid addresses while keeping target addresses prioritized.
     all_breakpoints = list(target_addrs)
     seen_bp_ints = set(target_addr_ints)
@@ -1217,39 +1225,28 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
         if (buffer_mode_requested and not send_buffer_mode_stdin)
         else _build_seed_bytes(arguments, session=session, target=target)
     )
-    waypoint_addrs, waypoint_addr_ints = _normalize_address_list(
-        arguments.get("waypoint_addresses"), field_name="waypoint_addresses", required=False
-    )
-    raw_strategy = str(arguments.get("strategy") or "auto").strip().lower()
-    if raw_strategy not in _VALID_STRATEGIES:
+    raw_branch_policy = str(arguments.get("branch_policy") or "context_sensitive").strip().lower()
+    if raw_branch_policy not in _VALID_BRANCH_POLICIES:
         raise ValueError(
-            f"strategy must be one of {sorted(_VALID_STRATEGIES)}, got {raw_strategy!r}"
+            f"branch_policy must be one of {sorted(_VALID_BRANCH_POLICIES)}, got {raw_branch_policy!r}"
         )
-    strategy = raw_strategy
-    cfg_guidance = True if strategy == "directed" else bool(arguments.get("cfg_guidance", True))
+    branch_policy = raw_branch_policy
+    path_sensitive = branch_policy == "path_sensitive"
     persistent_cfg = PersistentBinaryCFG.load_or_build(target, cwd=cwd)
+    branch_history = PersistentBranchHistory.load_or_create(
+        target, cwd=cwd, cfg=persistent_cfg
+    )
 
     def _compute_cfg_state(active_goals: set[int]) -> tuple[list[int], dict[int, int], int, dict[tuple[int, bool], int], bool, int]:
-        if not cfg_guidance or strategy in {"dfs", "bfs"} or persistent_cfg is None:
+        if not directed_mode or not active_goals or persistent_cfg is None:
             return [], {}, 0, {}, False, 1000
         fn_l, d_map, m_dist, e_dist = persistent_cfg.compute_distance_map(active_goals)
-        if strategy == "directed":
-            grad_active = bool(e_dist) or bool(d_map)
-        else:
-            # Activate CFG guidance automatically on rich call graphs / large edge maps
-            # or when explicit waypoints provide a CFG gradient.
-            grad_active = (
-                m_dist >= 3
-                or len(e_dist) >= 100
-                or (bool(waypoint_addr_ints) and bool(e_dist))
-            )
+        grad_active = bool(e_dist) or bool(d_map)
         edge_max = (max(m_dist, 1) + 1) * 1000
         return fn_l, d_map, m_dist, e_dist, grad_active, edge_max
 
-    reached_waypoints: set[int] = set()
-    active_cfg_goals = set(target_addr_ints) | set(waypoint_addr_ints)
     cfg_fn_list, cfg_dist_map, cfg_max_dist, cfg_edge_dist, cfg_gradient_active, cfg_edge_max = (
-        _compute_cfg_state(active_cfg_goals)
+        _compute_cfg_state(target_addr_ints)
     )
     cfg_inf = 10**9
 
@@ -1290,7 +1287,7 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                 bs = bs + bytes([fill_byte]) * (sym_buf_len - len(bs))
             initial_buffer_bytes = bs[:sym_buf_len]
 
-    ref_addr_ints = target_addr_ints | avoid_addr_ints | waypoint_addr_ints
+    ref_addr_ints = target_addr_ints | avoid_addr_ints
 
     max_iterations = _clamp_int(
         arguments.get("max_iterations"), _DEFAULT_MAX_ITERATIONS, 1, _MAX_ITERATIONS_CAP
@@ -1306,7 +1303,7 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
     )
     constraint_limit = _clamp_int(
         arguments.get("constraint_limit"),
-        _MAX_CONSTRAINT_LIMIT if cfg_gradient_active else _DEFAULT_CONSTRAINT_LIMIT,
+        _MAX_CONSTRAINT_LIMIT if (cfg_max_dist >= 3 or len(cfg_edge_dist) >= 100 or path_sensitive) else _DEFAULT_CONSTRAINT_LIMIT,
         1,
         _MAX_CONSTRAINT_LIMIT,
     )
@@ -1330,14 +1327,72 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
     )
     heapq.heappush(frontier, (0, seq, _FrontierItem(data=initial_item_data, depth=0)))
     seen_inputs: set[bytes] = {initial_item_data} if initial_item_data else set()
-    # Maps (prefix_sig, ckey) -> cached SAT assignments (or None for UNSAT) so solutions
-    # can be reused on other branches without extra SMT solves or false frontier_exhausted.
-    solved_cache: dict[tuple[tuple[tuple[str, bool], ...], tuple[str, bool, str]], Any] = {}
+    # Maps solve_key -> cached SAT assignments (or None for UNSAT) so solutions
+    # can be reused without extra SMT solves or false frontier_exhausted.
+    solved_cache: dict[Any, Any] = {}
     seen_edges: set[tuple[str, bool]] = set()
+    seen_ctx_edges: set[tuple[str, bool, str]] = set()
+    seen_branch_units: set[Any] = set()
     seen_ckeys: set[tuple[str, bool, str]] = set()
-    pc_flip_counts: dict[str, int] = {}
+    unit_flip_counts: dict[Any, int] = {}
+    run_unit_flip_deltas: dict[Any, int] = {}
     pc_sat_counts: dict[str, int] = {}
     pc_unsat_counts: dict[str, int] = {}
+    coverage_corpus: list[dict[str, Any]] = []
+
+    persisted_seen_units: set[Any] = set()
+    persisted_flip_counts: dict[Any, int] = {}
+    if branch_history is not None:
+        if path_sensitive:
+            persisted_seen_units = set(branch_history.seen_path_hashes)
+            persisted_flip_counts = dict(branch_history.path_flip_counts)
+        else:
+            persisted_seen_units = set(branch_history.seen_ctx_edges)
+            persisted_flip_counts = dict(branch_history.ctx_flip_counts)
+        if not directed_mode:
+            # Coverage mode resumes cumulative coverage directly from disk so repeated
+            # coverage calls prioritize genuinely unexplored branches & contexts.
+            seen_edges.update(branch_history.seen_edges)
+            seen_ctx_edges.update(branch_history.seen_ctx_edges)
+            seen_branch_units.update(persisted_seen_units)
+            unit_flip_counts.update(persisted_flip_counts)
+            if not explicit_stdin and not buffer_mode and branch_history.corpus_hex:
+                for prev_hex in branch_history.corpus_hex[-8:]:
+                    try:
+                        prev_bytes = bytes.fromhex(prev_hex)
+                    except ValueError:
+                        continue
+                    if prev_bytes and prev_bytes not in seen_inputs:
+                        seen_inputs.add(prev_bytes)
+                        seq += 1
+                        heapq.heappush(
+                            explore_frontier,
+                            (0, 0, seq, _FrontierItem(data=prev_bytes, depth=0)),
+                        )
+
+    def _persist_branch_history() -> None:
+        if branch_history is None:
+            return
+        corpus_hex_new = [
+            entry["input_hex"]
+            for entry in coverage_corpus
+            if isinstance(entry.get("input_hex"), str)
+        ]
+        if path_sensitive:
+            branch_history.merge_and_save(
+                edges=seen_edges,
+                ctx_edges=seen_ctx_edges,
+                path_hashes=seen_branch_units,
+                path_flips=run_unit_flip_deltas,
+                new_corpus_hex=corpus_hex_new,
+            )
+        else:
+            branch_history.merge_and_save(
+                edges=seen_edges,
+                ctx_edges=seen_ctx_edges,
+                ctx_flips=run_unit_flip_deltas,
+                new_corpus_hex=corpus_hex_new,
+            )
 
     iterations = 0
     stagnant_iters = 0
@@ -1362,7 +1417,6 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
     best_depth = 0
     best_unique_edges = 0
     best_cfg_dist = cfg_inf
-    best_milestones = 0
     best_item_depth = -1
     dynamic_icalls_added = 0
     best_input = initial_item_data if initial_item_data else seed_bytes
@@ -1395,12 +1449,8 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
         if not frontier:
             use_explore = True
         elif explore_frontier and not last_merged_progress:
-            if strategy == "bfs":
+            if not directed_mode:
                 use_explore = stagnant_iters >= 1 or (iterations >= 2 and iterations % 2 == 0)
-            elif strategy == "dfs":
-                use_explore = stagnant_iters >= 4
-            elif strategy == "directed":
-                use_explore = stagnant_iters >= 4
             else:
                 use_explore = (
                     stagnant_iters >= (4 if cfg_gradient_active and best_cfg_dist < cfg_inf else 2)
@@ -1473,31 +1523,14 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
         matched_int: int | None = None
         last_stop_error = None
         last_state = {}
-        run_hit_waypoints: set[int] = set()
-
-        # Arm targets, avoids, and runtime waypoint milestones. When a waypoint is hit,
-        # record the milestone, disarm that waypoint for this replay, and immediately
-        # continue running the same guest state toward subsequent waypoints or targets.
-        active_run_bps: list[str] = list(all_breakpoints)
-        bp_int_set = set(seen_bp_ints)
-        for wp_addr in waypoint_addrs:
-            wp_int, _ = _normalize_address(wp_addr)
-            if wp_int not in bp_int_set:
-                active_run_bps.append(wp_addr)
-                bp_int_set.add(wp_int)
 
         try:
-            max_wp_hops = len(waypoint_addr_ints) + 1
-            for _wp_hop in range(max_wp_hops):
-                hop_remaining = max(0.5, time_budget_s - (time.monotonic() - t0))
-                hop_timeout = min(step_timeout, hop_remaining)
-                brk_resp = session.break_at_addresses(active_run_bps, timeout=hop_timeout)
+            if all_breakpoints:
+                brk_resp = session.break_at_addresses(all_breakpoints, timeout=run_timeout)
                 brk_res = _unwrap_result(brk_resp)
                 last_state = _unwrap_state(brk_resp)
                 matched = bool(brk_res.get("matched", False))
                 raw_matched = brk_res.get("matched_address")
-                matched_int = None
-                matched_address = None
                 if raw_matched is not None:
                     matched_int, matched_address = _normalize_address(raw_matched)
                 if matched and matched_int is not None and matched_int in target_addr_ints:
@@ -1505,9 +1538,12 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                         dynamic_icalls_added += persistent_cfg.merge_indirect_edges(
                             _safe_get_indirect_edges(session)
                         )
+                    _persist_branch_history()
                     _cache_best_input(session, target, item.data)
                     success_payload: dict[str, Any] = {
                         "ok": True,
+                        "mode": mode,
+                        "branch_policy": branch_policy,
                         "reached": True,
                         "matched_address": matched_address,
                         "input_hex": item.data.hex(),
@@ -1515,7 +1551,8 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                         "input_length": len(item.data),
                         "state": last_state or _safe_get_state(session),
                         "stats": {
-                            "strategy": strategy,
+                            "mode": mode,
+                            "branch_policy": branch_policy,
                             "iterations": iterations,
                             "solves": solves,
                             "sat_solves": sat_solves,
@@ -1526,6 +1563,11 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                             "continuations_queued": continuations_queued,
                             "unique_inputs": len(seen_inputs),
                             "unique_edges": len(seen_edges),
+                            "unique_contexts": len(seen_ctx_edges),
+                            "unique_branch_units": len(seen_branch_units),
+                            "persisted_edges": len(branch_history.seen_edges) if branch_history else len(seen_edges),
+                            "persisted_contexts": len(branch_history.seen_ctx_edges) if branch_history else len(seen_ctx_edges),
+                            "persisted_paths": len(branch_history.seen_path_hashes) if branch_history else (len(seen_branch_units) if path_sensitive else 0),
                             "saturated_runs": saturated_runs,
                             "filtered_library_constraints": filtered_library_constraints,
                             "filtered_tautology_constraints": filtered_tautology_constraints,
@@ -1535,7 +1577,6 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                             "explore_pops": explore_pops,
                             "best_cfg_dist": best_cfg_dist if best_cfg_dist < cfg_inf else None,
                             "max_constraint_depth": max_constraint_depth,
-                            "reached_waypoints": [hex(w) for w in sorted(reached_waypoints)],
                             "dynamic_icalls_added": dynamic_icalls_added,
                             "elapsed_s": round(time.monotonic() - t0, 3),
                         },
@@ -1545,25 +1586,23 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                         success_payload["buffer_address"] = last_buffer_address
                         success_payload["solved_buffer_hex"] = item.data.hex()
                     return success_payload
-                if (
-                    matched
-                    and matched_int is not None
-                    and matched_int in waypoint_addr_ints
-                    and matched_int not in run_hit_waypoints
-                ):
-                    run_hit_waypoints.add(matched_int)
-                    active_run_bps = [
-                        bp for bp in active_run_bps if _normalize_address(bp)[0] != matched_int
-                    ]
-                    if not active_run_bps:
-                        last_stop_reason = "waypoint_reached"
-                        break
-                    continue
                 if matched and matched_int is not None and matched_int in avoid_addr_ints:
                     last_stop_reason = "avoid_address"
                 else:
                     last_stop_reason = "not_matched"
-                break
+            elif callable(getattr(session, "advance", None)):
+                adv_resp = session.advance("continue", timeout=run_timeout)
+                adv_res = _unwrap_result(adv_resp)
+                last_state = _unwrap_state(adv_resp)
+                if adv_res.get("timed_out"):
+                    last_stop_reason = "Timeout"
+                    timeouts += 1
+                else:
+                    last_stop_reason = str(adv_res.get("stop_reason") or "exited")
+            else:
+                brk_resp = session.break_at_addresses(["0x0"], timeout=run_timeout)
+                last_state = _unwrap_state(brk_resp)
+                last_stop_reason = "exited"
         except Exception as exc:
             last_stop_reason = type(exc).__name__
             last_stop_error = str(exc)
@@ -1571,34 +1610,18 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                 timeouts += 1
 
         # Enrich the persistent binary CFG with any newly observed SymFit icall/ijmp targets.
-        cfg_recomputed = False
         if persistent_cfg is not None:
             added_now = persistent_cfg.merge_indirect_edges(_safe_get_indirect_edges(session))
             if added_now > 0:
                 dynamic_icalls_added += added_now
-                cfg_recomputed = True
-
-        new_waypoint_unlocked = bool(run_hit_waypoints - reached_waypoints)
-        if new_waypoint_unlocked:
-            reached_waypoints.update(run_hit_waypoints)
-            remaining_wps = waypoint_addr_ints - reached_waypoints
-            active_cfg_goals = set(target_addr_ints) | remaining_wps
-            cfg_recomputed = True
-
-        if cfg_recomputed:
-            (
-                cfg_fn_list,
-                cfg_dist_map,
-                cfg_max_dist,
-                cfg_edge_dist,
-                cfg_gradient_active,
-                cfg_edge_max,
-            ) = _compute_cfg_state(active_cfg_goals)
-
-        run_milestones = len(run_hit_waypoints)
-        grew_milestones = run_milestones > best_milestones
-        if grew_milestones:
-            best_milestones = run_milestones
+                (
+                    cfg_fn_list,
+                    cfg_dist_map,
+                    cfg_max_dist,
+                    cfg_edge_dist,
+                    cfg_gradient_active,
+                    cfg_edge_max,
+                ) = _compute_cfg_state(target_addr_ints)
 
         if solves >= max_solves:
             continue
@@ -1700,6 +1723,7 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
             continue
 
         pc_norms: list[str] = []
+        ctx_norms: list[str] = []
         pc_cfg_dists: list[int] = []
         flip_cfg_dists: list[int] = []
         taken_cfg_dists: list[int] = []
@@ -1713,7 +1737,9 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
             except ValueError:
                 pc_norm = str(raw_pc)
             taken = bool(constraint.get("taken", False))
+            ctx_norm = _normalize_context(constraint.get("context"))
             pc_norms.append(pc_norm)
+            ctx_norms.append(ctx_norm)
             if cfg_gradient_active:
                 d_val = _cfg_pc_distance(pc_int_val, cfg_fn_list, cfg_dist_map)
                 pc_cfg_dists.append(d_val if d_val is not None else cfg_inf)
@@ -1730,14 +1756,58 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
             takens.append(taken)
             ckeys.append(_constraint_key(constraint, trace_pos=depth_here - pos_idx))
 
+        # Build full symbolic branch trace prefixes (oldest -> newest) when path-sensitive.
+        full_prefixes: list[tuple[tuple[str, bool], ...]] = [()] * depth_here
+        if path_sensitive and depth_here > 0:
+            running_prefix: tuple[tuple[str, bool], ...] = ()
+            for pos_idx in range(depth_here - 1, -1, -1):
+                full_prefixes[pos_idx] = running_prefix
+                running_prefix = running_prefix + ((pc_norms[pos_idx], takens[pos_idx]),)
+
+        ctx_edges = [(pc_norms[i], takens[i], ctx_norms[i]) for i in range(depth_here)]
+        if path_sensitive:
+            branch_units: list[Any] = [
+                hash_path_branch(full_prefixes[i], pc_norms[i], takens[i])
+                for i in range(depth_here)
+            ]
+            opp_branch_units: list[Any] = [
+                hash_path_branch(full_prefixes[i], pc_norms[i], not takens[i])
+                for i in range(depth_here)
+            ]
+        else:
+            branch_units = list(ctx_edges)
+            opp_branch_units = [
+                (pc_norms[i], not takens[i], ctx_norms[i]) for i in range(depth_here)
+            ]
+
         run_edges = set(zip(pc_norms, takens))
+        run_ctx_edges = set(ctx_edges)
+        run_branch_units = set(branch_units)
         run_ckeys = set(ckeys)
         unique_edges_here = len(run_edges)
+        unique_units_here = len(run_branch_units)
         new_edges = sum(1 for edge in run_edges if edge not in seen_edges)
+        new_ctx_edges = sum(1 for ce in run_ctx_edges if ce not in seen_ctx_edges)
+        unit_unseen = [u not in seen_branch_units for u in branch_units]
+        new_units = sum(1 for u in run_branch_units if u not in seen_branch_units)
         ckey_unseen = [ck not in seen_ckeys for ck in ckeys]
         new_ckeys = sum(1 for ck in run_ckeys if ck not in seen_ckeys)
         seen_edges.update(run_edges)
+        seen_ctx_edges.update(run_ctx_edges)
+        seen_branch_units.update(run_branch_units)
         seen_ckeys.update(run_ckeys)
+
+        if not directed_mode and (new_edges > 0 or new_ctx_edges > 0 or new_units > 0 or iterations == 1):
+            if len(coverage_corpus) < _MAX_COVERAGE_CORPUS:
+                coverage_corpus.append(
+                    {
+                        "input_hex": item.data.hex(),
+                        "input_length": len(item.data),
+                        "new_edges": new_edges,
+                        "new_contexts": new_ctx_edges,
+                        "new_branch_units": new_units,
+                    }
+                )
 
         trace_min_cfg_dist = min(pc_cfg_dists) if pc_cfg_dists else cfg_inf
         improved_cfg_dist = cfg_gradient_active and trace_min_cfg_dist < best_cfg_dist
@@ -1752,45 +1822,42 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
         cfg_active_here = distinct_cfg_dists >= 2 or has_edge_gradient
         grew_state_depth = (
             grew_depth
-            and new_ckeys > 0
             and not is_saturated
-            and strategy != "bfs"
-            and (strategy == "dfs" or not cfg_gradient_active)
-            and bool(ckey_unseen)
-            and ckey_unseen[0]
+            and (
+                (path_sensitive and new_units > 0 and bool(unit_unseen) and unit_unseen[0])
+                or (
+                    not path_sensitive
+                    and directed_mode
+                    and new_ckeys > 0
+                    and bool(ckey_unseen)
+                    and ckey_unseen[0]
+                    and not (cfg_max_dist >= 3 or len(cfg_edge_dist) >= 100)
+                )
+            )
         )
         last_grew_best = (
             improved_cfg_dist
-            or grew_milestones
-            or new_waypoint_unlocked
             or grew_unique_edges
-            or (grew_depth and new_edges > 0)
+            or (grew_depth and (new_edges > 0 or new_units > 0))
             or grew_state_depth
-            or (is_saturated and new_edges > 0)
+            or (is_saturated and (new_edges > 0 or new_units > 0))
         )
-        if improved_cfg_dist or grew_milestones or new_waypoint_unlocked or new_edges > 0 or grew_unique_edges:
+        if improved_cfg_dist or new_edges > 0 or new_ctx_edges > 0 or grew_unique_edges:
             stagnant_iters = 0
         elif grew_state_depth:
             # Allow forward state-machine progress without completely starving explore_frontier.
-            stagnant_iters = 0 if (strategy == "dfs" or iterations % 6 != 0) else stagnant_iters + 1
+            stagnant_iters = 0 if (path_sensitive or iterations % 6 != 0) else stagnant_iters + 1
         else:
             stagnant_iters += 1
         is_better_best = False
-        if grew_milestones or new_waypoint_unlocked:
+        if improved_cfg_dist:
             is_better_best = True
-        elif improved_cfg_dist:
+        elif unique_edges_here > best_unique_edges:
             is_better_best = True
-        elif run_milestones >= best_milestones and unique_edges_here > best_unique_edges:
+        elif unique_edges_here == best_unique_edges and depth_here > best_depth:
             is_better_best = True
-        elif run_milestones >= best_milestones and unique_edges_here == best_unique_edges and depth_here > best_depth:
-            is_better_best = True
-        elif (
-            run_milestones >= best_milestones
-            and unique_edges_here == best_unique_edges
-            and depth_here == best_depth
-            and depth_here > 0
-        ):
-            if new_edges > 0 or new_ckeys > 0 or item.depth > best_item_depth:
+        elif unique_edges_here == best_unique_edges and depth_here == best_depth and depth_here > 0:
+            if new_edges > 0 or new_units > 0 or new_ckeys > 0 or item.depth > best_item_depth:
                 is_better_best = True
         if is_better_best:
             best_unique_edges = max(best_unique_edges, unique_edges_here)
@@ -1802,74 +1869,84 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
         elif depth_here > max_constraint_depth:
             max_constraint_depth = depth_here
 
-        milestone_bonus = run_milestones * 12000 + (4000 if new_waypoint_unlocked else 0)
         novelty_bonus = (
-            milestone_bonus
-            + (2500 if (new_edges > 0 and strategy == "bfs") else (2000 if new_edges > 0 else 0))
-            + min(new_edges, 20) * 100
-            + (1200 if grew_state_depth else (200 if new_ckeys > 0 else 0))
+            (2500 if (new_units > 0 and not directed_mode) else (2000 if (new_edges > 0 or new_ctx_edges > 0) else 0))
+            + min(max(new_edges, new_ctx_edges), 20) * 100
+            + (1200 if grew_state_depth else (200 if (new_units > 0 or new_ckeys > 0) else 0))
         )
-        # When a shorter branch uncovers brand-new CFG edges (or a multi-pass state
-        # machine reaches a new record constraint depth on fresh symbolic state),
-        # let its immediate forward child compete with prior plateaus.
-        if (new_edges > 0 or grew_state_depth) and unique_edges_here < best_unique_edges:
+        # When a shorter branch uncovers brand-new edges/contexts (or a deeper path-sensitive
+        # trace reaches a new record depth), let its immediate child compete with prior plateaus.
+        if (new_edges > 0 or new_ctx_edges > 0 or grew_state_depth) and unique_edges_here < best_unique_edges:
             novelty_bonus += (best_unique_edges - unique_edges_here) * 1000
-        if new_edges == 0 and new_ckeys == 0 and not new_waypoint_unlocked:
+        if new_edges == 0 and new_units == 0 and new_ckeys == 0:
             stagnation_penalty = 1200
-        elif new_edges == 0 and not grew_state_depth and not new_waypoint_unlocked:
+        elif new_edges == 0 and new_ctx_edges == 0 and not grew_state_depth:
             stagnation_penalty = 600
         else:
             stagnation_penalty = 0
         trace_progress_score = unique_edges_here * 1000 + min(depth_here, 64) * 10
 
-        # On strictly forward-advancing runs, flip only the newest unlocked branch and
+        # On strictly forward-advancing directed runs, flip only the newest unlocked branch and
         # defer older branches to a low-priority continuation to avoid wasting solves.
-        # In BFS mode, keep full max_flips_per_run to fan out across sibling branches.
+        # In coverage mode, keep full max_flips_per_run to fan out across sibling branches.
         if (
-            strategy != "bfs"
+            directed_mode
             and item.start_idx == 0
-            and not cfg_active_here
+            and (not cfg_active_here or grew_state_depth)
             and (
-                grew_milestones
-                or new_waypoint_unlocked
-                or grew_unique_edges
-                or (grew_depth and new_edges > 0)
+                grew_unique_edges
+                or (grew_depth and (new_edges > 0 or new_ctx_edges > 0))
                 or grew_state_depth
-                or (is_saturated and new_edges > 0)
+                or (is_saturated and (new_edges > 0 or new_ctx_edges > 0))
             )
         ):
             run_flip_budget = 1
         else:
             run_flip_budget = max_flips_per_run
 
-        # Two-pass candidate ordering within the scan window:
-        # Pass 1 picks the newest unlocked constraint per distinct (pc, taken), preferring
-        # unseen opposite directions, closest CFG edge distance to target (when available),
-        # and less-explored PCs (breaking ties by recency), so a tight loop does not consume
-        # the entire flip budget before earlier branches are tried.
-        # Pass 2 fills any remaining budget in recency order (preserving disjoint-merge on
-        # single-PC non-short-circuit loops).
-        if run_flip_budget == 1 and not cfg_active_here:
+        # Candidate ordering within the scan window:
+        # - context_sensitive: Pass 1 picks one unlocked constraint per distinct (pc, taken, context),
+        #   preferring unseen opposite (pc, not taken, context), closest CFG edge distance (directed),
+        #   and least-flipped context edges; Pass 2 fills any remaining budget in recency order.
+        # - path_sensitive: every unlocked constraint along a distinct symbolic prefix enters Pass 1,
+        #   preferring unseen opposite path branches and closest CFG edge distance (directed).
+        if run_flip_budget == 1 and (not cfg_active_here or grew_state_depth):
             ordered_indices = list(range(item.start_idx, depth_here))
+        elif path_sensitive:
+            pass1 = [
+                idx for idx in range(item.start_idx, depth_here)
+                if ckeys[idx] not in item.locked_keys
+            ]
+            pass1.sort(
+                key=lambda i: (
+                    1 if (pc_unsat_counts.get(pc_norms[i], 0) > 0 and pc_sat_counts.get(pc_norms[i], 0) == 0) else 0,
+                    1 if opp_branch_units[i] in seen_branch_units else 0,
+                    flip_cfg_dists[i] if (directed_mode and cfg_active_here) else 0,
+                    1 if opp_branch_units[i] in persisted_seen_units else 0,
+                    i,
+                )
+            )
+            ordered_indices = pass1
         else:
-            pass1: list[int] = []
+            pass1 = []
             pass2: list[int] = []
-            edge_best_idx: dict[tuple[str, bool], int] = {}
+            ctx_best_idx: dict[tuple[str, bool, str], int] = {}
             for idx in range(item.start_idx, depth_here):
                 if ckeys[idx] in item.locked_keys:
                     continue
-                edge = (pc_norms[idx], takens[idx])
+                ce = ctx_edges[idx]
                 prefer_earliest = (
-                    cfg_active_here
+                    directed_mode
+                    and cfg_active_here
                     and flip_cfg_dists[idx] < taken_cfg_dists[idx]
-                    and (pc_norms[idx], not takens[idx]) not in seen_edges
+                    and opp_branch_units[idx] not in seen_branch_units
                 )
-                if edge not in edge_best_idx:
-                    edge_best_idx[edge] = idx
+                if ce not in ctx_best_idx:
+                    ctx_best_idx[ce] = idx
                 elif prefer_earliest:
                     # Larger idx is earlier in execution order (exits self-loops on iter 1).
-                    edge_best_idx[edge] = idx
-            chosen_pass1 = set(edge_best_idx.values())
+                    ctx_best_idx[ce] = idx
+            chosen_pass1 = set(ctx_best_idx.values())
             for idx in range(item.start_idx, depth_here):
                 if idx in chosen_pass1:
                     pass1.append(idx)
@@ -1878,17 +1955,19 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
             pass1.sort(
                 key=lambda i: (
                     1 if (pc_unsat_counts.get(pc_norms[i], 0) > 0 and pc_sat_counts.get(pc_norms[i], 0) == 0) else 0,
-                    1 if (pc_norms[i], not takens[i]) in seen_edges else 0,
-                    flip_cfg_dists[i] if cfg_active_here else 0,
-                    pc_flip_counts.get(pc_norms[i], 0),
+                    1 if opp_branch_units[i] in seen_branch_units else 0,
+                    flip_cfg_dists[i] if (directed_mode and cfg_active_here) else 0,
+                    1 if opp_branch_units[i] in persisted_seen_units else 0,
+                    unit_flip_counts.get(opp_branch_units[i], 0) + persisted_flip_counts.get(opp_branch_units[i], 0),
                     i,
                 )
             )
             if (
-                item.start_idx == 0
+                directed_mode
+                and item.start_idx == 0
                 and cfg_active_here
                 and pass1
-                and (pc_norms[pass1[0]], not takens[pass1[0]]) not in seen_edges
+                and opp_branch_units[pass1[0]] not in seen_branch_units
                 and flip_cfg_dists[pass1[0]] < cfg_inf
                 and flip_cfg_dists[pass1[0]] < best_cfg_dist * 1000
             ):
@@ -1918,6 +1997,7 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
 
             pc_norm = pc_norms[idx]
             ckey = ckeys[idx]
+            opp_unit = opp_branch_units[idx]
             if ckey in item.locked_keys:
                 continue
             if (
@@ -1927,13 +2007,16 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                 unsat_pc_skips += 1
                 continue
 
-            # Bound prefix_sig to a local window of preceding branches so sliding-window
-            # truncation at constraint_limit does not invalidate solved_keys.
-            prefix_end = min(depth_here, idx + 1 + _PREFIX_SIG_WINDOW)
-            prefix_sig = tuple(
-                (pc_norms[j], takens[j]) for j in range(prefix_end - 1, idx, -1)
-            )
-            solve_key = (prefix_sig, ckey)
+            if path_sensitive:
+                solve_key: Any = (full_prefixes[idx], ckey)
+            else:
+                # Bound prefix_sig to a local window + calling context so sliding-window
+                # truncation at constraint_limit does not invalidate cached solves.
+                prefix_end = min(depth_here, idx + 1 + _PREFIX_SIG_WINDOW)
+                prefix_sig = tuple(
+                    (pc_norms[j], takens[j]) for j in range(prefix_end - 1, idx, -1)
+                )
+                solve_key = (prefix_sig, ctx_norms[idx], ckey)
 
             expr_is_dynamic = "..." in ckey[2] or "load" in ckey[2]
             if not expr_is_dynamic and solve_key in solved_cache:
@@ -1980,15 +2063,20 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
 
             seen_inputs.add(candidate)
             flips_this_run += 1
-            pc_flip_counts[pc_norm] = pc_flip_counts.get(pc_norm, 0) + 1
+            unit_flip_counts[opp_unit] = unit_flip_counts.get(opp_unit, 0) + 1
+            run_unit_flip_deltas[opp_unit] = run_unit_flip_deltas.get(opp_unit, 0) + 1
             seq += 1
             flipped_lock = (ckey[0], not ckey[1], ckey[2])
             child_locked = item.locked_keys | {flipped_lock}
-            opp_unseen = (pc_norm, not takens[idx]) not in seen_edges
-            state_advance = grew_state_depth and idx == 0 and ckey_unseen[idx]
+            opp_unseen = opp_unit not in seen_branch_units
+            state_advance = grew_state_depth and idx == 0 and (
+                unit_unseen[idx] if path_sensitive else ckey_unseen[idx]
+            )
             run_flips.append((_changed_offsets(item.data, candidate), flipped_lock, opp_unseen))
             diversity_penalty = (
-                0 if state_advance else min(pc_flip_counts[pc_norm] - 1, 20) * 120
+                0
+                if (state_advance or path_sensitive)
+                else min(unit_flip_counts[opp_unit] - 1, 20) * 120
             )
             opposite_unseen_bonus = 1500 if opp_unseen else (1500 if state_advance else 0)
             # When an explore continuation opens a shallower branch, lift its
@@ -1998,17 +2086,22 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                 if use_explore
                 else 0
             )
-            cfg_improve_bonus = 8000 if strategy == "directed" else 4000
-            cfg_bonus = (
-                max(0, cfg_edge_max - flip_cfg_dists[idx]) * (12 if strategy == "directed" else 8)
-                + (cfg_improve_bonus if flip_cfg_dists[idx] < taken_cfg_dists[idx] else 0)
-                if (opp_unseen and cfg_active_here and flip_cfg_dists[idx] < cfg_inf)
-                else 0
-            )
-            if strategy == "bfs":
-                depth_term = -(item.depth + 1) * 250
-            elif strategy == "dfs":
-                depth_term = (item.depth + 1) * 120
+            if directed_mode and cfg_active_here and flip_cfg_dists[idx] < cfg_inf:
+                if opp_unseen:
+                    cfg_bonus = (
+                        max(0, cfg_edge_max - flip_cfg_dists[idx]) * 10
+                        + (6000 if flip_cfg_dists[idx] < taken_cfg_dists[idx] else 0)
+                    )
+                elif flip_cfg_dists[idx] < taken_cfg_dists[idx]:
+                    cfg_bonus = max(0, cfg_edge_max - flip_cfg_dists[idx]) * 4
+                else:
+                    cfg_bonus = 0
+            else:
+                cfg_bonus = 0
+            if not directed_mode:
+                depth_term = -(item.depth + 1) * 100
+            elif path_sensitive:
+                depth_term = (item.depth + 1) * 60
             else:
                 depth_term = (item.depth + 1) * 20
             priority = -(
@@ -2031,7 +2124,6 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                         data=candidate,
                         depth=item.depth + 1,
                         locked_keys=child_locked,
-                        milestones=run_milestones,
                     ),
                 ),
             )
@@ -2110,7 +2202,9 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
                     continue
                 seen_inputs.add(candidate)
                 flips_this_run += 1
-                pc_flip_counts[l_pc] = pc_flip_counts.get(l_pc, 0) + 1
+                l_ctx = _normalize_context(l_constraint.get("context"))
+                l_opp_unit = (l_pc, not l_ckey[1], l_ctx)
+                unit_flip_counts[l_opp_unit] = unit_flip_counts.get(l_opp_unit, 0) + 1
                 seq += 1
                 flipped_lock = (l_ckey[0], not l_ckey[1], l_ckey[2])
                 heapq.heappush(
@@ -2211,10 +2305,12 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
         if stop_reason == "time_budget":
             break
 
+    _persist_branch_history()
     _cache_best_input(session, target, best_input)
-    fail_payload: dict[str, Any] = {
+    result_payload: dict[str, Any] = {
         "ok": True,
-        "reached": False,
+        "mode": mode,
+        "branch_policy": branch_policy,
         "stop_reason": stop_reason,
         "last_run_stop_reason": last_stop_reason,
         "last_run_stop_error": last_stop_error,
@@ -2226,7 +2322,8 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
         "best_constraints": best_constraints,
         "state": last_state or _safe_get_state(session),
         "stats": {
-            "strategy": strategy,
+            "mode": mode,
+            "branch_policy": branch_policy,
             "iterations": iterations,
             "solves": solves,
             "sat_solves": sat_solves,
@@ -2237,6 +2334,11 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
             "continuations_queued": continuations_queued,
             "unique_inputs": len(seen_inputs),
             "unique_edges": len(seen_edges),
+            "unique_contexts": len(seen_ctx_edges),
+            "unique_branch_units": len(seen_branch_units),
+            "persisted_edges": len(branch_history.seen_edges) if branch_history else len(seen_edges),
+            "persisted_contexts": len(branch_history.seen_ctx_edges) if branch_history else len(seen_ctx_edges),
+            "persisted_paths": len(branch_history.seen_path_hashes) if branch_history else (len(seen_branch_units) if path_sensitive else 0),
             "saturated_runs": saturated_runs,
             "filtered_library_constraints": filtered_library_constraints,
             "filtered_tautology_constraints": filtered_tautology_constraints,
@@ -2247,21 +2349,24 @@ def _run_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, A
             "explore_pops": explore_pops,
             "best_cfg_dist": best_cfg_dist if best_cfg_dist < cfg_inf else None,
             "max_constraint_depth": max_constraint_depth,
-            "reached_waypoints": [hex(w) for w in sorted(reached_waypoints)],
             "dynamic_icalls_added": dynamic_icalls_added,
             "elapsed_s": round(time.monotonic() - t0, 3),
         },
     }
+    if directed_mode:
+        result_payload["reached"] = False
+    else:
+        result_payload["corpus"] = coverage_corpus
     if buffer_mode:
-        fail_payload["symbolize_mode"] = "memory_buffer"
-        fail_payload["buffer_address"] = last_buffer_address
-        fail_payload["best_buffer_hex"] = best_input.hex()
+        result_payload["symbolize_mode"] = "memory_buffer"
+        result_payload["buffer_address"] = last_buffer_address
+        result_payload["best_buffer_hex"] = best_input.hex()
     hint = _compute_workflow_hint(
-        "concolic_search", fail_payload, constraint_limit=constraint_limit
+        "concolic_search", result_payload, constraint_limit=constraint_limit
     )
     if hint:
-        fail_payload["hint"] = hint
-    return fail_payload
+        result_payload["hint"] = hint
+    return result_payload
 
 
 concolic_search = _run_concolic_search

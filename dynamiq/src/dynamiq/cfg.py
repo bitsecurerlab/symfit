@@ -16,6 +16,9 @@ from pathlib import Path
 from typing import Any
 
 _CFG_SCHEMA_VERSION = 1
+_BRANCH_HISTORY_SCHEMA_VERSION = 1
+_MAX_PERSISTED_BRANCHES = 65536
+_MAX_PERSISTED_CORPUS = 32
 _FN_HOP_SCALE = 1000
 _MEM_CFG_CACHE: dict[tuple[str, int, int], "PersistentBinaryCFG"] = {}
 _DIST_CACHE: dict[tuple[str, int, tuple[int, ...]], tuple[list[int], dict[int, int], int, dict[tuple[int, bool], int]]] = {}
@@ -790,3 +793,241 @@ class PersistentBinaryCFG:
             _DIST_CACHE.pop(next(iter(_DIST_CACHE)))
         _DIST_CACHE[cache_key] = result
         return result
+
+
+def hash_path_branch(
+    prefix: tuple[tuple[str, bool], ...],
+    pc: str,
+    taken: bool,
+) -> str:
+    """Return a deterministic 128-bit digest for a full symbolic branch trace."""
+    h = hashlib.blake2b(digest_size=16)
+    for p_pc, p_taken in prefix:
+        h.update(p_pc.encode("ascii", errors="ignore"))
+        h.update(b":1;" if p_taken else b":0;")
+    h.update(b"|")
+    h.update(pc.encode("ascii", errors="ignore"))
+    h.update(b":1" if taken else b":0")
+    return h.hexdigest()
+
+
+def _encode_ctx_key(ctx_tuple: tuple[str, bool, str]) -> str:
+    pc, taken, ctx = ctx_tuple
+    return f"{pc}|{'1' if taken else '0'}|{ctx}"
+
+
+def _decode_ctx_key(raw: str) -> tuple[str, bool, str] | None:
+    parts = raw.split("|")
+    if len(parts) != 3:
+        return None
+    return (parts[0], parts[1] == "1", parts[2])
+
+
+class PersistentBranchHistory:
+    """Per-binary persistent branch coverage & flip history stored alongside the CFG."""
+
+    def __init__(
+        self,
+        *,
+        binary_path: str,
+        binary_sha256: str,
+        cache_path: Path,
+        seen_edges: set[tuple[str, bool]] | None = None,
+        seen_ctx_edges: set[tuple[str, bool, str]] | None = None,
+        seen_path_hashes: set[str] | None = None,
+        ctx_flip_counts: dict[tuple[str, bool, str], int] | None = None,
+        path_flip_counts: dict[str, int] | None = None,
+        corpus_hex: list[str] | None = None,
+    ) -> None:
+        self.binary_path = binary_path
+        self.binary_sha256 = binary_sha256
+        self.cache_path = cache_path
+        self.seen_edges: set[tuple[str, bool]] = seen_edges or set()
+        self.seen_ctx_edges: set[tuple[str, bool, str]] = seen_ctx_edges or set()
+        self.seen_path_hashes: set[str] = seen_path_hashes or set()
+        self.ctx_flip_counts: dict[tuple[str, bool, str], int] = ctx_flip_counts or {}
+        self.path_flip_counts: dict[str, int] = path_flip_counts or {}
+        self.corpus_hex: list[str] = corpus_hex or []
+
+    @classmethod
+    def load_or_create(
+        cls,
+        binary_path: str,
+        *,
+        cwd: str | None = None,
+        cfg: PersistentBinaryCFG | None = None,
+        cache_dir: Path | None = None,
+    ) -> "PersistentBranchHistory | None":
+        if cfg is not None:
+            real = cfg.binary_path
+            sha = cfg.binary_sha256
+            base_dir = cache_dir if cache_dir is not None else cfg.cache_path.parent
+        else:
+            resolved = binary_path
+            if not os.path.isabs(resolved) and cwd:
+                resolved = os.path.join(cwd, resolved)
+            if not os.path.isfile(resolved):
+                return None
+            real = os.path.realpath(resolved)
+            try:
+                sha = _sha256_file(real)
+            except OSError:
+                return None
+            base_dir = cache_dir if cache_dir is not None else _resolve_cache_dir()
+
+        cache_path = base_dir / f"{sha}.branches.json"
+        if cache_path.is_file():
+            try:
+                raw = json.loads(cache_path.read_text(encoding="utf-8"))
+                if (
+                    isinstance(raw, dict)
+                    and raw.get("schema_version") == _BRANCH_HISTORY_SCHEMA_VERSION
+                    and raw.get("binary_sha256") == sha
+                ):
+                    seen_edges: set[tuple[str, bool]] = set()
+                    for item in raw.get("seen_edges") or ():
+                        if isinstance(item, list) and len(item) == 2:
+                            seen_edges.add((str(item[0]), bool(item[1])))
+                    seen_ctx_edges: set[tuple[str, bool, str]] = set()
+                    for item in raw.get("seen_ctx_edges") or ():
+                        if isinstance(item, list) and len(item) == 3:
+                            seen_ctx_edges.add((str(item[0]), bool(item[1]), str(item[2])))
+                    seen_path_hashes = {
+                        str(x) for x in (raw.get("seen_path_hashes") or ()) if isinstance(x, str)
+                    }
+                    ctx_flip_counts: dict[tuple[str, bool, str], int] = {}
+                    for k, v in (raw.get("ctx_flip_counts") or {}).items():
+                        dec = _decode_ctx_key(str(k))
+                        if dec is not None and isinstance(v, int) and v > 0:
+                            ctx_flip_counts[dec] = v
+                    path_flip_counts: dict[str, int] = {
+                        str(k): int(v)
+                        for k, v in (raw.get("path_flip_counts") or {}).items()
+                        if isinstance(v, int) and v > 0
+                    }
+                    corpus_hex = [
+                        str(x) for x in (raw.get("corpus_hex") or ()) if isinstance(x, str)
+                    ][:_MAX_PERSISTED_CORPUS]
+                    return cls(
+                        binary_path=real,
+                        binary_sha256=sha,
+                        cache_path=cache_path,
+                        seen_edges=seen_edges,
+                        seen_ctx_edges=seen_ctx_edges,
+                        seen_path_hashes=seen_path_hashes,
+                        ctx_flip_counts=ctx_flip_counts,
+                        path_flip_counts=path_flip_counts,
+                        corpus_hex=corpus_hex,
+                    )
+            except (OSError, json.JSONDecodeError, ValueError, TypeError):
+                pass
+
+        return cls(
+            binary_path=real,
+            binary_sha256=sha,
+            cache_path=cache_path,
+        )
+
+    def merge_and_save(
+        self,
+        *,
+        edges: set[tuple[str, bool]] | None = None,
+        ctx_edges: set[tuple[str, bool, str]] | None = None,
+        path_hashes: set[str] | None = None,
+        ctx_flips: dict[tuple[str, bool, str], int] | None = None,
+        path_flips: dict[str, int] | None = None,
+        new_corpus_hex: list[str] | None = None,
+    ) -> bool:
+        changed = False
+        if edges:
+            before = len(self.seen_edges)
+            if before < _MAX_PERSISTED_BRANCHES:
+                for e in edges:
+                    if e not in self.seen_edges:
+                        self.seen_edges.add(e)
+                        if len(self.seen_edges) >= _MAX_PERSISTED_BRANCHES:
+                            break
+            if len(self.seen_edges) > before:
+                changed = True
+        if ctx_edges:
+            before = len(self.seen_ctx_edges)
+            if before < _MAX_PERSISTED_BRANCHES:
+                for ce in ctx_edges:
+                    if ce not in self.seen_ctx_edges:
+                        self.seen_ctx_edges.add(ce)
+                        if len(self.seen_ctx_edges) >= _MAX_PERSISTED_BRANCHES:
+                            break
+            if len(self.seen_ctx_edges) > before:
+                changed = True
+        if path_hashes:
+            before = len(self.seen_path_hashes)
+            if before < _MAX_PERSISTED_BRANCHES:
+                for ph in path_hashes:
+                    if ph not in self.seen_path_hashes:
+                        self.seen_path_hashes.add(ph)
+                        if len(self.seen_path_hashes) >= _MAX_PERSISTED_BRANCHES:
+                            break
+            if len(self.seen_path_hashes) > before:
+                changed = True
+        if ctx_flips:
+            for k, delta in ctx_flips.items():
+                if delta <= 0:
+                    continue
+                if k in self.ctx_flip_counts or len(self.ctx_flip_counts) < _MAX_PERSISTED_BRANCHES:
+                    self.ctx_flip_counts[k] = self.ctx_flip_counts.get(k, 0) + int(delta)
+                    changed = True
+        if path_flips:
+            for k, delta in path_flips.items():
+                if delta <= 0:
+                    continue
+                if k in self.path_flip_counts or len(self.path_flip_counts) < _MAX_PERSISTED_BRANCHES:
+                    self.path_flip_counts[k] = self.path_flip_counts.get(k, 0) + int(delta)
+                    changed = True
+        if new_corpus_hex:
+            existing = set(self.corpus_hex)
+            for item_hex in new_corpus_hex:
+                if item_hex and item_hex not in existing:
+                    self.corpus_hex.append(item_hex)
+                    existing.add(item_hex)
+                    changed = True
+            if len(self.corpus_hex) > _MAX_PERSISTED_CORPUS:
+                self.corpus_hex = self.corpus_hex[-_MAX_PERSISTED_CORPUS:]
+
+        if not changed:
+            return False
+
+        payload = {
+            "schema_version": _BRANCH_HISTORY_SCHEMA_VERSION,
+            "binary_sha256": self.binary_sha256,
+            "binary_name": os.path.basename(self.binary_path),
+            "seen_edges": [[pc, taken] for pc, taken in sorted(self.seen_edges)],
+            "seen_ctx_edges": [
+                [pc, taken, ctx] for pc, taken, ctx in sorted(self.seen_ctx_edges)
+            ],
+            "seen_path_hashes": sorted(self.seen_path_hashes),
+            "ctx_flip_counts": {
+                _encode_ctx_key(k): v for k, v in sorted(self.ctx_flip_counts.items())
+            },
+            "path_flip_counts": dict(sorted(self.path_flip_counts.items())),
+            "corpus_hex": list(self.corpus_hex),
+        }
+        try:
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{self.binary_sha256[:12]}.br.",
+                suffix=".tmp",
+                dir=str(self.cache_path.parent),
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    json.dump(payload, stream, separators=(",", ":"))
+                os.replace(tmp_name, self.cache_path)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+        except OSError:
+            return False
+        return True
