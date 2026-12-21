@@ -250,7 +250,7 @@ class QemuSystemProcessRunner:
             config.command(),
             cwd=config.cwd,
             env=config.environment(),
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=None if config.inherit_stderr else subprocess.PIPE,
             text=False,
@@ -273,11 +273,22 @@ class QemuSystemProcessRunner:
         self._config = None
 
     def write_stdin(self, data: str | bytes) -> int:
-        del data
-        raise RuntimeError("stdin is not available for qemu-system launches")
+        if self._process is None or self._process.stdin is None or self._process.poll() is not None:
+            raise RuntimeError("qemu-system stdin pipe is not available")
+        payload = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        if not payload:
+            return 0
+        self._process.stdin.write(payload)
+        self._process.stdin.flush()
+        return len(payload)
 
     def close_stdin(self) -> dict[str, Any]:
-        return {"closed": True, "already_closed": True, "available": False}
+        if self._process is None or self._process.stdin is None:
+            return {"closed": True, "already_closed": True, "available": False}
+        if self._process.stdin.closed:
+            return {"closed": True, "already_closed": True, "available": True}
+        self._process.stdin.close()
+        return {"closed": True, "already_closed": False, "available": True}
 
     def read_stdout(self, cursor: int = 0, max_chars: int = 4096) -> dict[str, Any]:
         self._drain_available_output()

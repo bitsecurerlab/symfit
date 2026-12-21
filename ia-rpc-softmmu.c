@@ -25,6 +25,7 @@
 #include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
+#include "qemu/rcu.h"
 #include "qemu/thread.h"
 #include "migration/snapshot.h"
 #include "sysemu/cpus.h"
@@ -1090,6 +1091,66 @@ static bool ia_lookup_register_shadow(CPUX86State *env, const char *name,
             *out_width_bits = 64;
         }
         return true;
+    } else if (strcmp(name, "cr0") == 0) {
+        *out_value = env->cr[0];
+        *out_label = 0;
+        if (out_width_bits) { *out_width_bits = 64; }
+        return true;
+    } else if (strcmp(name, "cr2") == 0) {
+        *out_value = env->cr[2];
+        *out_label = 0;
+        if (out_width_bits) { *out_width_bits = 64; }
+        return true;
+    } else if (strcmp(name, "cr3") == 0) {
+        *out_value = env->cr[3];
+        *out_label = 0;
+        if (out_width_bits) { *out_width_bits = 64; }
+        return true;
+    } else if (strcmp(name, "cr4") == 0) {
+        *out_value = env->cr[4];
+        *out_label = 0;
+        if (out_width_bits) { *out_width_bits = 64; }
+        return true;
+    } else if (strcmp(name, "cs") == 0) {
+        *out_value = env->segs[R_CS].selector;
+        *out_label = 0;
+        if (out_width_bits) { *out_width_bits = 16; }
+        return true;
+    } else if (strcmp(name, "ss") == 0) {
+        *out_value = env->segs[R_SS].selector;
+        *out_label = 0;
+        if (out_width_bits) { *out_width_bits = 16; }
+        return true;
+    } else if (strcmp(name, "cpl") == 0) {
+        *out_value = env->hflags & HF_CPL_MASK;
+        *out_label = 0;
+        if (out_width_bits) { *out_width_bits = 8; }
+        return true;
+    } else if (strcmp(name, "fs_base") == 0) {
+        *out_value = env->segs[R_FS].base;
+        *out_label = 0;
+        if (out_width_bits) { *out_width_bits = 64; }
+        return true;
+    } else if (strcmp(name, "gs_base") == 0) {
+        *out_value = env->segs[R_GS].base;
+        *out_label = 0;
+        if (out_width_bits) { *out_width_bits = 64; }
+        return true;
+    } else if (strcmp(name, "kernelgsbase") == 0 || strcmp(name, "kernel_gs_base") == 0) {
+        *out_value = env->kernelgsbase;
+        *out_label = 0;
+        if (out_width_bits) { *out_width_bits = 64; }
+        return true;
+    } else if (strcmp(name, "efer") == 0) {
+        *out_value = env->efer;
+        *out_label = 0;
+        if (out_width_bits) { *out_width_bits = 64; }
+        return true;
+    } else if (strcmp(name, "rflags") == 0 || strcmp(name, "eflags") == 0) {
+        *out_value = cpu_compute_eflags(env);
+        *out_label = 0;
+        if (out_width_bits) { *out_width_bits = 64; }
+        return true;
 #endif
     } else if (!ia_lookup_register_binding(env, name, &shadow, out_value,
                                            out_width_bits)) {
@@ -1155,6 +1216,28 @@ static bool ia_lookup_register_shadow(CPUARMState *env, const char *name,
         *out_label = 0;
         if (out_width_bits) {
             *out_width_bits = 32;
+        }
+        return true;
+    } else if (strcmp(name, "ttbr0_el1") == 0) {
+        *out_value = env->cp15.ttbr0_el[1];
+        *out_label = 0;
+    } else if (strcmp(name, "ttbr1_el1") == 0) {
+        *out_value = env->cp15.ttbr1_el[1];
+        *out_label = 0;
+    } else if (strcmp(name, "tpidr_el0") == 0) {
+        *out_value = env->cp15.tpidr_el[0];
+        *out_label = 0;
+    } else if (strcmp(name, "tpidr_el1") == 0) {
+        *out_value = env->cp15.tpidr_el[1];
+        *out_label = 0;
+    } else if (strcmp(name, "vbar_el1") == 0) {
+        *out_value = env->cp15.vbar_el[1];
+        *out_label = 0;
+    } else if (strcmp(name, "el") == 0) {
+        *out_value = (uint64_t)arm_current_el(env);
+        *out_label = 0;
+        if (out_width_bits) {
+            *out_width_bits = 8;
         }
         return true;
     } else {
@@ -2052,18 +2135,52 @@ static void ia_append_zero_labels(QList *bytes, size_t base_offset, size_t size)
     }
 }
 
+/* Passively translate a guest virtual address to a host RAM pointer without
+ * faulting or modifying the TCG TLB (safe from the IA-RPC thread while paused). */
+static uint8_t *ia_guest_vaddr_to_host_ram(CPUState *cpu, target_ulong vaddr,
+                                           size_t *out_avail)
+{
+    MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
+    hwaddr page_phys = cpu_get_phys_page_attrs_debug(
+        cpu, vaddr & TARGET_PAGE_MASK, &attrs);
+    hwaddr phys;
+    hwaddr xlat = 0;
+    hwaddr len;
+    MemoryRegion *mr;
+    uint8_t *host = NULL;
+
+    if (page_phys == (hwaddr)-1) {
+        return NULL;
+    }
+    phys = page_phys | (vaddr & ~TARGET_PAGE_MASK);
+    len = TARGET_PAGE_SIZE - (vaddr & ~TARGET_PAGE_MASK);
+
+    rcu_read_lock();
+    mr = address_space_translate(cpu->as ? cpu->as : &address_space_memory,
+                                 phys, &xlat, &len, false, attrs);
+    if (mr && memory_region_is_ram(mr) && !memory_region_is_romd(mr)) {
+        uint8_t *ram = memory_region_get_ram_ptr(mr);
+        if (ram) {
+            host = ram + xlat;
+            if (out_avail) {
+                *out_avail = (size_t)len;
+            }
+        }
+    }
+    rcu_read_unlock();
+    return host;
+}
+
 static void ia_append_guest_memory_labels(QList *bytes, CPUState *cpu,
                                           uint64_t addr, size_t size)
 {
-    CPUArchState *env = (CPUArchState *)cpu->env_ptr;
     size_t done = 0;
 
     while (done < size) {
         target_ulong cur = (target_ulong)(addr + done);
-        size_t page_left = TARGET_PAGE_SIZE - (cur & ~TARGET_PAGE_MASK);
-        size_t chunk = MIN(size - done, page_left);
-        int mmu_idx = cpu_mmu_index(env, false);
-        uint8_t *host = tlb_vaddr_to_host(env, cur, MMU_DATA_LOAD, mmu_idx);
+        size_t avail = TARGET_PAGE_SIZE - (cur & ~TARGET_PAGE_MASK);
+        uint8_t *host = ia_guest_vaddr_to_host_ram(cpu, cur, &avail);
+        size_t chunk = MIN(size - done, avail > 0 ? avail : (size_t)(TARGET_PAGE_SIZE - (cur & ~TARGET_PAGE_MASK)));
         size_t i;
 
         if (!host) {
@@ -2082,25 +2199,35 @@ static void ia_append_guest_memory_labels(QList *bytes, CPUState *cpu,
 static bool ia_symbolize_guest_memory(CPUState *cpu, uint64_t addr, size_t size,
                                       uint64_t pc, QList *bytes)
 {
-    CPUArchState *env = (CPUArchState *)cpu->env_ptr;
     size_t done = 0;
+
+    /* First passively verify every page in [addr, addr + size) maps to RAM. */
+    while (done < size) {
+        target_ulong cur = (target_ulong)(addr + done);
+        size_t avail = 0;
+        if (!ia_guest_vaddr_to_host_ram(cpu, cur, &avail) || avail == 0) {
+            return false;
+        }
+        done += MIN(size - done, avail);
+    }
 
     qemu_mutex_lock(&ia_state.lock);
     uint64_t base_offset = ia_state.symbolic_value_next_offset;
     ia_state.symbolic_value_next_offset += (uint64_t)size;
     qemu_mutex_unlock(&ia_state.lock);
 
+    done = 0;
     while (done < size) {
         target_ulong cur = (target_ulong)(addr + done);
-        size_t page_left = TARGET_PAGE_SIZE - (cur & ~TARGET_PAGE_MASK);
-        size_t chunk = MIN(size - done, page_left);
-        int mmu_idx = cpu_mmu_index(env, false);
-        uint8_t *host = tlb_vaddr_to_host(env, cur, MMU_DATA_LOAD, mmu_idx);
+        size_t avail = 0;
+        uint8_t *host = ia_guest_vaddr_to_host_ram(cpu, cur, &avail);
+        size_t chunk;
         size_t i;
 
-        if (!host) {
+        if (!host || avail == 0) {
             return false;
         }
+        chunk = MIN(size - done, avail);
         for (i = 0; i < chunk; i++) {
             dfsan_label label = dfsan_create_label_with_value(
                 (off_t)(base_offset + done + i), host[i]);

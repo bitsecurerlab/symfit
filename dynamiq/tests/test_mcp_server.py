@@ -71,12 +71,46 @@ class FakeSession:
     def pause(self, timeout=5.0):  # noqa: ANN001
         return {"ok": True, "command": "pause", "result": {"timeout": timeout}}
 
-    def advance(self, mode, count=None, timeout=5.0):  # noqa: ANN001
+    def advance(self, mode, count=None, timeout=5.0, *, wait_for=None, stdout_cursor=0):  # noqa: ANN001
+        if wait_for is not None:
+            return {
+                "ok": True,
+                "command": "advance",
+                "result": {
+                    "mode": mode,
+                    "timeout": timeout,
+                    "completed": True,
+                    "matched": True,
+                    "wait_for": wait_for,
+                    "stop_reason": "stdout_match",
+                    "stdout": f"boot ok\n{wait_for}",
+                    "cursor": stdout_cursor + len(f"boot ok\n{wait_for}"),
+                },
+            }
         result = {"mode": mode, "timeout": timeout, "completed": mode != "continue", "stop_reason": "target_reached"}
         if count is not None:
             result["requested_count"] = count
             result["actual_count"] = count
         return {"ok": True, "command": "advance", "result": result}
+
+    def set_constraint_pc_filter(self, ranges):  # noqa: ANN001
+        self._pc_filter = list(ranges)
+        return {"ok": True, "command": "set_constraint_pc_filter", "result": {"count": len(self._pc_filter)}}
+
+    def clear_constraint_pc_filter(self):
+        self._pc_filter = []
+        return {"ok": True, "command": "clear_constraint_pc_filter", "result": {"cleared": True}}
+
+    def get_constraint_pc_filter(self):
+        ranges = list(getattr(self, "_pc_filter", []))
+        return {"ok": True, "command": "get_constraint_pc_filter", "result": {"ranges": ranges, "count": len(ranges)}}
+
+    def take_snapshot(self, name=None):  # noqa: ANN001
+        snap_id = name or "s-1"
+        return {"ok": True, "command": "take_snapshot", "result": {"snapshot_id": snap_id, "name": name}}
+
+    def restore_snapshot(self, snapshot_id):  # noqa: ANN001
+        return {"ok": True, "command": "restore_snapshot", "result": {"snapshot_id": snapshot_id}}
 
     def get_registers(self, names=None):  # noqa: ANN001
         return {
@@ -1682,3 +1716,155 @@ def test_mcp_enable_tools_dynamic_unlock_and_list_changed_notification(monkeypat
     assert len(lines) == 2
     assert lines[0]["id"] == 7 and lines[0]["result"]["isError"] is False
     assert lines[1] == {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+
+
+def test_mcp_snapshot_pc_filter_and_advance_wait_for() -> None:
+    server = InteractiveAnalysisMcpServer(session_factory=FakeSession, profile="full")
+
+    # advance(mode="continue", wait_for=...) syncs stdout cursor and returns stdout_match
+    adv_resp = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 920,
+            "method": "tools/call",
+            "params": {"name": "advance", "arguments": {"mode": "continue", "wait_for": "/ $ ", "timeout": 10.0}},
+        }
+    )
+    assert adv_resp is not None and adv_resp["result"]["isError"] is False
+    adv_payload = json.loads(adv_resp["result"]["content"][0]["text"])["result"]
+    assert adv_payload["stop_reason"] == "stdout_match"
+    assert adv_payload["matched"] is True
+    assert adv_payload["wait_for"] == "/ $ "
+    assert server._stdout_cursor == adv_payload["cursor"]
+
+    # Reject wait_for with non-continue mode or combined with until_any_address
+    bad_mode = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 921,
+            "method": "tools/call",
+            "params": {"name": "advance", "arguments": {"mode": "insn", "count": 1, "wait_for": "$ "}},
+        }
+    )
+    assert bad_mode is not None and bad_mode["result"]["isError"] is True
+    bad_combo = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 922,
+            "method": "tools/call",
+            "params": {
+                "name": "advance",
+                "arguments": {"mode": "continue", "until_any_address": ["0x401000"], "wait_for": "$ "},
+            },
+        }
+    )
+    assert bad_combo is not None and bad_combo["result"]["isError"] is True
+
+    # snapshot_save / snapshot_load
+    save_resp = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 923,
+            "method": "tools/call",
+            "params": {"name": "snapshot_save", "arguments": {"name": "at_shell"}},
+        }
+    )
+    assert save_resp is not None and save_resp["result"]["isError"] is False
+    assert json.loads(save_resp["result"]["content"][0]["text"])["result"]["snapshot_id"] == "at_shell"
+
+    load_resp = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 924,
+            "method": "tools/call",
+            "params": {"name": "snapshot_load", "arguments": {"snapshot_id": "at_shell"}},
+        }
+    )
+    assert load_resp is not None and load_resp["result"]["isError"] is False
+    assert json.loads(load_resp["result"]["content"][0]["text"])["result"]["snapshot_id"] == "at_shell"
+
+    # constraint_pc_filter set / get / clear
+    set_resp = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 925,
+            "method": "tools/call",
+            "params": {
+                "name": "constraint_pc_filter",
+                "arguments": {"ranges": [{"start": "0xffffffffc0000000", "end": "0xffffffffc0010000"}]},
+            },
+        }
+    )
+    assert set_resp is not None and set_resp["result"]["isError"] is False
+    assert json.loads(set_resp["result"]["content"][0]["text"])["result"]["count"] == 1
+
+    get_resp = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 926,
+            "method": "tools/call",
+            "params": {"name": "constraint_pc_filter", "arguments": {}},
+        }
+    )
+    assert get_resp is not None and get_resp["result"]["isError"] is False
+    assert json.loads(get_resp["result"]["content"][0]["text"])["result"]["count"] == 1
+
+    clr_resp = server.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 927,
+            "method": "tools/call",
+            "params": {"name": "constraint_pc_filter", "arguments": {"ranges": []}},
+        }
+    )
+    assert clr_resp is not None and clr_resp["result"]["isError"] is False
+    assert json.loads(clr_resp["result"]["content"][0]["text"])["result"]["cleared"] is True
+
+
+def test_session_advance_wait_for_streams_and_pauses() -> None:
+    from dynamiq.session import AnalysisSession
+
+    class FakeWaitBackend:
+        def __init__(self) -> None:
+            self.status = "paused"
+            self.chunks = ["Linux booting...\n", "init done\n/ $ "]
+            self.buf = ""
+            self.paused_calls = 0
+            self.resumed_calls = 0
+
+        def resume(self, timeout: float) -> dict:
+            del timeout
+            self.resumed_calls += 1
+            self.status = "running"
+            return {"result": {}, "state": {"session_status": "running"}}
+
+        def pause(self, timeout: float) -> dict:
+            del timeout
+            self.paused_calls += 1
+            self.status = "paused"
+            return {"result": {"status": "paused"}, "state": {"session_status": "paused", "pc": "0xffffffff81001234"}}
+
+        def get_state(self) -> dict:
+            return {"session_status": self.status, "pc": "0xffffffff81001234"}
+
+        def read_stdout(self, cursor: int = 0, max_chars: int = 4096) -> dict:
+            if self.status == "running" and self.chunks:
+                self.buf += self.chunks.pop(0)
+            end = min(len(self.buf), cursor + max_chars)
+            return {
+                "result": {"data": self.buf[cursor:end], "cursor": end, "eof": False},
+                "state": {"session_status": self.status},
+            }
+
+    backend = FakeWaitBackend()
+    session = AnalysisSession(backend=backend)
+    session.state.session_status = "paused"
+    resp = session.advance(mode="continue", wait_for="/ $ ", timeout=2.0)
+    res = resp["result"]
+    assert res["stop_reason"] == "stdout_match"
+    assert res["matched"] is True
+    assert res["completed"] is True
+    assert "/ $ " in res["stdout"]
+    assert backend.resumed_calls == 1
+    assert backend.paused_calls == 1
+    assert session.state.session_status == "paused"

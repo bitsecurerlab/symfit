@@ -99,7 +99,15 @@ class AnalysisSession:
     def advance_basic_blocks(self, count: int = 1, timeout: float = 5.0) -> dict[str, Any]:
         return self._forward("advance_basic_blocks", self.backend.advance_basic_blocks(count, timeout))
 
-    def advance(self, mode: str, count: int | None = None, timeout: float = 5.0) -> dict[str, Any]:
+    def advance(
+        self,
+        mode: str,
+        count: int | None = None,
+        timeout: float = 5.0,
+        *,
+        wait_for: str | None = None,
+        stdout_cursor: int = 0,
+    ) -> dict[str, Any]:
         normalized_mode = str(mode).strip().lower()
         if normalized_mode not in {"continue", "insn", "bb", "return"}:
             raise InvalidStateError("advance mode must be one of: continue, insn, bb, return")
@@ -110,6 +118,16 @@ class AnalysisSession:
                 raise InvalidStateError("advance count must be >= 1")
         elif count is not None:
             raise InvalidStateError("advance count is only valid for insn and bb modes")
+        if wait_for is not None:
+            if normalized_mode != "continue":
+                raise InvalidStateError("wait_for is only supported with mode='continue'")
+            if not isinstance(wait_for, str) or wait_for == "":
+                raise InvalidStateError("wait_for must be a non-empty string")
+            return self._advance_continue_wait_for(
+                timeout=timeout,
+                wait_for=wait_for,
+                stdout_cursor=stdout_cursor,
+            )
 
         if normalized_mode == "continue":
             return self._advance_continue(timeout)
@@ -398,6 +416,128 @@ class AnalysisSession:
         if isinstance(self.state.pc, str):
             result["pc"] = self.state.pc
         return self._response("advance", result)
+
+    def _drain_stdout_from(self, cursor: int) -> tuple[str, int]:
+        parts: list[str] = []
+        cur = max(0, int(cursor))
+        for _ in range(64):
+            resp = self.read_stdout(cursor=cur, max_chars=16384)
+            payload = resp.get("result") if isinstance(resp, dict) else None
+            if not isinstance(payload, dict):
+                break
+            chunk = payload.get("data")
+            next_cur = payload.get("cursor")
+            if isinstance(chunk, str) and chunk:
+                parts.append(chunk)
+            if isinstance(next_cur, int) and next_cur > cur:
+                cur = next_cur
+            else:
+                break
+            if not chunk:
+                break
+        return "".join(parts), cur
+
+    @staticmethod
+    def _clip_stdout_tail(text: str, max_chars: int = 16384) -> tuple[str, bool]:
+        if len(text) <= max_chars:
+            return text, False
+        return text[-max_chars:], True
+
+    def _advance_continue_wait_for(
+        self,
+        timeout: float,
+        wait_for: str,
+        stdout_cursor: int = 0,
+    ) -> dict[str, Any]:
+        cur = max(0, int(stdout_cursor))
+        captured, cur = self._drain_stdout_from(cur)
+
+        def _make_result(
+            *,
+            matched: bool,
+            stop_reason: str,
+            timed_out: bool = False,
+        ) -> dict[str, Any]:
+            clipped, truncated = self._clip_stdout_tail(captured)
+            res: dict[str, Any] = {
+                "mode": "continue",
+                "completed": matched,
+                "matched": matched,
+                "wait_for": wait_for,
+                "stop_reason": stop_reason,
+                "stdout": clipped,
+                "cursor": cur,
+            }
+            if truncated:
+                res["stdout_truncated"] = True
+            if timed_out:
+                res["timed_out"] = True
+            if isinstance(self.state.pc, str):
+                res["pc"] = self.state.pc
+            return self._response("advance", res)
+
+        if wait_for in captured:
+            if self.state.session_status == "running":
+                try:
+                    self.pause(timeout=min(5.0, max(1.0, timeout)))
+                except Exception:
+                    pass
+                self._merge_state(self.backend.get_state())
+            return _make_result(matched=True, stop_reason="stdout_match")
+
+        if self.state.session_status != "running":
+            self._forward("advance", self.backend.resume(timeout))
+
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            chunk, cur = self._drain_stdout_from(cur)
+            if chunk:
+                captured += chunk
+                if wait_for in captured:
+                    try:
+                        self.pause(timeout=5.0)
+                    except Exception:
+                        pass
+                    self._merge_state(self.backend.get_state())
+                    return _make_result(matched=True, stop_reason="stdout_match")
+
+            state_payload = self.backend.get_state()
+            self._merge_state(state_payload)
+            if self.state.session_status in {"paused", "idle", "blocked", "exited", "closed"}:
+                tail, cur = self._drain_stdout_from(cur)
+                if tail:
+                    captured += tail
+                if wait_for in captured:
+                    return _make_result(matched=True, stop_reason="stdout_match")
+                current_pc = self._parse_optional_address(self.state.pc)
+                stop_reason = self._infer_stop_reason(state_payload, current_pc, completed=False)
+                if self._is_stdin_io_block():
+                    stop_reason = "io"
+                    self.state.session_status = "paused"
+                elif stop_reason == "paused" and self.state.session_status in {"paused", "idle"} and self.state.pending_termination:
+                    stop_reason = "termination_pending"
+                return _make_result(matched=False, stop_reason=stop_reason)
+
+            time.sleep(0.05)
+
+        tail, cur = self._drain_stdout_from(cur)
+        if tail:
+            captured += tail
+        if wait_for in captured:
+            try:
+                self.pause(timeout=5.0)
+            except Exception:
+                pass
+            self._merge_state(self.backend.get_state())
+            return _make_result(matched=True, stop_reason="stdout_match")
+
+        if self.state.session_status == "running":
+            try:
+                self.pause(timeout=5.0)
+            except Exception:
+                pass
+        self._merge_state(self.backend.get_state())
+        return _make_result(matched=False, stop_reason="timeout", timed_out=True)
 
     def _wait_for_continue_stop(
         self,

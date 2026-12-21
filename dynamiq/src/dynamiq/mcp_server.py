@@ -81,9 +81,12 @@ MCP_TOOL_CATEGORIES: dict[str, tuple[str, ...]] = {
         "recent_path_constraints",
         "path_constraint_closure",
         "solve_path_constraint",
+        "constraint_pc_filter",
     ),
     "system": (
         "start_system",
+        "snapshot_save",
+        "snapshot_load",
         "trace_start",
         "trace_stop",
         "trace_status",
@@ -540,6 +543,9 @@ class InteractiveAnalysisMcpServer:
                 timeout = min(requested_timeout, self._max_advance_timeout)
                 mode = self._parse_nonempty_string(arguments, "mode")
                 until_any = self._parse_optional_string_list(arguments, "until_any_address", default=None)
+                wait_for = self._parse_optional_string(arguments, "wait_for", default=None)
+                if until_any is not None and wait_for is not None:
+                    return self._tool_error("until_any_address and wait_for cannot be combined")
                 if until_any is not None:
                     if mode != "continue":
                         return self._tool_error("until_any_address is only supported with mode='continue'")
@@ -557,6 +563,35 @@ class InteractiveAnalysisMcpServer:
                             requested_addresses=until_any,
                             message=str(exc),
                         )
+                        self._annotate_timeout_cap(result, requested_timeout=requested_timeout, effective_timeout=timeout)
+                        return self._tool_ok(result)
+                    except SessionTimeoutError as exc:
+                        payload = self._tool_timeout(command="advance", timeout=timeout, message=str(exc))
+                        structured = payload.get("structuredContent")
+                        if isinstance(structured, dict):
+                            self._annotate_timeout_cap(
+                                structured,
+                                requested_timeout=requested_timeout,
+                                effective_timeout=timeout,
+                            )
+                        return payload
+                if wait_for is not None:
+                    if mode != "continue":
+                        return self._tool_error("wait_for is only supported with mode='continue'")
+                    if wait_for == "":
+                        return self._tool_error("wait_for must be a non-empty string")
+                    try:
+                        result = self._ensure_session().advance(
+                            mode=mode,
+                            timeout=timeout,
+                            wait_for=wait_for,
+                            stdout_cursor=self._stdout_cursor,
+                        )
+                        payload = result.get("result") if isinstance(result, dict) else None
+                        if isinstance(payload, dict):
+                            cursor = payload.get("cursor")
+                            if isinstance(cursor, int) and cursor >= 0:
+                                self._stdout_cursor = cursor
                         self._annotate_timeout_cap(result, requested_timeout=requested_timeout, effective_timeout=timeout)
                         return self._tool_ok(result)
                     except SessionTimeoutError as exc:
@@ -689,6 +724,31 @@ class InteractiveAnalysisMcpServer:
                 label = self._parse_nonempty_string(arguments, "label")
                 negate = self._parse_bool(arguments, "negate", default=True)
                 return self._tool_ok(self._ensure_session().solve_path_constraint(label=label, negate=negate))
+            if name == "constraint_pc_filter":
+                session = self._ensure_session()
+                if "ranges" not in arguments or arguments.get("ranges") is None:
+                    return self._tool_ok(session.get_constraint_pc_filter())
+                raw_ranges = arguments.get("ranges")
+                if not isinstance(raw_ranges, list):
+                    return self._tool_error("ranges must be a list of {start, end} objects")
+                if len(raw_ranges) == 0:
+                    return self._tool_ok(session.clear_constraint_pc_filter())
+                parsed_ranges: list[dict[str, str]] = []
+                for idx, item in enumerate(raw_ranges):
+                    if not isinstance(item, dict):
+                        return self._tool_error(f"ranges[{idx}] must be an object with start and end")
+                    start_val = item.get("start")
+                    end_val = item.get("end")
+                    if not isinstance(start_val, str) or not start_val.strip() or not isinstance(end_val, str) or not end_val.strip():
+                        return self._tool_error(f"ranges[{idx}] requires non-empty string fields start and end")
+                    parsed_ranges.append({"start": start_val.strip(), "end": end_val.strip()})
+                return self._tool_ok(session.set_constraint_pc_filter(ranges=parsed_ranges))
+            if name == "snapshot_save":
+                snap_name = self._parse_optional_string(arguments, "name", default=None)
+                return self._tool_ok(self._ensure_session().take_snapshot(name=snap_name))
+            if name == "snapshot_load":
+                snapshot_id = self._parse_nonempty_string(arguments, "snapshot_id")
+                return self._tool_ok(self._ensure_session().restore_snapshot(snapshot_id=snapshot_id))
             if name == "maps":
                 return self._tool_ok(self._ensure_session().list_memory_maps())
             if name == "trace_start":
@@ -1333,7 +1393,8 @@ class InteractiveAnalysisMcpServer:
                 name="start_system",
                 description=(
                     "Start an analysis session by launching an instrumented qemu-system VM. "
-                    "Pass the full VM command line in qemu_args; Dynamiq creates IA/RPC sockets automatically."
+                    "Pass the full VM command line in qemu_args (include '-serial stdio' or '-nographic' to interact via send_bytes/send_line and advance wait_for); "
+                    "Dynamiq creates IA-RPC and QMP sockets automatically."
                 ),
                 input_schema={
                     "type": "object",
@@ -1442,6 +1503,11 @@ class InteractiveAnalysisMcpServer:
                             "minItems": 1,
                             "maxItems": 64,
                             "description": "Optional list of 1-64 hex addresses to stop at (mode='continue' only). Returns matched, matched_pc, and last_insn_pc.",
+                        },
+                        "wait_for": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "Optional stdout substring to wait for before pausing cleanly (mode='continue' only; ideal for VM serial prompts). Updates stdout cursor and returns captured stdout.",
                         },
                     },
                     "required": ["mode"],
@@ -1710,6 +1776,68 @@ class InteractiveAnalysisMcpServer:
                 },
             ),
             ToolSpec(
+                name="constraint_pc_filter",
+                description=(
+                    "Get, set, or clear PC address ranges EXCLUDED (denylist) from symbolic taint and path-constraint recording. "
+                    "Omit `ranges` to query active excluded ranges; pass a non-empty list of {start, end} hex ranges to suppress "
+                    "noisy code regions (e.g. core kernel IRQs/allocators/libc while analyzing a driver); pass `ranges: []` to clear."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "ranges": {
+                            "type": "array",
+                            "description": "List of {start, end} hex PC ranges to EXCLUDE from taint/constraint recording. Omit to inspect; pass [] to clear.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "start": {"type": "string", "minLength": 1},
+                                    "end": {"type": "string", "minLength": 1},
+                                },
+                                "required": ["start", "end"],
+                                "additionalProperties": False,
+                            },
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+            ),
+            ToolSpec(
+                name="snapshot_save",
+                description=(
+                    "Save a full-system VM snapshot via QMP (`savevm`) for fast rollback during repeated experiments. "
+                    "Requires a writable qcow2 block device attached to the VM."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": ["string", "null"],
+                            "description": "Optional snapshot name/id (auto-generated if omitted).",
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+            ),
+            ToolSpec(
+                name="snapshot_load",
+                description=(
+                    "Restore a previously saved full-system VM snapshot via QMP (`loadvm`)."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "snapshot_id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "Snapshot id or name returned by snapshot_save.",
+                        },
+                    },
+                    "required": ["snapshot_id"],
+                    "additionalProperties": False,
+                },
+            ),
+            ToolSpec(
                 name="maps",
                 description="List current memory map regions.",
                 input_schema={"type": "object", "properties": {}, "additionalProperties": False},
@@ -1858,7 +1986,7 @@ class InteractiveAnalysisMcpServer:
             ToolSpec(
                 name="send_bytes",
                 description=(
-                    "Pwntools-style raw send. Write data to target stdin immediately. "
+                    "Pwntools-style raw send. Write data to target stdin (or VM serial console in system mode with '-serial stdio') immediately. "
                     "Session must be active (idle/running/blocked/paused). "
                     "Use `data` for text or `data_hex` for exact raw bytes."
                 ),
@@ -1916,10 +2044,10 @@ class InteractiveAnalysisMcpServer:
             ToolSpec(
                 name="send_line",
                 description=(
-                    "Pwntools-style line send. Appends a single '\\n' and writes to stdin. "
+                    "Pwntools-style line send. Appends a single '\\n' and writes to stdin (or VM serial console in system mode). "
                     "If `line` is omitted, sends only newline. "
                     "Session must be active (idle/running/blocked/paused). "
-                    "For menu flows, prefer send_line over send_bytes."
+                    "For menu flows and VM shells, prefer send_line over send_bytes."
                 ),
                 input_schema={
                     "type": "object",

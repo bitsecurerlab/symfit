@@ -509,10 +509,23 @@ class QemuSystemInstrumentedBackend:
         return self._response(result, refresh_live_status=False)
 
     def write_stdin(self, data: str | bytes, symbolic: bool = False) -> dict[str, Any]:
-        raise UnsupportedOperationError("stdin is not available for system-mode sessions")
+        if symbolic:
+            raise UnsupportedOperationError(
+                "symbolic stdin is not supported in system mode; send concrete console input and use symbolize_mem in the guest"
+            )
+        if self._process_runner is None:
+            raise UnsupportedOperationError("backend does not have a launched process")
+        self._require_started()
+        written = self._process_runner.write_stdin(data)
+        return self._response(
+            {"written": written, "symbolic": False, "channel": "serial_stdio"},
+            refresh_live_status=False,
+        )
 
     def close_stdin(self) -> dict[str, Any]:
-        return {"closed": True, "already_closed": True, "available": False}
+        if not self._started or self._process_runner is None:
+            return {"closed": True, "already_closed": True, "available": False}
+        return self._response(self._process_runner.close_stdin(), refresh_live_status=False)
 
     def read_stdout(self, cursor: int = 0, max_chars: int = 4096) -> dict[str, Any]:
         self._require_started()

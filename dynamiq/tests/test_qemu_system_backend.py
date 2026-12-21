@@ -92,15 +92,30 @@ def test_system_backend_forwards_value_query_capture_and_auto_relaxation() -> No
 
 
 
-def test_system_backend_write_stdin_raises() -> None:
-    """System-mode backend should not support stdin."""
+def test_system_backend_write_stdin_supports_serial_and_rejects_symbolic() -> None:
+    """System-mode backend forwards concrete writes to serial stdio and rejects symbolic stdin."""
     from dynamiq.errors import UnsupportedOperationError
-    backend = QemuSystemInstrumentedBackend()
-    try:
-        backend.write_stdin("test")
-        assert False, "Should have raised UnsupportedOperationError"
-    except UnsupportedOperationError:
-        pass
+
+    backend_no_runner = QemuSystemInstrumentedBackend()
+    with pytest.raises(UnsupportedOperationError):
+        backend_no_runner.write_stdin("test")
+
+    written_chunks: list[bytes] = []
+
+    class _SerialRunner(FakeProcessRunner):
+        def write_stdin(self, data: str | bytes) -> int:
+            raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+            written_chunks.append(raw)
+            return len(raw)
+
+    backend = QemuSystemInstrumentedBackend(process_runner=_SerialRunner())
+    backend._started = True
+    with pytest.raises(UnsupportedOperationError):
+        backend.write_stdin("test", symbolic=True)
+    res = backend.write_stdin("id\n")
+    assert res["result"]["written"] == 3
+    assert res["result"]["channel"] == "serial_stdio"
+    assert written_chunks == [b"id\n"]
 
 
 def test_system_backend_close_stdin() -> None:

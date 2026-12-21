@@ -1,13 +1,23 @@
 # System-Mode VMs & Tracing (`system` Category)
 
-**MCP tools (5):** `start_system`, `trace_start`, `trace_stop`, `trace_status`, `trace_get`  
+**MCP tools (7):** `start_system`, `snapshot_save`, `snapshot_load`, `trace_start`, `trace_stop`, `trace_status`, `trace_get`  
 **Enable:** `enable_tools {"categories":["system"]}` mid-session, `--categories debug,system`, or `--profile full`.
 
 ## Full-System QEMU VMs (`start_system`)
 - Launch with explicit QEMU args, e.g.:
-  `start_system {"arch":"x86_64", "qemu_args":["-machine","pc","-display","none","-S"]}`
-- Read physical memory via `mem {"address":"0x7c00", "size":4, "address_space":"physical"}`.
-- System mode communicates via VM serial/devices rather than Dynamiq Linux-user stdin (`send_bytes` / `close_stdin`).
+  `start_system {"arch":"x86_64", "qemu_args":["-kernel","bzImage","-initrd","rootfs.cpio","-append","console=ttyS0 nokaslr","-nographic","-S"]}`
+- **Boot & serial console workflow:**
+  - Include `-nographic` or `-serial stdio` in `qemu_args` to interact with the guest serial console.
+  - Boot or wait for a prompt cleanly with `advance {"mode":"continue", "wait_for":"$ ", "timeout":20.0}` — this resumes the VM, captures serial output, and pauses automatically once the marker appears (or after the timeout slice).
+  - Send guest shell commands concretely with `send_bytes {"data":"...\n", "symbolic":false}` (or `send_line` when `debug_extra` is enabled).
+- **VM snapshots (`snapshot_save`, `snapshot_load`):**
+  - Save once after boot (`snapshot_save {"name":"booted"}`) and restore (`snapshot_load {"snapshot_id":"booted"}`) between experiments to skip reboot latency.
+  - QEMU `savevm` requires at least one writable `qcow2` drive attached to the VM. For diskless `-kernel`/`-initrd` guests, create a tiny scratch image (`qemu-img create -f qcow2 snap.qcow2 1M`) and attach it with `-drive file=snap.qcow2,format=qcow2,if=virtio` (or `if=ide`).
+- **Kernel inspection & symbolic analysis:**
+  - Read or patch physical memory with `address_space: "physical"` on `mem` / `mem_write` (virtual addresses walk guest page tables passively without faulting).
+  - Inspect privileged CPU state via `regs` (`cr0`..`cr4`, `cpl`, `cs`, `ss`, `fs_base`, `gs_base`, `kernelgsbase`, `efer`, `rflags` on x86-64; `ttbr0_el1`, `ttbr1_el1`, `tpidr_el0`, `tpidr_el1`, `vbar_el1`, `el` on AArch64).
+  - Set kernel breakpoints with `bp_add` + `advance {"mode":"continue"}` or `advance {"mode":"continue", "until_any_address":["0x..."]}`.
+  - When using symbolic taint inside a live OS kernel, enable `symbolic` and use `constraint_pc_filter` (an **exclusion** denylist) to suppress noisy address ranges such as unrelated kernel IRQ/allocator helpers while keeping the target module symbolic.
 
 ## Execution Tracing (`trace_*`)
 - Start basic-block or branch tracing with `trace_start`, inspect state via `trace_status`, stop with `trace_stop`, and retrieve recorded entries with `trace_get`.

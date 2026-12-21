@@ -170,9 +170,25 @@ Live agent runs exposed real bugs in SymFit and Dynamiq that we tracked down and
   - 260-function RERS `Problem12`: **`3.70s`** (`context_sensitive`, `19` iters, `30/39` SAT); `qa_icall`: **`0.69s`** directed / **`0.83s`** coverage (`icalls+=1`).
   - Shared-helper coverage test `qa_ctx_O0`: covers all `6/6` distinct `(pc, dir, context)` triples in `2.50s` (`context_sensitive`) and `24` distinct symbolic path units / `11`-seed corpus in `2.50s` (`path_sensitive`).
 
+### 13. Cross-Architecture (AArch64) & Full-System Linux Kernel Support (`LK01-1`, `LK02`)
+- **AArch64 user-mode & bare-metal system-mode verification (`f0b49a346e`)**:
+  - Verified 5 native AArch64 ELF targets (`seq`, mid-buffer `x0`, switch jump table, `BLR` indirect calls, `BL`/`RET` calling-context + coverage, `cbz`/`tbz`) on `symfit-aarch64`, full `run_symfit_system_smoke.sh` + `RUN_LIVE_QEMU=1` (`14/14` incl. SMP 2/4 vCPU, snapshots, Alpine Linux boot), and end-to-end 3-pass AArch64 bare-metal system-mode symbolic solve.
+  - Fixed `_safe_home_dir()` in `cfg.py`, system-mode `set_breakpoints` fallback in `qemu_system_instrumented.py`, `bp_run()` single-stepping past current breakpoint in `session.py`, Capstone `disassemble` in `ia-rpc-softmmu.c` (x86 16/32/64 + AArch64), and optional `address_space` on `mem_write`.
+- **Real Linux kernel driver testing (`LK01-1` Holstein, `LK02` Angus) & SymFit softmmu fixes**:
+  - **Non-faulting guest virtual-to-RAM walk (`ia-rpc-softmmu.c`)**: Replaced unsafe `tlb_vaddr_to_host()` (which triggered `SIGABRT` in `x86_cpu_tlb_fill` on unmapped or cold addresses like `0x0`) with passive `ia_guest_vaddr_to_host_ram()` (`cpu_get_phys_page_attrs_debug` + `address_space_translate`), pre-validating all pages before allocating symbolic offsets.
+  - **Privileged kernel control registers (`ia-rpc-softmmu.c`)**: Exposed `cr0`..`cr4`, `cs`, `ss`, `cpl`, `fs_base`, `gs_base`, `kernelgsbase`, `efer`, `rflags` (x86-64) and `ttbr0_el1`, `ttbr1_el1`, `tpidr_el0`, `tpidr_el1`, `vbar_el1`, `el` (AArch64) via `regs`.
+  - **System-mode serial console & MCP ergonomics (`qemu_system.py`, `qemu_system_instrumented.py`, `session.py`, `mcp_server.py`)**:
+    - Wired concrete serial stdin (`stdin=PIPE`) in system mode for `send_bytes` / `send_line` (while rejecting `symbolic=True` cleanly).
+    - Added optional `wait_for` substring matching on `advance(mode="continue", wait_for=..., timeout=...)` (resumes VM, streams serial stdout, syncs cursor, and pauses cleanly with `stop_reason="stdout_match"` — 0 new tools).
+    - Exposed `snapshot_save` / `snapshot_load` under `system` and `constraint_pc_filter` (denylist get/set/clear) under `symbolic`, keeping the default `core` profile at **15 tools** (`317 passed, 32 skipped` in `dynamiq/tests`; `40 passed, 62 subtests passed` in `aci-evolution/tests`).
+- **Live Linux kernel verification**:
+  - **`LK01-1` (`vuln.ko`, `/dev/holstein`)**: Boots to `/ $ ` in **`2.86s`**, `snapshot_save` (`0.07s`) / `snapshot_load` (`0.03s`), `symbolize_mem("0x0", 12)` returns `invalid_address` with no crash, Ring-0 `module_write` breakpoint hits with `cpl=0x0`/`cr3`/`gs_base`, and Ring-0 `symbolize_mem(rsi, 12)` succeeds.
+  - **`LK02` (`angus.ko`, `/dev/angus`)**: Boots in `2.1s`, hits Ring-0 `module_ioctl`, symbolizes `rsi` (`cmd`), captures all 3 Ring-0 `switch` constraints, and SMT-solves **`0x13370003`**, **`0x13370004`**, and **`0x13370005`** directly from the live Linux kernel.
+  - **Live `agy` agent test (`gemini-4-neon-medium`, default `core` profile + dynamic `enable_tools`) on `LK01-1`**: Completed end-to-end in **10 MCP calls with 0 errors** (`14.1s` total MCP time, `61.3k` tokens): `enable_tools(["system"])` → `start_system` → `advance(wait_for="/ $ ")` → `bp_add` → `send_bytes` → `advance` → `regs` → `disasm` → `mem` → `close`.
+
 ---
 
 ## What's Next
 
-1. **Richer real-world binaries & deeper exploration benchmarks** (non-stdin `argv`/file/parser targets, deep protocol state machines, and real script-engine/parser targets such as QuickJS).
-2. **Continued parsimony-guided ACI evaluation** on new non-stdin (`argv`/file/parser) and multi-layer protocol benchmarks while keeping the 2-workflow MCP surface lean and reliable.
+1. **Deeper Linux kernel vulnerability workflows** on `LK01-2`..`LK01-4` (heap/UAF/race), `LK02` (NULL deref), `LK03` (double-fetch), and `LK04` (race/UAF), evaluating whether additional system-mode introspection (e.g., symbol resolution for kernel modules/vmlinux or value-range queries) improves agent kernel analysis.
+2. **Continued parsimony-guided ACI evaluation** on non-stdin (`argv`/file/parser), multi-layer protocol, and system-mode benchmarks while keeping the default `core` MCP surface lean and reliable.
