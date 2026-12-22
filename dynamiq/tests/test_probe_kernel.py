@@ -297,3 +297,21 @@ def test_kernel_concolic_search_tracks_base_offset_and_solves() -> None:
     assert res["input_hex"] == secret.hex()
     assert res["stats"]["iterations"] == 5  # 0000 -> 4100 -> 4142 -> 414243 -> 41424344
     assert len(session.snapshots) == 5
+
+
+def test_cfg_branch_distance_relocates_live_module_pc() -> None:
+    from dynamiq.workflows.kernel import _cfg_branch_distance
+
+    # Rizin .text at 0x080000a0, live module .text at 0xffffffffa0000000
+    delta = 0x080000A0 - 0xFFFFFFFFA0000000
+    guidance = {
+        "delta": delta,
+        "fn_list": [0x080000A0, 0x08000200],
+        "dist_map": {0x080000A0: 3, 0x08000200: 1},
+        "edge_dist": {(0x08000100, True): 2, (0x08000100, False): 9},
+        "inf": 100000,
+    }
+    assert _cfg_branch_distance(guidance, 0xFFFFFFFFA0000060, True) == 2
+    assert _cfg_branch_distance(guidance, 0xFFFFFFFFA0000060, False) == 9
+    # Fallback to enclosing function distance * 100 when opaddr is not in edge_dist
+    assert _cfg_branch_distance(guidance, 0xFFFFFFFFA00001A0, True) == 100

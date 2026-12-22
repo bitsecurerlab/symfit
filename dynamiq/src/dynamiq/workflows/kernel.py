@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import bisect
 import heapq
+import json
 import re
+import subprocess
 import time
+from pathlib import Path
 from typing import Any
 
+from dynamiq.cfg import PersistentBinaryCFG, find_rizin_binary
 from dynamiq.errors import InvalidStateError
 
 
@@ -675,23 +680,30 @@ def _build_kernel_seed(arguments: dict[str, Any]) -> bytes:
     return prefix + bytes([fill_byte]) * (input_length - len(prefix))
 
 
+def _infer_focus_module(
+    focus_module: str | None,
+    raw_targets: list[Any],
+    symbolize_at: str,
+) -> str | None:
+    if isinstance(focus_module, str) and focus_module.strip():
+        return focus_module.strip()
+    for spec in (*raw_targets, symbolize_at):
+        text = str(spec).strip()
+        m = _MOD_OFFSET_RE.match(text)
+        if m:
+            return m.group(1)
+        if ":" in text and not text.startswith(("0x", "0X")):
+            return text.split(":", 1)[0].strip()
+    return None
+
+
 def _infer_focus_range(
     session: Any,
     focus_module: str | None,
     raw_targets: list[Any],
     symbolize_at: str,
 ) -> tuple[int, int] | None:
-    mod_name = focus_module.strip() if isinstance(focus_module, str) and focus_module.strip() else None
-    if not mod_name:
-        for spec in (*raw_targets, symbolize_at):
-            text = str(spec).strip()
-            m = _MOD_OFFSET_RE.match(text)
-            if m:
-                mod_name = m.group(1)
-                break
-            if ":" in text and not text.startswith(("0x", "0X")):
-                mod_name = text.split(":", 1)[0].strip()
-                break
+    mod_name = _infer_focus_module(focus_module, raw_targets, symbolize_at)
     if not mod_name:
         return None
     try:
@@ -705,6 +717,104 @@ def _infer_focus_range(
     except Exception:  # noqa: BLE001
         return None
     return None
+
+
+def _rizin_text_vaddr(elf_path: str) -> int | None:
+    rz = find_rizin_binary()
+    if not rz:
+        return None
+    try:
+        proc = subprocess.run(
+            [rz, "-2", "-q", "-c", "iSj", elf_path],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        secs = json.loads(proc.stdout)
+        if isinstance(secs, list):
+            for sec in secs:
+                if isinstance(sec, dict) and sec.get("name") == ".text" and isinstance(sec.get("vaddr"), int):
+                    return int(sec["vaddr"])
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _load_kernel_cfg_guidance(
+    session: Any,
+    *,
+    focus_module: str | None,
+    raw_targets: list[Any],
+    symbolize_at: str,
+    target_addrs: list[int],
+) -> dict[str, Any] | None:
+    """Build/load a persistent Rizin CFG for the target .ko or vmlinux and compute goal distances."""
+    ks = getattr(session, "_kernel_symbols", None)
+    if ks is None:
+        return None
+    mod_name = _infer_focus_module(focus_module, raw_targets, symbolize_at)
+    elf_path: str | None = None
+    cfg_delta: int | None = None
+
+    if mod_name:
+        mod_path = getattr(ks, "module_paths", {}).get(mod_name)
+        if isinstance(mod_path, str) and Path(mod_path).is_file():
+            try:
+                mod_info = session._resolve_module(mod_name)
+                live_base = int(mod_info["load_base"])
+                rz_text = _rizin_text_vaddr(mod_path)
+                if live_base > 0 and rz_text is not None:
+                    elf_path = mod_path
+                    cfg_delta = rz_text - live_base
+            except Exception:  # noqa: BLE001
+                pass
+    if elf_path is None:
+        vmlinux = getattr(ks, "vmlinux_path", None)
+        if isinstance(vmlinux, str) and Path(vmlinux).is_file():
+            elf_path = vmlinux
+            cfg_delta = -int(getattr(ks, "kaslr_slide", 0) or 0)
+
+    if elf_path is None or cfg_delta is None:
+        return None
+
+    try:
+        cfg = PersistentBinaryCFG.load_or_build(elf_path)
+        if cfg is None:
+            return None
+        goal_cfg_addrs = [addr + cfg_delta for addr in target_addrs]
+        fn_list, dist_map, max_dist, edge_dist = cfg.compute_distance_map(goal_cfg_addrs)
+    except Exception:  # noqa: BLE001
+        return None
+    if not dist_map and not edge_dist:
+        return None
+    return {
+        "elf_path": elf_path,
+        "delta": cfg_delta,
+        "fn_list": fn_list,
+        "dist_map": dist_map,
+        "edge_dist": edge_dist,
+        "inf": max(max_dist + 1000, 100000),
+    }
+
+
+def _cfg_branch_distance(guidance: dict[str, Any] | None, pc_int: int, desired_taken: bool) -> int | None:
+    if guidance is None:
+        return None
+    cfg_pc = pc_int + int(guidance["delta"])
+    ed = guidance["edge_dist"].get((cfg_pc, desired_taken))
+    if ed is not None:
+        return int(ed)
+    fn_list: list[int] = guidance["fn_list"]
+    if not fn_list:
+        return None
+    idx = bisect.bisect_right(fn_list, cfg_pc) - 1
+    if idx < 0:
+        return None
+    fn_d = guidance["dist_map"].get(fn_list[idx])
+    return int(fn_d) * 100 if fn_d is not None else None
 
 
 def _apply_assignments(base: bytes, assignments: list[dict[str, Any]], base_offset: int) -> tuple[bytes, dict[int, int]]:
@@ -813,6 +923,15 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
         _maybe_pre_resolve_expr(session, symbolize_length, pre_resolved_exprs)
 
     focus_range = _infer_focus_range(session, focus_module, raw_targets, symbolize_at)
+    cfg_guidance = _load_kernel_cfg_guidance(
+        session,
+        focus_module=focus_module,
+        raw_targets=raw_targets,
+        symbolize_at=symbolize_at,
+        target_addrs=target_addrs,
+    )
+    cfg_inf = int(cfg_guidance["inf"]) if cfg_guidance else 100000
+    best_cfg_dist: int | None = None
 
     target_set = set(target_addrs)
     avoid_set = set(avoid_addrs)
@@ -823,9 +942,9 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
     if privilege is not None:
         bp_kwargs["privilege"] = int(privilege)
 
-    frontier: list[tuple[int, int, int, bytes]] = []
+    frontier: list[tuple[int, int, int, int, bytes]] = []
     seq = 0
-    heapq.heappush(frontier, (0, 0, seq, seed))
+    heapq.heappush(frontier, (cfg_inf, 0, 0, seq, seed))
     seen_inputs: set[bytes] = {seed}
     seen_edges: set[tuple[str, bool]] = set()
     attempted_flips: set[tuple[str, bool, int]] = set()
@@ -847,7 +966,7 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
                 stop_reason = "time_budget"
                 break
 
-            _, depth, _, candidate = heapq.heappop(frontier)
+            _, _, depth, _, candidate = heapq.heappop(frontier)
             iterations += 1
 
             if use_snapshot and snapshot_name and iterations > 1:
@@ -893,6 +1012,8 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
                         "unsat_solves": unsat_solves,
                         "solve_errors": solve_errors,
                         "unique_edges": len(seen_edges),
+                        "cfg_guided": cfg_guidance is not None,
+                        "best_cfg_dist": best_cfg_dist,
                         "elapsed_s": round(time.monotonic() - t0, 3),
                     },
                 }
@@ -944,6 +1065,8 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
                         "unsat_solves": unsat_solves,
                         "solve_errors": solve_errors,
                         "unique_edges": len(seen_edges),
+                        "cfg_guided": cfg_guidance is not None,
+                        "best_cfg_dist": best_cfg_dist,
                         "elapsed_s": round(time.monotonic() - t0, 3),
                     },
                 }
@@ -996,11 +1119,24 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
                 fallback.append((idx, entry))
 
             candidates_to_flip = focused if focused else fallback
+            if cfg_guidance is not None and candidates_to_flip:
+                def _flip_sort_key(pair: tuple[int, dict[str, Any]]) -> tuple[int, int]:
+                    b_idx, b_entry = pair
+                    try:
+                        pc_i = int(str(b_entry["pc"]), 0)
+                        d = _cfg_branch_distance(cfg_guidance, pc_i, not bool(b_entry.get("taken", False)))
+                    except Exception:  # noqa: BLE001
+                        d = None
+                    return (d if d is not None else cfg_inf, -b_idx)
+
+                candidates_to_flip = sorted(candidates_to_flip, key=_flip_sort_key)
+
             added_this_run = 0
             attempts_this_run = 0
             max_attempts_this_run = max(16, max_flips_per_run * 6)
             merged_patch: dict[int, int] = {}
             merged_count = 0
+            best_merged_cfg = cfg_inf
 
             for flip_idx, (idx, entry) in enumerate(candidates_to_flip):
                 if (
@@ -1032,13 +1168,25 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
                         seen_inputs.add(new_bytes)
                         added_this_run += 1
                         seq += 1
-                        # Prioritize the deepest (newest) negated branch first, plus trace depth.
+                        edge_cfg = cfg_inf
+                        if cfg_guidance is not None:
+                            try:
+                                d = _cfg_branch_distance(cfg_guidance, int(pc_str, 0), not taken)
+                                if d is not None:
+                                    edge_cfg = d
+                                    if best_cfg_dist is None or d < best_cfg_dist:
+                                        best_cfg_dist = d
+                            except ValueError:
+                                pass
+                        # Prioritize smallest CFG distance to goal, then deepest/newest branch + trace depth.
                         score = len(iter_entries) + new_edges + (2 if flip_idx == 0 else 0)
-                        heapq.heappush(frontier, (-score, -(depth + 1), seq, new_bytes))
+                        heapq.heappush(frontier, (edge_cfg, -score, -(depth + 1), seq, new_bytes))
                         # Accumulate disjoint patches for parallel merging
                         if not (set(patch) & set(merged_patch)):
                             merged_patch.update(patch)
                             merged_count += 1
+                            if edge_cfg < best_merged_cfg:
+                                best_merged_cfg = edge_cfg
                 elif status == "unsat":
                     unsat_solves += 1
                     unsat_pc_counts[pc_str] = unsat_pc_counts.get(pc_str, 0) + 1
@@ -1056,7 +1204,13 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
                     seq += 1
                     heapq.heappush(
                         frontier,
-                        (-(len(iter_entries) + new_edges + merged_count + 2), -(depth + merged_count), seq, combined_bytes),
+                        (
+                            best_merged_cfg,
+                            -(len(iter_entries) + new_edges + merged_count + 2),
+                            -(depth + merged_count),
+                            seq,
+                            combined_bytes,
+                        ),
                     )
 
             # If paused mid-syscall (e.g. avoid bp) without snapshot, drain back to shell prompt
@@ -1080,6 +1234,8 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
                 "unsat_solves": unsat_solves,
                 "solve_errors": solve_errors,
                 "unique_edges": len(seen_edges),
+                "cfg_guided": cfg_guidance is not None,
+                "best_cfg_dist": best_cfg_dist,
                 "remaining_frontier": len(frontier),
                 "elapsed_s": round(time.monotonic() - t0, 3),
             },
