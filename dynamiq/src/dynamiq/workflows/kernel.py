@@ -791,6 +791,8 @@ def _load_kernel_cfg_guidance(
     if not dist_map and not edge_dist:
         return None
     return {
+        "cfg": cfg,
+        "goal_cfg_addrs": goal_cfg_addrs,
         "elf_path": elf_path,
         "delta": cfg_delta,
         "fn_list": fn_list,
@@ -798,6 +800,51 @@ def _load_kernel_cfg_guidance(
         "edge_dist": edge_dist,
         "inf": max(max_dist + 1000, 100000),
     }
+
+
+def _merge_kernel_indirect_edges(
+    session: Any,
+    guidance: dict[str, Any] | None,
+    focus_range: tuple[int, int] | None,
+) -> int:
+    if guidance is None:
+        return 0
+    getter = getattr(session, "get_indirect_edges", None)
+    if not callable(getter):
+        return 0
+    try:
+        res = _unwrap_result(getter())
+        raw_edges = res.get("edges") or []
+    except Exception:  # noqa: BLE001
+        return 0
+    if not raw_edges:
+        return 0
+    delta = int(guidance["delta"])
+    relocated: list[dict[str, Any]] = []
+    for edge in raw_edges:
+        if not isinstance(edge, dict):
+            continue
+        try:
+            src = int(str(edge["from"]), 0)
+            dst = int(str(edge["to"]), 0)
+        except Exception:  # noqa: BLE001
+            continue
+        if focus_range is not None and not (focus_range[0] <= src < focus_range[1]):
+            continue
+        relocated.append({"from": hex(src + delta), "to": hex(dst + delta), "kind": edge.get("kind", "icall")})
+    if not relocated:
+        return 0
+    try:
+        added = int(guidance["cfg"].merge_indirect_edges(relocated))
+        if added > 0:
+            fn_list, dist_map, max_dist, edge_dist = guidance["cfg"].compute_distance_map(guidance["goal_cfg_addrs"])
+            guidance["fn_list"] = fn_list
+            guidance["dist_map"] = dist_map
+            guidance["edge_dist"] = edge_dist
+            guidance["inf"] = max(max_dist + 1000, 100000)
+        return added
+    except Exception:  # noqa: BLE001
+        return 0
 
 
 def _cfg_branch_distance(guidance: dict[str, Any] | None, pc_int: int, desired_taken: bool) -> int | None:
@@ -947,7 +994,7 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
     heapq.heappush(frontier, (cfg_inf, 0, 0, seq, seed))
     seen_inputs: set[bytes] = {seed}
     seen_edges: set[tuple[str, bool]] = set()
-    attempted_flips: set[tuple[str, bool, int]] = set()
+    attempted_flips: set[tuple[str, bool, str]] = set()
     unsat_pc_counts: dict[str, int] = {}
 
     iterations = 0
@@ -955,6 +1002,7 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
     sat_solves = 0
     unsat_solves = 0
     solve_errors = 0
+    dynamic_icalls_added = 0
     last_solve_error: str | None = None
     best_input = seed
     best_depth = -1
@@ -1014,6 +1062,7 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
                         "unique_edges": len(seen_edges),
                         "cfg_guided": cfg_guidance is not None,
                         "best_cfg_dist": best_cfg_dist,
+                        "dynamic_icalls_added": dynamic_icalls_added,
                         "elapsed_s": round(time.monotonic() - t0, 3),
                     },
                 }
@@ -1067,6 +1116,7 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
                         "unique_edges": len(seen_edges),
                         "cfg_guided": cfg_guidance is not None,
                         "best_cfg_dist": best_cfg_dist,
+                        "dynamic_icalls_added": dynamic_icalls_added,
                         "elapsed_s": round(time.monotonic() - t0, 3),
                     },
                 }
@@ -1091,6 +1141,9 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
                 best_depth = len(iter_entries)
                 best_input = candidate
 
+            if cfg_guidance is not None:
+                dynamic_icalls_added += _merge_kernel_indirect_edges(session, cfg_guidance, focus_range)
+
             # Select candidate branches to flip (focus module first, newest first)
             focused: list[tuple[int, dict[str, Any]]] = []
             fallback: list[tuple[int, dict[str, Any]]] = []
@@ -1103,7 +1156,8 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
                 if not pc_str or not label:
                     continue
                 taken = bool(entry.get("taken", False))
-                flip_key = (pc_str, not taken, idx)
+                ctx_key = str(entry.get("context") or f"d{idx}").lower()
+                flip_key = (pc_str, not taken, ctx_key)
                 if flip_key in attempted_flips:
                     continue
                 if unsat_pc_counts.get(pc_str, 0) >= _UNSAT_PC_CIRCUIT_BREAKER:
@@ -1148,7 +1202,8 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
                     break
                 pc_str = str(entry["pc"]).lower()
                 taken = bool(entry.get("taken", False))
-                flip_key = (pc_str, not taken, idx)
+                ctx_key = str(entry.get("context") or f"d{idx}").lower()
+                flip_key = (pc_str, not taken, ctx_key)
                 attempted_flips.add(flip_key)
                 attempts_this_run += 1
                 solves += 1
@@ -1236,6 +1291,7 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
                 "unique_edges": len(seen_edges),
                 "cfg_guided": cfg_guidance is not None,
                 "best_cfg_dist": best_cfg_dist,
+                "dynamic_icalls_added": dynamic_icalls_added,
                 "remaining_frontier": len(frontier),
                 "elapsed_s": round(time.monotonic() - t0, 3),
             },

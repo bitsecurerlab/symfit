@@ -222,7 +222,7 @@ void helper_ia_tb_start(CPUX86State *env, target_ulong pc)
     ia_on_basic_block_executed(cs, pc);
 }
 
-#ifdef CONFIG_USER_ONLY
+#if defined(CONFIG_USER_ONLY) || defined(CONFIG_SOFTMMU)
 void helper_ia_record_indirect(CPUX86State *env, target_ulong from_pc,
                                target_ulong to_pc, uint32_t is_call)
 {

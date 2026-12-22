@@ -52,6 +52,7 @@ typedef struct IADfsanLabelInfo {
 
 typedef struct IAPathConstraintEntry {
     uint64_t pc;
+    uint64_t context;
     dfsan_label label;
     bool taken;
     bool exportable;
@@ -148,6 +149,23 @@ extern void __attribute__((weak)) dfsan_clear_taint_pc_filter(void);
 #define IA_EXPR_MAX_DEPTH 24
 #define IA_MAX_BREAKPOINTS 256
 #define IA_MAX_SYMBOLIZE_BYTES 65536
+#define IA_INDIRECT_EDGE_SLOTS 8192
+#define IA_INDIRECT_EDGE_MAX 4096
+#define IA_CALLSTACK_MAX 64
+
+typedef struct IAIndirectEdgeSlot {
+    uint64_t from_pc;
+    uint64_t to_pc;
+    uint8_t is_call;
+    uint8_t used;
+} IAIndirectEdgeSlot;
+
+typedef struct IACallFrame {
+    uint64_t callsite_pc;
+    uint64_t ret_pc;
+    uint64_t sp;
+    uint64_t hash;
+} IACallFrame;
 #define IA_EXPR_MAX_CHARS 2048
 
 typedef struct IAState {
@@ -240,10 +258,15 @@ typedef struct IAState {
     */
     GArray *path_constraints;
     uint64_t symbolic_value_next_offset;
+    IAIndirectEdgeSlot indirect_edges[IA_INDIRECT_EDGE_SLOTS];
+    size_t indirect_edges_count;
     QemuThread server_thread;
 } IAState;
 
 static __thread uint64_t ia_insn_pc;
+static __thread IACallFrame ia_callstack[IA_CALLSTACK_MAX];
+static __thread size_t ia_callstack_depth;
+static __thread uint64_t ia_callstack_hash;
 
 uint64_t ia_get_current_insn_pc(uint64_t fallback_pc)
 {
@@ -707,12 +730,15 @@ static QDict *ia_make_symbolic_label_entry_with_taken(dfsan_label label, bool ta
 }
 
 static void ia_append_path_constraint_entry(QList *entries, uint64_t pc,
-                                            dfsan_label label, bool taken, bool exportable)
+                                            dfsan_label label, bool taken,
+                                            bool exportable, uint64_t context)
 {
     QDict *entry = ia_make_symbolic_label_entry(label);
     g_autofree char *pc_hex = g_strdup_printf("0x%" PRIx64, pc);
+    g_autofree char *ctx_hex = g_strdup_printf("0x%" PRIx64, context);
 
     qdict_put_str(entry, "pc", pc_hex);
+    qdict_put_str(entry, "context", ctx_hex);
     qdict_put_bool(entry, "taken", taken);
     qdict_put_bool(entry, "exportable", exportable);
     qlist_append(entries, entry);
@@ -1660,7 +1686,38 @@ static QDict *ia_handle_capabilities(int64_t id)
     qdict_put_bool(caps, "breakpoints", true);
     qdict_put_bool(caps, "breakpoint_conditions", true);
     qdict_put_int(caps, "max_symbolize_bytes", IA_MAX_SYMBOLIZE_BYTES);
+    qdict_put_bool(caps, "indirect_edges", true);
+    qdict_put_bool(caps, "branch_calling_context", true);
     qdict_put(result, "capabilities", caps);
+    return ia_make_ok_response(id, result);
+}
+
+static QDict *ia_handle_get_indirect_edges(int64_t id)
+{
+    QDict *result = qdict_new();
+    QList *edges = qlist_new();
+    size_t i;
+
+    qemu_mutex_lock(&ia_state.lock);
+    for (i = 0; i < IA_INDIRECT_EDGE_SLOTS; i++) {
+        if (!ia_state.indirect_edges[i].used) {
+            continue;
+        }
+        QDict *entry = qdict_new();
+        g_autofree char *from_hex = g_strdup_printf(
+            "0x%" PRIx64, ia_state.indirect_edges[i].from_pc);
+        g_autofree char *to_hex = g_strdup_printf(
+            "0x%" PRIx64, ia_state.indirect_edges[i].to_pc);
+        qdict_put_str(entry, "from", from_hex);
+        qdict_put_str(entry, "to", to_hex);
+        qdict_put_str(entry, "kind",
+                      ia_state.indirect_edges[i].is_call ? "icall" : "ijmp");
+        qlist_append(edges, entry);
+    }
+    qdict_put_int(result, "count", ia_state.indirect_edges_count);
+    qemu_mutex_unlock(&ia_state.lock);
+
+    qdict_put(result, "edges", edges);
     return ia_make_ok_response(id, result);
 }
 
@@ -3184,7 +3241,8 @@ static QDict *ia_handle_get_recent_path_constraints(int64_t id, QDict *params)
         IAPathConstraintEntry *entry =
             &g_array_index(ia_state.path_constraints, IAPathConstraintEntry, idx);
         ia_append_path_constraint_entry(entries,
-                                        entry->pc, entry->label, entry->taken, entry->exportable);
+                                        entry->pc, entry->label, entry->taken,
+                                        entry->exportable, entry->context);
     }
     qemu_mutex_unlock(&ia_state.lock);
 
@@ -4730,6 +4788,9 @@ static QDict *ia_dispatch_request(QDict *request)
     if (strcmp(method, "get_recent_path_constraints") == 0) {
         return ia_handle_get_recent_path_constraints(id, params);
     }
+    if (strcmp(method, "get_indirect_edges") == 0) {
+        return ia_handle_get_indirect_edges(id);
+    }
     if (strcmp(method, "solve_path_constraint") == 0) {
         return ia_handle_solve_path_constraint(id, params);
     }
@@ -5234,6 +5295,7 @@ void symsan_record_path_constraint(uint64_t pc, dfsan_label label, bool taken)
     }
 
     entry.pc = pc;
+    entry.context = ia_rpc_get_calling_context();
     entry.label = label;
     entry.taken = taken;
     entry.exportable = dfsan_get_branch_direction != NULL &&
@@ -5390,4 +5452,126 @@ static void ia_update_active_flag_locked(void)
     if (was_active != active && ia_state.current_cpu) {
         tb_flush(ia_state.current_cpu);
     }
+}
+
+static inline uint64_t ia_mix64(uint64_t x)
+{
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+void ia_rpc_record_indirect_branch(uint64_t from_pc, uint64_t to_pc, bool is_call)
+{
+    uint64_t h;
+    size_t idx, probe;
+    uint8_t call_flag = is_call ? 1 : 0;
+
+    if (!ia_state.enabled || from_pc == 0 || to_pc == 0) {
+        return;
+    }
+
+    h = (from_pc * 0x9e3779b97f4a7c15ULL) ^ (to_pc * 0xbf58476d1ce4e5b9ULL);
+    idx = (size_t)((h >> 51) & (IA_INDIRECT_EDGE_SLOTS - 1));
+
+    /* Lock-free fast path: already recorded in this VM session. */
+    for (probe = 0; probe < 16; probe++) {
+        size_t slot = (idx + probe) & (IA_INDIRECT_EDGE_SLOTS - 1);
+        uint8_t used = atomic_read(&ia_state.indirect_edges[slot].used);
+        if (!used) {
+            break;
+        }
+        if (ia_state.indirect_edges[slot].from_pc == from_pc &&
+            ia_state.indirect_edges[slot].to_pc == to_pc &&
+            ia_state.indirect_edges[slot].is_call == call_flag) {
+            return;
+        }
+    }
+
+    if (atomic_read(&ia_state.indirect_edges_count) >= IA_INDIRECT_EDGE_MAX) {
+        return;
+    }
+
+    qemu_mutex_lock(&ia_state.lock);
+    if (ia_state.indirect_edges_count < IA_INDIRECT_EDGE_MAX) {
+        for (probe = 0; probe < IA_INDIRECT_EDGE_SLOTS; probe++) {
+            size_t slot = (idx + probe) & (IA_INDIRECT_EDGE_SLOTS - 1);
+            if (!ia_state.indirect_edges[slot].used) {
+                ia_state.indirect_edges[slot].from_pc = from_pc;
+                ia_state.indirect_edges[slot].to_pc = to_pc;
+                ia_state.indirect_edges[slot].is_call = call_flag;
+                atomic_set(&ia_state.indirect_edges[slot].used, 1);
+                ia_state.indirect_edges_count++;
+                break;
+            }
+            if (ia_state.indirect_edges[slot].from_pc == from_pc &&
+                ia_state.indirect_edges[slot].to_pc == to_pc &&
+                ia_state.indirect_edges[slot].is_call == call_flag) {
+                break;
+            }
+        }
+    }
+    qemu_mutex_unlock(&ia_state.lock);
+}
+
+void ia_rpc_record_call(uint64_t callsite_pc, uint64_t ret_pc, uint64_t sp,
+                        bool pushed_ret)
+{
+    uint64_t parent_hash;
+    uint64_t new_hash;
+
+    if (!ia_state.enabled) {
+        return;
+    }
+
+    if (pushed_ret) {
+        while (ia_callstack_depth > 0 &&
+               ia_callstack[ia_callstack_depth - 1].sp <= sp) {
+            ia_callstack_depth--;
+        }
+    } else {
+        while (ia_callstack_depth > 0 &&
+               ia_callstack[ia_callstack_depth - 1].sp < sp) {
+            ia_callstack_depth--;
+        }
+    }
+
+    parent_hash = ia_callstack_depth > 0 ?
+                  ia_callstack[ia_callstack_depth - 1].hash : 0;
+    new_hash = ia_mix64(parent_hash ^ ia_mix64(callsite_pc));
+
+    if (ia_callstack_depth < IA_CALLSTACK_MAX) {
+        ia_callstack[ia_callstack_depth].callsite_pc = callsite_pc;
+        ia_callstack[ia_callstack_depth].ret_pc = ret_pc;
+        ia_callstack[ia_callstack_depth].sp = sp;
+        ia_callstack[ia_callstack_depth].hash = new_hash;
+        ia_callstack_depth++;
+    }
+    ia_callstack_hash = new_hash;
+}
+
+void ia_rpc_record_ret(uint64_t ret_pc, uint64_t sp)
+{
+    if (!ia_state.enabled || ia_callstack_depth == 0) {
+        return;
+    }
+
+    while (ia_callstack_depth > 0 &&
+           ia_callstack[ia_callstack_depth - 1].sp < sp) {
+        ia_callstack_depth--;
+    }
+    if (ia_callstack_depth > 0 &&
+        ia_callstack[ia_callstack_depth - 1].sp == sp &&
+        ia_callstack[ia_callstack_depth - 1].ret_pc == ret_pc) {
+        ia_callstack_depth--;
+    }
+
+    ia_callstack_hash = ia_callstack_depth > 0 ?
+                        ia_callstack[ia_callstack_depth - 1].hash : 0;
+}
+
+uint64_t ia_rpc_get_calling_context(void)
+{
+    return ia_callstack_hash;
 }

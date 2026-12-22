@@ -70,7 +70,10 @@ def test_live_probe_kernel_concrete_miss_and_symbolic_hit() -> None:
         boot = s.session.advance("continue", timeout=60.0, wait_for=PROMPT)["result"]
         assert boot["matched"], boot
 
-        # 1. Negative control (all-zero input): completes without hitting goal
+        # 1. Zero indirect-edge overhead during concrete boot
+        assert s.session.get_indirect_edges()["result"]["count"] == 0
+
+        # 2. Negative control (all-zero input): completes without hitting goal
         miss = s.probe_kernel(
             trigger_command="feed {input_hex}",
             input_hex=zero_hex,
@@ -82,7 +85,7 @@ def test_live_probe_kernel_concrete_miss_and_symbolic_hit() -> None:
         assert miss["stop_reason"] == "completed", miss
         assert "status=aborted" in miss["stdout"], miss
 
-        # 2. Full symbolic probe in ONE call: entry bp -> symbolize 400B buffer -> hit goal + constraints + bt
+        # 3. Full symbolic probe in ONE call: entry bp -> symbolize 400B buffer -> hit goal + constraints + bt
         hit = s.probe_kernel(
             trigger_command="feed {input_hex}",
             input_hex=witness_hex,
@@ -99,6 +102,7 @@ def test_live_probe_kernel_concrete_miss_and_symbolic_hit() -> None:
         assert hit["stop_reason"] == "target", hit
         assert hit["symbolized"]["size"] == len(witness_hex) // 2
         assert hit["constraint_count"] > 0, hit
+        assert any(isinstance(c, dict) and c.get("context") not in (None, "", "0x0") for c in hit["constraints"])
         assert int(hit["registers"]["cpl"], 16) == 0
         frame_syms = [f.get("symbol") or "" for f in hit["backtrace"]]
         assert any("[target]" in sym for sym in frame_syms), hit["backtrace"]

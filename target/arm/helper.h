@@ -59,8 +59,6 @@ DEF_HELPER_1(check_breakpoints, void, env)
 #if defined(CONFIG_USER_ONLY) || defined(CONFIG_SOFTMMU)
 DEF_HELPER_2(ia_tb_start, void, env, tl)
 DEF_HELPER_2(ia_insn_start, void, env, tl)
-#endif
-#ifdef CONFIG_USER_ONLY
 DEF_HELPER_4(ia_record_indirect, void, env, tl, tl, i32)
 DEF_HELPER_3(ia_record_call, void, env, tl, tl)
 DEF_HELPER_2(ia_record_ret, void, env, tl)

@@ -5106,7 +5106,10 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             tcg_gen_movi_tl(s->T1, next_eip);
             // gen_helper_symsan_notify_call(s->T1);
             gen_push_v(s, s->T1);
-#ifdef CONFIG_USER_ONLY
+#if defined(CONFIG_USER_ONLY) || defined(CONFIG_SOFTMMU)
+#ifdef CONFIG_SOFTMMU
+            if (second_ccache_flag)
+#endif
             {
                 TCGv tmp_from = tcg_const_tl(s->pc_start);
                 TCGv tmp_ret = tcg_const_tl(next_eip);
@@ -5145,7 +5148,10 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             if (dflag == MO_16) {
                 tcg_gen_ext16u_tl(s->T0, s->T0);
             }
-#ifdef CONFIG_USER_ONLY
+#if defined(CONFIG_USER_ONLY) || defined(CONFIG_SOFTMMU)
+#ifdef CONFIG_SOFTMMU
+            if (second_ccache_flag)
+#endif
             {
                 TCGv tmp_from = tcg_const_tl(s->pc_start);
                 TCGv_i32 tmp_call = tcg_const_i32(0);
@@ -6582,8 +6588,13 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         val = x86_ldsw_code(env, s);
         ot = gen_pop_T0(s);
         gen_stack_update(s, val + (1 << ot));
-#ifdef CONFIG_USER_ONLY
-        gen_helper_ia_record_ret(cpu_env, s->T0);
+#if defined(CONFIG_USER_ONLY) || defined(CONFIG_SOFTMMU)
+#ifdef CONFIG_SOFTMMU
+        if (second_ccache_flag)
+#endif
+        {
+            gen_helper_ia_record_ret(cpu_env, s->T0);
+        }
 #endif
         //if(second_ccache_flag) {
             // gen_helper_symsan_notify_return(s->T0);
@@ -6601,8 +6612,13 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
         }
         ot = gen_pop_T0(s);
         gen_pop_update(s, ot);
-#ifdef CONFIG_USER_ONLY
-        gen_helper_ia_record_ret(cpu_env, s->T0);
+#if defined(CONFIG_USER_ONLY) || defined(CONFIG_SOFTMMU)
+#ifdef CONFIG_SOFTMMU
+        if (second_ccache_flag)
+#endif
+        {
+            gen_helper_ia_record_ret(cpu_env, s->T0);
+        }
 #endif
         //if(second_ccache_flag) {
             // gen_helper_symsan_notify_return(s->T0);
@@ -6676,8 +6692,12 @@ static target_ulong disas_insn(DisasContext *s, CPUState *cpu)
             tcg_gen_movi_tl(s->T0, next_eip);
             // gen_helper_symsan_notify_call(s->T0);
             gen_push_v(s, s->T0);
-#ifdef CONFIG_USER_ONLY
-            if (tval != next_eip) {
+#if defined(CONFIG_USER_ONLY) || defined(CONFIG_SOFTMMU)
+            if (tval != next_eip
+#ifdef CONFIG_SOFTMMU
+                && second_ccache_flag
+#endif
+            ) {
                 TCGv tmp_from = tcg_const_tl(s->pc_start);
                 TCGv tmp_ret = tcg_const_tl(next_eip);
                 gen_helper_ia_record_call(cpu_env, tmp_from, tmp_ret);
