@@ -16,7 +16,8 @@
 - **Kernel inspection & symbolic analysis:**
   - Read or patch physical memory with `address_space: "physical"` on `mem` / `mem_write` (virtual addresses walk guest page tables passively without faulting).
   - Inspect privileged CPU state via `regs` (`cr0`..`cr4`, `cpl`, `cs`, `ss`, `fs_base`, `gs_base`, `kernelgsbase`, `efer`, `rflags` on x86-64; `ttbr0_el1`, `ttbr1_el1`, `tpidr_el0`, `tpidr_el1`, `vbar_el1`, `el` on AArch64).
-  - Set kernel breakpoints with `bp_add` + `advance {"mode":"continue"}` or `advance {"mode":"continue", "until_any_address":["0x..."]}`.
+  - Kernel breakpoints from `bp_add` are persistent and armed in the VM. They fire on any `advance {"mode":"continue"}`, including `wait_for` serial waits (`stop_reason: "breakpoint"`), and continuing from the breakpoint PC does not re-trap. Restrict a breakpoint with `privilege` (x86 CPL: `0` kernel, `3` user; AArch64 EL) and/or `root` (the `cr3`/`ttbr0_el1` value from `regs`) to stop in one process only.
+  - `symbolize_mem` accepts up to 64 KiB in one call. Above 256 bytes the per-byte label list is omitted (`bytes_omitted: true`).
   - When using symbolic taint inside a live OS kernel, enable `symbolic` and use `constraint_pc_filter` (an **exclusion** denylist) to suppress noisy address ranges such as unrelated kernel IRQ/allocator helpers while keeping the target module symbolic.
 
 ## Execution Tracing (`trace_*`)

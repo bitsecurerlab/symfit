@@ -245,7 +245,12 @@ void helper_ia_record_ret(CPUX86State *env, target_ulong ret_pc)
 
 void helper_ia_insn_start(CPUX86State *env, target_ulong pc)
 {
+#ifdef CONFIG_SOFTMMU
+    extern bool ia_breakpoints_armed;
+    if (!atomic_read(&ia_instrumentation_active) && !atomic_read(&ia_breakpoints_armed)) {
+#else
     if (!atomic_read(&ia_instrumentation_active)) {
+#endif
         return;
     }
 

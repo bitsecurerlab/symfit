@@ -101,13 +101,15 @@ class QemuSystemInstrumentedBackend:
             read_registers=True,
             read_memory=True,
             disassemble=True,
-            list_memory_maps=True,
+            # Authoritative values come from the RPC capabilities handshake;
+            # defaults must not claim features softmmu lacks.
+            list_memory_maps=False,
             take_snapshot=True,
             restore_snapshot=True,
             trace_basic_block=True,
-            trace_branch=True,
-            trace_memory=True,
-            trace_syscall=True,
+            trace_branch=False,
+            trace_memory=False,
+            trace_syscall=False,
             run_until_address=True,
             single_step=True,
             watchpoints=True,
@@ -404,14 +406,34 @@ class QemuSystemInstrumentedBackend:
         self._record_stop_transition("break_at_addresses", before_status, before_pc)
         return self._response(result, refresh_live_status=False)
 
-    def set_breakpoints(self, addresses: list[str]) -> dict[str, Any]:
+    def set_breakpoints(
+        self,
+        addresses: list[str],
+        conditions: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Replace the persistent breakpoint set (armed in TCG; survives resumes).
+
+        conditions maps an address to {"root": cr3/ttbr0, "privilege": CPL/EL}.
+        """
         self._require_started()
         if self._instrumentation_rpc is None:
             raise UnsupportedOperationError("backend does not have an instrumentation RPC channel configured")
 
         normalized = [str(item).strip() for item in addresses if str(item).strip()]
+        if conditions:
+            params: dict[str, Any] = {"breakpoints": []}
+            for addr in normalized:
+                entry: dict[str, Any] = {"address": addr}
+                cond = conditions.get(addr) or conditions.get(hex(int(addr, 16))) or {}
+                if cond.get("root") is not None:
+                    entry["root"] = str(cond["root"])
+                if cond.get("privilege") is not None:
+                    entry["privilege"] = int(cond["privilege"])
+                params["breakpoints"].append(entry)
+        else:
+            params = {"addresses": normalized}
         try:
-            result = self._rpc_request("set_breakpoints", {"addresses": normalized})
+            result = self._rpc_request("set_breakpoints", params)
         except Exception as exc:
             msg = str(exc).lower()
             if (
@@ -1494,6 +1516,10 @@ class QemuSystemInstrumentedBackend:
         if "watchpoint" in payload:
             watchpoint = payload.get("watchpoint")
             self._state["watchpoint"] = dict(watchpoint) if isinstance(watchpoint, dict) else None
+        breakpoint = payload.get("breakpoint")
+        if isinstance(breakpoint, dict) and isinstance(breakpoint.get("address"), str):
+            # The stop PC of a breakpoint hit is exact; query_status carries no pc.
+            self._state["pc"] = breakpoint["address"]
 
     def _apply_trace_status(self, payload: dict[str, Any]) -> None:
         if not isinstance(payload, dict):

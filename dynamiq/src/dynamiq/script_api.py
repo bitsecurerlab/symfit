@@ -351,9 +351,12 @@ class ScriptSession:
         module: str | None = None,
         offset: int | str | None = None,
         symbol: str | None = None,
+        root: int | str | None = None,
+        privilege: int | None = None,
     ) -> dict[str, Any]:
         """
         Add breakpoint by absolute address, module-relative offset, or symbol.
+        System mode: root (cr3/ttbr0_el1) and privilege (CPL/EL) restrict where it fires.
 
         Args:
             address: Absolute address for breakpoint (hex or decimal string)
@@ -372,6 +375,8 @@ class ScriptSession:
             module=module,
             offset=offset,
             symbol=symbol,
+            **({"root": root} if root is not None else {}),
+            **({"privilege": privilege} if privilege is not None else {}),
         )
 
     def bp_del(self, address: str) -> dict[str, Any]:

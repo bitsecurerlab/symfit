@@ -41,13 +41,15 @@ def test_system_backend_default_capabilities() -> None:
     assert caps.read_registers is True
     assert caps.read_memory is True
     assert caps.disassemble is True
-    assert caps.list_memory_maps is True
+    # softmmu has no /proc-style maps or branch/memory/syscall tracing; the
+    # defaults must not overclaim before the RPC handshake corrects them.
+    assert caps.list_memory_maps is False
     assert caps.take_snapshot is True
     assert caps.restore_snapshot is True
     assert caps.trace_basic_block is True
-    assert caps.trace_branch is True
-    assert caps.trace_memory is True
-    assert caps.trace_syscall is True
+    assert caps.trace_branch is False
+    assert caps.trace_memory is False
+    assert caps.trace_syscall is False
     assert caps.run_until_address is True
     assert caps.single_step is True
     assert caps.watchpoints is True
@@ -257,3 +259,50 @@ def test_bp_run_steps_past_current_breakpoint_before_continuing() -> None:
     assert calls[0] == ("step", 1)
     assert calls[1][0] == "break_at_addresses"
     assert resp["result"]["matched_address"] == "0x40080124"
+
+
+def test_system_set_breakpoints_sends_conditions_when_present() -> None:
+    sent: list[tuple[str, object]] = []
+
+    class _FakeRpc:
+        def request(self, method: str, params=None, timeout: float = 5.0):
+            sent.append((method, params))
+            return {"breakpoints": [], "count": 2}
+
+    backend = QemuSystemInstrumentedBackend(instrumentation_rpc_client=_FakeRpc())
+    backend._started = True
+    backend.set_breakpoints(["0x1000"])
+    backend.set_breakpoints(["0x1000", "0x2000"], conditions={"0x2000": {"root": "0x7e3000", "privilege": 0}})
+    assert sent[0] == ("set_breakpoints", {"addresses": ["0x1000"]})
+    assert sent[1] == ("set_breakpoints", {"breakpoints": [
+        {"address": "0x1000"},
+        {"address": "0x2000", "root": "0x7e3000", "privilege": 0},
+    ]})
+
+
+def test_system_status_breakpoint_stop_sets_exact_pc() -> None:
+    backend = QemuSystemInstrumentedBackend()
+    backend._apply_runtime_status({"status": "paused", "stop_reason": "breakpoint",
+                                   "breakpoint": {"address": "0xffffffffa00005f0"}})
+    assert backend._state["stop_reason"] == "breakpoint"
+    assert backend._state["pc"] == "0xffffffffa00005f0"
+
+
+def test_session_bp_add_forwards_conditions_to_backend() -> None:
+    from dynamiq.session import AnalysisSession
+
+    calls: list[tuple[list[str], object]] = []
+
+    class _Backend:
+        def set_breakpoints(self, addresses, conditions=None):  # noqa: ANN001
+            calls.append((list(addresses), conditions))
+            return {"state": {}, "result": {}}
+
+    session = AnalysisSession(backend=_Backend())
+    session.bp_add("0x1000")
+    out = session.bp_add("0x2000", root="0x7e3000", privilege=0)
+    assert calls[0] == (["0x1000"], None)
+    assert calls[1] == (["0x1000", "0x2000"], {"0x2000": {"root": "0x7e3000", "privilege": 0}})
+    assert out["result"]["condition"] == {"root": "0x7e3000", "privilege": 0}
+    session.bp_del("0x2000")
+    assert calls[-1] == (["0x1000"], None)

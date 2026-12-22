@@ -116,10 +116,7 @@ def main() -> int:
             buf_ptr = int.from_bytes(bytes.fromhex(mem.get("bytes", mem.get("data", ""))), "little")
             buf_len = int.from_bytes(bytes.fromhex(lmem.get("bytes", lmem.get("data", ""))), "little")
             out["input_buffer"] = {"address": hex(buf_ptr), "length": buf_len}
-            # softmmu symbolize_memory caps a call at 256 bytes; chunk it.
-            for off in range(0, buf_len, 256):
-                step(f"symbolize_mem(input+{off})", s.symbolize_memory, hex(buf_ptr + off),
-                     min(256, buf_len - off), f"input_{off}")
+            step("symbolize_mem(input)", s.symbolize_memory, hex(buf_ptr), buf_len, "input")
             hit = result(step("bp_run", s.bp_run, timeout=60.0))
             pc = int(str(s.pc), 16) if s.pc else None
             pcs = result(step("recent_path_constraints", s.recent_path_constraints, 64))

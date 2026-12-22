@@ -146,6 +146,8 @@ extern void __attribute__((weak)) dfsan_clear_taint_pc_filter(void);
 #pragma GCC diagnostic pop
 
 #define IA_EXPR_MAX_DEPTH 24
+#define IA_MAX_BREAKPOINTS 256
+#define IA_MAX_SYMBOLIZE_BYTES 65536
 #define IA_EXPR_MAX_CHARS 2048
 
 typedef struct IAState {
@@ -210,6 +212,21 @@ typedef struct IAState {
     uint64_t last_block_pc;
     uint64_t last_insn_pc;
     uint64_t last_matched_pc;
+    /* Persistent breakpoints: survive resumes until replaced/cleared. Only
+     * instructions at these PCs get the stop hook when no other
+     * instrumentation is active, so armed breakpoints cost ~nothing. */
+    struct {
+        uint64_t address;
+        uint64_t root;      /* cr3 / ttbr0_el1 page-table root, 0 = any */
+        int privilege;      /* x86 CPL / AArch64 EL, -1 = any */
+    } breakpoints[IA_MAX_BREAKPOINTS];
+    size_t breakpoint_count;
+    bool breakpoint_matched;
+    uint64_t breakpoint_hit_pc;
+    /* The instruction a CPU stopped at must not re-trigger a breakpoint on
+     * the first execution after resuming (GDB continue semantics). */
+    uint64_t resume_skip_pc;
+    CPUState *resume_skip_cpu;
     FILE *trace_file;
     char *trace_path;
     uint64_t trace_seq;
@@ -238,6 +255,7 @@ static IAState ia_state = {
 };
 
 bool ia_instrumentation_active = false; // To prevent performance penalty
+bool ia_breakpoints_armed = false; /* read lock-free by translators/helpers */
 static void ia_update_active_flag_locked(void); // Function declaration for active flag updater
 
 static QDict *ia_make_error_response(int64_t id, const char *code,
@@ -345,6 +363,9 @@ static void ia_init_primitives_once(void)
 
 static void ia_softmmu_vm_start(void)
 {
+    qemu_mutex_lock(&ia_state.lock);
+    ia_state.breakpoint_matched = false;
+    qemu_mutex_unlock(&ia_state.lock);
     qemu_mutex_lock_iothread();
     vm_start();
     qemu_mutex_unlock_iothread();
@@ -1302,6 +1323,218 @@ static bool ia_copy_requested_names(QList *names, const char **out_names,
     return true;
 }
 
+/* Page-table root and privilege level of a CPU, for breakpoint conditions. */
+static void ia_cpu_context(CPUState *cpu, uint64_t *root, int *privilege)
+{
+#if defined(TARGET_X86_64) || defined(TARGET_I386)
+    CPUX86State *env = (CPUX86State *)cpu->env_ptr;
+    *root = env->cr[3] & ~0xfffULL;
+    *privilege = env->hflags & HF_CPL_MASK;
+#elif defined(TARGET_AARCH64)
+    CPUARMState *env = (CPUARMState *)cpu->env_ptr;
+    *root = env->cp15.ttbr0_el[1] & 0x0000fffffffff000ULL;
+    *privilege = arm_current_el(env);
+#else
+    *root = 0;
+    *privilege = -1;
+#endif
+}
+
+static bool ia_breakpoint_matches_locked(CPUState *cpu, uint64_t pc)
+{
+    size_t i;
+    bool have_ctx = false;
+    uint64_t root = 0;
+    int privilege = -1;
+
+    for (i = 0; i < ia_state.breakpoint_count; i++) {
+        if (ia_state.breakpoints[i].address != pc) {
+            continue;
+        }
+        if (ia_state.breakpoints[i].root || ia_state.breakpoints[i].privilege >= 0) {
+            if (!have_ctx) {
+                ia_cpu_context(cpu, &root, &privilege);
+                have_ctx = true;
+            }
+            if (ia_state.breakpoints[i].root &&
+                (ia_state.breakpoints[i].root & ~0xfffULL) != root) {
+                continue;
+            }
+            if (ia_state.breakpoints[i].privilege >= 0 &&
+                ia_state.breakpoints[i].privilege != privilege) {
+                continue;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+/* Translation-time query: does this PC need the stop hook for a breakpoint? */
+bool ia_rpc_is_breakpoint_pc(uint64_t pc)
+{
+    size_t i;
+    bool found = false;
+
+    if (!atomic_read(&ia_breakpoints_armed)) {
+        return false;
+    }
+    qemu_mutex_lock(&ia_state.lock);
+    for (i = 0; i < ia_state.breakpoint_count; i++) {
+        if (ia_state.breakpoints[i].address == pc) {
+            found = true;
+            break;
+        }
+    }
+    qemu_mutex_unlock(&ia_state.lock);
+    return found;
+}
+
+static void ia_put_breakpoint_stop_locked(QDict *result)
+{
+    if (ia_state.breakpoint_matched) {
+        QDict *bp = qdict_new();
+        g_autofree char *pc_hex = g_strdup_printf("0x%" PRIx64, ia_state.breakpoint_hit_pc);
+
+        qdict_put_str(result, "stop_reason", "breakpoint");
+        qdict_put_str(bp, "address", pc_hex);
+        qdict_put(result, "breakpoint", bp);
+    }
+}
+
+static QDict *ia_breakpoint_list_locked(void)
+{
+    QDict *result = qdict_new();
+    QList *list = qlist_new();
+    size_t i;
+
+    for (i = 0; i < ia_state.breakpoint_count; i++) {
+        QDict *bp = qdict_new();
+        g_autofree char *addr_hex = g_strdup_printf("0x%" PRIx64, ia_state.breakpoints[i].address);
+
+        qdict_put_str(bp, "address", addr_hex);
+        if (ia_state.breakpoints[i].root) {
+            g_autofree char *root_hex = g_strdup_printf("0x%" PRIx64, ia_state.breakpoints[i].root);
+            qdict_put_str(bp, "root", root_hex);
+        }
+        if (ia_state.breakpoints[i].privilege >= 0) {
+            qdict_put_int(bp, "privilege", ia_state.breakpoints[i].privilege);
+        }
+        qlist_append(list, bp);
+    }
+    qdict_put(result, "breakpoints", list);
+    qdict_put_int(result, "count", ia_state.breakpoint_count);
+    return result;
+}
+
+static bool ia_parse_u64_field(QDict *d, const char *key, uint64_t *out)
+{
+    QObject *obj = qdict_get(d, key);
+    QString *str;
+    QNum *num;
+    int64_t v;
+
+    if (!obj) {
+        return false;
+    }
+    str = qobject_to(QString, obj);
+    if (str) {
+        return qemu_strtou64(qstring_get_str(str), NULL, 0, out) == 0;
+    }
+    num = qobject_to(QNum, obj);
+    if (num && qnum_get_try_int(num, &v) && v >= 0) {
+        *out = (uint64_t)v;
+        return true;
+    }
+    return false;
+}
+
+/*
+ * set_breakpoints replaces the whole persistent set.
+ *   {"addresses": ["0x..", ...]}                       unconditional
+ *   {"breakpoints": [{"address": "0x..", "root": "0x..", "privilege": 0}, ...]}
+ * "root" matches cr3 (x86) / ttbr0_el1 (AArch64), low 12 bits ignored;
+ * "privilege" matches CPL (x86) / EL (AArch64). Aliases: cr3, ttbr0_el1, cpl, el.
+ */
+static QDict *ia_handle_set_breakpoints(int64_t id, QDict *params)
+{
+    QList *addresses = params ? qobject_to(QList, qdict_get(params, "addresses")) : NULL;
+    QList *bps = params ? qobject_to(QList, qdict_get(params, "breakpoints")) : NULL;
+    const QListEntry *entry;
+    size_t count = 0;
+    typeof(ia_state.breakpoints[0]) parsed[IA_MAX_BREAKPOINTS];
+    QDict *result;
+
+    if (!addresses && !bps) {
+        return ia_make_error_response(id, "invalid_params",
+                                      "addresses or breakpoints list is required");
+    }
+    if (addresses) {
+        QLIST_FOREACH_ENTRY(addresses, entry) {
+            QString *item = qobject_to(QString, qlist_entry_obj(entry));
+            uint64_t address;
+
+            if (!item || count >= IA_MAX_BREAKPOINTS ||
+                qemu_strtou64(qstring_get_str(item), NULL, 0, &address) != 0) {
+                return ia_make_error_response(id, "invalid_params",
+                                              "addresses must be up to 256 hex strings");
+            }
+            parsed[count].address = address;
+            parsed[count].root = 0;
+            parsed[count].privilege = -1;
+            count++;
+        }
+    }
+    if (bps) {
+        QLIST_FOREACH_ENTRY(bps, entry) {
+            QDict *item = qobject_to(QDict, qlist_entry_obj(entry));
+            uint64_t address = 0, root = 0, priv = 0;
+            bool has_priv;
+
+            if (!item || count >= IA_MAX_BREAKPOINTS ||
+                !ia_parse_u64_field(item, "address", &address)) {
+                return ia_make_error_response(id, "invalid_params",
+                                              "each breakpoint needs a hex address (max 256)");
+            }
+            if (!ia_parse_u64_field(item, "root", &root) &&
+                !ia_parse_u64_field(item, "cr3", &root)) {
+                ia_parse_u64_field(item, "ttbr0_el1", &root);
+            }
+            has_priv = ia_parse_u64_field(item, "privilege", &priv) ||
+                       ia_parse_u64_field(item, "cpl", &priv) ||
+                       ia_parse_u64_field(item, "el", &priv);
+            parsed[count].address = address;
+            parsed[count].root = root & ~0xfffULL;
+            parsed[count].privilege = has_priv ? (int)priv : -1;
+            count++;
+        }
+    }
+
+    qemu_mutex_lock(&ia_state.lock);
+    memcpy(ia_state.breakpoints, parsed, count * sizeof(parsed[0]));
+    ia_state.breakpoint_count = count;
+    ia_state.breakpoint_matched = false;
+    atomic_set(&ia_breakpoints_armed, count > 0);
+    result = ia_breakpoint_list_locked();
+    qemu_mutex_unlock(&ia_state.lock);
+
+    /* Retranslate so exactly the breakpoint PCs carry the stop hook. */
+    if (first_cpu) {
+        tb_flush(first_cpu);
+    }
+    return ia_make_ok_response(id, result);
+}
+
+static QDict *ia_handle_list_breakpoints(int64_t id)
+{
+    QDict *result;
+
+    qemu_mutex_lock(&ia_state.lock);
+    result = ia_breakpoint_list_locked();
+    qemu_mutex_unlock(&ia_state.lock);
+    return ia_make_ok_response(id, result);
+}
+
 static QDict *ia_handle_query_status(int64_t id)
 {
     QDict *result = qdict_new();
@@ -1313,6 +1546,7 @@ static QDict *ia_handle_query_status(int64_t id)
     if (ia_state.has_exit_code) {
         qdict_put_int(result, "exit_code", ia_state.exit_code);
     }
+    ia_put_breakpoint_stop_locked(result);
     if (ia_state.write_watchpoint_matched) {
         QDict *watchpoint = qdict_new();
         g_autofree char *address_hex = g_strdup_printf(
@@ -1408,6 +1642,9 @@ static QDict *ia_handle_capabilities(int64_t id)
     qdict_put_bool(caps, "run_until_any_address", true);
     qdict_put_bool(caps, "single_step", true);
     qdict_put_bool(caps, "watchpoints", true);
+    qdict_put_bool(caps, "breakpoints", true);
+    qdict_put_bool(caps, "breakpoint_conditions", true);
+    qdict_put_int(caps, "max_symbolize_bytes", IA_MAX_SYMBOLIZE_BYTES);
     qdict_put(result, "capabilities", caps);
     return ia_make_ok_response(id, result);
 }
@@ -1565,6 +1802,7 @@ static QDict *ia_handle_resume_until_basic_block(int64_t id, QDict *params)
     uint64_t wp_hit_pc = ia_state.write_watchpoint_matched ? ia_state.write_watchpoint_hit_pc
                        : ia_state.read_watchpoint_hit_pc;
     const char *wp_mode = ia_state.write_watchpoint_matched ? "write" : "read";
+    ia_put_breakpoint_stop_locked(result);
 
     qemu_mutex_unlock(&ia_state.lock);
 
@@ -1682,6 +1920,7 @@ static QDict *ia_handle_single_step(int64_t id, QDict *params)
     uint64_t wp_hit_pc = ia_state.write_watchpoint_matched ? ia_state.write_watchpoint_hit_pc
                        : ia_state.read_watchpoint_hit_pc;
     const char *wp_mode = ia_state.write_watchpoint_matched ? "write" : "read";
+    ia_put_breakpoint_stop_locked(result);
 
     qemu_mutex_unlock(&ia_state.lock);
 
@@ -1812,6 +2051,7 @@ static QDict *ia_handle_resume_until_address(int64_t id, QDict *params)
     uint64_t wp_hit_pc = ia_state.write_watchpoint_matched ? ia_state.write_watchpoint_hit_pc
                        : ia_state.read_watchpoint_hit_pc;
     const char *wp_mode = ia_state.write_watchpoint_matched ? "write" : "read";
+    ia_put_breakpoint_stop_locked(result);
 
     qemu_mutex_unlock(&ia_state.lock);
 
@@ -1952,6 +2192,7 @@ static QDict *ia_handle_resume_until_any_address(int64_t id, QDict *params)
     uint64_t wp_hit_pc = ia_state.write_watchpoint_matched ? ia_state.write_watchpoint_hit_pc
                        : ia_state.read_watchpoint_hit_pc;
     const char *wp_mode = ia_state.write_watchpoint_matched ? "write" : "read";
+    ia_put_breakpoint_stop_locked(result);
 
     qemu_mutex_unlock(&ia_state.lock);
 
@@ -2664,11 +2905,15 @@ static QDict *ia_handle_symbolize_memory(int64_t id, QDict *params)
         return ia_make_error_response(id, "invalid_params", "address must be a hex string");
     }
     size = qdict_get_try_int(params, "size", -1);
-    if (size <= 0 || size > 256) {
+    if (size <= 0 || size > IA_MAX_SYMBOLIZE_BYTES) {
         qobject_unref(bytes);
         qobject_unref(result);
-        return ia_make_error_response(id, "invalid_params", "size must be between 1 and 256");
+        return ia_make_error_response(id, "invalid_params", "size must be between 1 and 65536");
     }
+    /* Per-byte label lists are only useful (and cheap) for small regions. */
+    bool include_bytes = qdict_haskey(params, "include_bytes")
+                             ? qdict_get_bool(params, "include_bytes")
+                             : size <= 256;
 
     qemu_mutex_lock(&ia_state.lock);
     if (!ia_state.attached || !ia_state.current_cpu) {
@@ -2699,7 +2944,17 @@ static QDict *ia_handle_symbolize_memory(int64_t id, QDict *params)
     norm_addr = g_strdup_printf("0x%" PRIx64, addr);
     qdict_put_str(result, "address", norm_addr);
     qdict_put_int(result, "size", size);
-    qdict_put(result, "bytes", bytes);
+    if (include_bytes) {
+        qdict_put(result, "bytes", bytes);
+    } else {
+        QDict *first = qobject_to(QDict, qlist_peek(bytes));
+
+        if (first && qdict_haskey(first, "label")) {
+            qdict_put(result, "first_byte", qobject_ref(first));
+        }
+        qdict_put_bool(result, "bytes_omitted", true);
+        qobject_unref(bytes);
+    }
     return ia_make_ok_response(id, result);
 }
 
@@ -4011,6 +4266,8 @@ static QDict *ia_handle_restore_snapshot(int64_t id, QDict *params)
 
     qemu_mutex_lock(&ia_state.lock);
     ia_set_paused_locked();
+    ia_state.resume_skip_cpu = NULL;
+    ia_state.breakpoint_matched = false;
     qemu_mutex_unlock(&ia_state.lock);
 
     qemu_mutex_lock_iothread();
@@ -4497,8 +4754,13 @@ static QDict *ia_dispatch_request(QDict *request)
         return ia_handle_disassemble(id, params);
     }
 
+    if (strcmp(method, "set_breakpoints") == 0) {
+        return ia_handle_set_breakpoints(id, params);
+    }
+    if (strcmp(method, "list_breakpoints") == 0) {
+        return ia_handle_list_breakpoints(id);
+    }
     if (strcmp(method, "queue_stdin_chunk") == 0 ||
-        strcmp(method, "set_breakpoints") == 0 ||
         //strcmp(method, "set_watchpoints") == 0 || // Commented out for experimental watchpoint support
         strcmp(method, "list_memory_maps") == 0) {
         return ia_handle_unsupported(id, method);
@@ -4992,6 +5254,14 @@ bool ia_should_stop_before_instruction(CPUState *cpu, vaddr pc)
     ia_state.last_insn_pc = pc;
     ia_state.current_cpu = cpu;
 
+    bool skip_breakpoints = false;
+    if (ia_state.resume_skip_cpu == cpu) {
+        skip_breakpoints = ia_state.resume_skip_pc == (uint64_t)pc;
+        ia_state.resume_skip_cpu = NULL;
+    }
+    bool breakpoint_match = !skip_breakpoints && ia_state.breakpoint_count > 0 &&
+                            ia_breakpoint_matches_locked(cpu, (uint64_t)pc);
+
     bool address_match = false;
 
     if (ia_state.stop_address_enabled &&
@@ -5014,14 +5284,22 @@ bool ia_should_stop_before_instruction(CPUState *cpu, vaddr pc)
         }
     }
 
-    if (address_match || budget_expired) {
+    if (address_match || budget_expired || breakpoint_match) {
         ia_state.stop_address_enabled = false;
         if (address_match) {
             ia_state.stop_address_set_enabled = false;
             ia_state.stop_address_count = 0;
             ia_state.stop_address_matched = true;
             ia_state.last_matched_pc = pc;
+        } else if (breakpoint_match) {
+            ia_state.stop_address_set_enabled = false;
+            ia_state.stop_address_count = 0;
+            ia_state.instruction_budget = 0;
+            ia_state.breakpoint_matched = true;
+            ia_state.breakpoint_hit_pc = pc;
         }
+        ia_state.resume_skip_pc = pc;
+        ia_state.resume_skip_cpu = cpu;
         ia_state.stop_cpu = cpu;
         ia_state.exec_state = IA_EXEC_PAUSED;
         ia_update_active_flag_locked();

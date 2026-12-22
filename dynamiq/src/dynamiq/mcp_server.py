@@ -778,16 +778,26 @@ class InteractiveAnalysisMcpServer:
                 module = self._parse_optional_string(arguments, "module")
                 symbol = self._parse_optional_string(arguments, "symbol")
                 offset = arguments.get("offset") if "offset" in arguments else None
+                bp_root = self._parse_optional_string(arguments, "root")
+                bp_privilege = arguments.get("privilege")
+                if bp_privilege is not None and (isinstance(bp_privilege, bool) or not isinstance(bp_privilege, int)):
+                    raise ValueError("privilege must be an integer")
                 if offset is not None and (
                     isinstance(offset, bool) or not isinstance(offset, (int, str))
                 ):
                     raise ValueError("offset must be an integer or string")
+                bp_kwargs: dict[str, Any] = {}
+                if bp_root is not None:
+                    bp_kwargs["root"] = bp_root
+                if bp_privilege is not None:
+                    bp_kwargs["privilege"] = bp_privilege
                 return self._tool_ok(
                     self._ensure_session().bp_add(
                         address=address,
                         module=module,
                         offset=offset,
                         symbol=symbol,
+                        **bp_kwargs,
                     )
                 )
             if name == "bp_del":
@@ -1924,6 +1934,15 @@ class InteractiveAnalysisMcpServer:
                             "type": "string",
                             "minLength": 1,
                             "description": "Symbol name to resolve, optionally within module.",
+                        },
+                        "root": {
+                            "type": "string",
+                            "description": "System mode: only stop in this address space (cr3 on x86, ttbr0_el1 on AArch64; read it with regs).",
+                        },
+                        "privilege": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "System mode: only stop at this privilege (x86 CPL: 0 kernel, 3 user; AArch64 EL).",
                         },
                     },
                     "additionalProperties": False,

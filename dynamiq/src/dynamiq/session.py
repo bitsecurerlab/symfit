@@ -41,6 +41,7 @@ class AnalysisSession:
     snapshots: dict[str, Snapshot] = field(default_factory=dict)
     annotations: dict[str, list[Annotation]] = field(default_factory=dict)
     breakpoints: list[int] = field(default_factory=list)
+    breakpoint_conditions: dict[int, dict[str, Any]] = field(default_factory=dict)
     watchpoints: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -145,6 +146,8 @@ class AnalysisSession:
         module: str | None = None,
         offset: int | str | None = None,
         symbol: str | None = None,
+        root: int | str | None = None,
+        privilege: int | None = None,
     ) -> dict[str, Any]:
         value, resolved = self._resolve_breakpoint_address(
             address=address,
@@ -153,18 +156,33 @@ class AnalysisSession:
             symbol=symbol,
         )
         previous = list(self.breakpoints)
+        previous_conditions = dict(self.breakpoint_conditions)
         if value not in self.breakpoints:
             self.breakpoints.append(value)
+        condition: dict[str, Any] = {}
+        if root is not None:
+            condition["root"] = hex(self._parse_address(root))
+        if privilege is not None:
+            if isinstance(privilege, bool) or not isinstance(privilege, int) or privilege < 0:
+                raise InvalidStateError("privilege must be a non-negative integer (CPL/EL)")
+            condition["privilege"] = privilege
+        if condition:
+            self.breakpoint_conditions[value] = condition
+        else:
+            self.breakpoint_conditions.pop(value, None)
         try:
             armed = self._sync_backend_breakpoints()
         except Exception:
             self.breakpoints[:] = previous
+            self.breakpoint_conditions = previous_conditions
             raise
         result: dict[str, Any] = {
             "address": hex(value),
             "breakpoints": [hex(item) for item in self.breakpoints],
             "armed": armed,
         }
+        if condition:
+            result["condition"] = condition
         if resolved:
             result["resolved"] = resolved
         return self._response("bp_add", result)
@@ -232,8 +250,16 @@ class AnalysisSession:
         backend_method = getattr(self.backend, "set_breakpoints", None)
         if not callable(backend_method):
             return False
+        for stale in [a for a in self.breakpoint_conditions if a not in self.breakpoints]:
+            del self.breakpoint_conditions[stale]
         try:
-            result = backend_method([hex(item) for item in self.breakpoints])
+            if self.breakpoint_conditions:
+                result = backend_method(
+                    [hex(item) for item in self.breakpoints],
+                    conditions={hex(a): c for a, c in self.breakpoint_conditions.items()},
+                )
+            else:
+                result = backend_method([hex(item) for item in self.breakpoints])
         except UnsupportedOperationError:
             return False
         if not isinstance(result, dict):
