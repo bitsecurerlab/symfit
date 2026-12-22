@@ -614,6 +614,55 @@ class ScriptSession:
         """Run a shell command on the guest serial console (system mode) and return its output."""
         return self._session.guest_exec(command=command, timeout=timeout)
 
+    def probe_kernel(
+        self,
+        *,
+        trigger_command: str,
+        target_addresses: list[str],
+        avoid_addresses: list[str] | None = None,
+        input_hex: str | None = None,
+        snapshot_id: str | None = None,
+        symbolize_at: str | None = None,
+        symbolize_buffer: str | None = None,
+        symbolize_length: int | str | None = None,
+        symbolize_register: str | None = None,
+        privilege: int | None = 0,
+        completion_marker: str = "/ # ",
+        timeout: float = 20.0,
+        constraint_limit: int = 128,
+        include_registers: bool = False,
+        include_backtrace: bool = False,
+        disassemble_count: int = 0,
+    ) -> dict[str, Any]:
+        """Run a single concrete or symbolic kernel probe in an active system-mode VM."""
+        from .workflows.kernel import run_probe_kernel
+
+        args: dict[str, Any] = {
+            "trigger_command": trigger_command,
+            "target_addresses": list(target_addresses),
+            "avoid_addresses": list(avoid_addresses or []),
+            "privilege": privilege,
+            "completion_marker": completion_marker,
+            "timeout": timeout,
+            "constraint_limit": constraint_limit,
+            "include_registers": include_registers,
+            "include_backtrace": include_backtrace,
+            "disassemble_count": disassemble_count,
+        }
+        if input_hex is not None:
+            args["input_hex"] = input_hex
+        if snapshot_id is not None:
+            args["snapshot_id"] = snapshot_id
+        if symbolize_at is not None:
+            args["symbolize_at"] = symbolize_at
+        if symbolize_buffer is not None:
+            args["symbolize_buffer"] = symbolize_buffer
+        if symbolize_length is not None:
+            args["symbolize_length"] = symbolize_length
+        if symbolize_register is not None:
+            args["symbolize_register"] = symbolize_register
+        return run_probe_kernel(args, self._session)
+
     def symbolize_memory(self, address: str, size: int, name: str | None = None) -> dict[str, Any]:
         """
         Mark a paused guest memory range symbolic.

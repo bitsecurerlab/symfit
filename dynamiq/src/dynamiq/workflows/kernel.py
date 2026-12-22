@@ -1,0 +1,519 @@
+"""System-mode kernel analysis workflows (probe_kernel) over AnalysisSession."""
+
+from __future__ import annotations
+
+import re
+import time
+from typing import Any
+
+from dynamiq.errors import InvalidStateError
+
+
+_REG_EXPR_RE = re.compile(r"^%?([a-zA-Z][a-zA-Z0-9_]*)\s*(?:([+-])\s*(0x[0-9a-fA-F]+|\d+))?$")
+_MOD_OFFSET_RE = re.compile(r"^([a-zA-Z0-9_.-]+)\s*\+\s*(0x[0-9a-fA-F]+|\d+)$")
+_MAX_SYMBOLIZE_LENGTH = 65536
+_DEFAULT_TIMEOUT = 20.0
+_MAX_TIMEOUT = 120.0
+_DEFAULT_CONSTRAINT_LIMIT = 128
+_MAX_CONSTRAINT_LIMIT = 512
+
+
+def kernel_workflow_tool_specs() -> list[dict[str, Any]]:
+    """Return MCP tool specifications for system-mode kernel workflows."""
+    return [
+        {
+            "name": "probe_kernel",
+            "description": (
+                "Single-run concrete or symbolic probe inside a booted system-mode Linux VM. "
+                "Optionally restores a snapshot, resolves target/entry addresses (hex, 'module+0xoff', "
+                "'module:symbol', or kernel symbol), arms persistent ring-0 breakpoints, sends a guest "
+                "trigger command over serial, optionally symbolizes a kernel buffer or register at "
+                "symbolize_at, and runs until any target address, avoid address, completion marker, or timeout. "
+                "Returns matched status, resolved addresses, serial output, path constraints, and optional "
+                "registers, backtrace, or disassembly."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "trigger_command": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": (
+                            "Guest shell command to trigger the target kernel path "
+                            "(e.g. 'feed 01020304' or 'feed {input_hex}' when input_hex is set)."
+                        ),
+                    },
+                    "target_addresses": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "description": (
+                            "Goal breakpoints: hex address ('0xffffffffa00005f0'), "
+                            "'module+0xoffset' ('target+0x5f0'), 'module:symbol', or kernel symbol."
+                        ),
+                    },
+                    "avoid_addresses": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "default": [],
+                        "description": "Optional early-stop avoid breakpoints (same target syntax).",
+                    },
+                    "input_hex": {
+                        "type": ["string", "null"],
+                        "description": "Optional hex bytes substituted into '{input_hex}' in trigger_command.",
+                    },
+                    "snapshot_id": {
+                        "type": ["string", "null"],
+                        "description": "Optional VM snapshot to restore before probing.",
+                    },
+                    "symbolize_at": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "Optional entry breakpoint where symbolize_buffer / symbolize_register is applied "
+                            "(hex, 'module+0xoffset', 'module:symbol', or symbol)."
+                        ),
+                    },
+                    "symbolize_buffer": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "Guest buffer address expression evaluated at symbolize_at: register ('rsi', 'rsp+0x10'), "
+                            "dereference ('[rsi]', '[target:tc_buf]', '[0xffffffffa0003000]'), or hex address."
+                        ),
+                    },
+                    "symbolize_length": {
+                        "type": ["integer", "string", "null"],
+                        "description": (
+                            "Byte count to symbolize at symbolize_buffer: positive int (up to 65536), "
+                            "register ('rdx'), or pointer deref ('[target:tc_len]')."
+                        ),
+                    },
+                    "symbolize_register": {
+                        "type": ["string", "null"],
+                        "description": "Optional register to symbolize at symbolize_at (e.g. 'rsi' for ioctl cmd).",
+                    },
+                    "privilege": {
+                        "type": ["integer", "null"],
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Privilege filter for probe breakpoints (0 = ring-0 kernel; null = any).",
+                    },
+                    "completion_marker": {
+                        "type": "string",
+                        "default": "/ # ",
+                        "description": "Serial output marker indicating the trigger command finished.",
+                    },
+                    "timeout": {
+                        "type": "number",
+                        "minimum": 0.5,
+                        "maximum": _MAX_TIMEOUT,
+                        "default": _DEFAULT_TIMEOUT,
+                        "description": "Timeout in seconds for each execution leg.",
+                    },
+                    "constraint_limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": _MAX_CONSTRAINT_LIMIT,
+                        "default": _DEFAULT_CONSTRAINT_LIMIT,
+                        "description": "Max newest path constraints to return when symbolizing.",
+                    },
+                    "include_registers": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Include register values at stop.",
+                    },
+                    "include_backtrace": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Include passive kernel backtrace at stop.",
+                    },
+                    "disassemble_count": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 64,
+                        "default": 0,
+                        "description": "Disassemble N instructions at stop PC if > 0.",
+                    },
+                },
+                "required": ["trigger_command", "target_addresses"],
+                "additionalProperties": False,
+            },
+        }
+    ]
+
+
+def _unwrap_result(response: Any) -> dict[str, Any]:
+    if not isinstance(response, dict):
+        return {}
+    result = response.get("result")
+    if isinstance(result, dict):
+        return result
+    return response
+
+
+def _parse_hex_or_int(value: Any) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"expected integer, got bool {value!r}")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        return int(value.strip(), 0)
+    raise ValueError(f"invalid integer value: {value!r}")
+
+
+def resolve_kernel_target(session: Any, spec: str) -> int:
+    """Resolve a target spec (hex, 'module+0xoff', 'module:symbol', or symbol) to an int address."""
+    text = str(spec).strip()
+    if not text:
+        raise ValueError("empty target address specification")
+
+    # 1. Literal hex / integer address
+    if text.startswith(("0x", "0X")) or text.isdigit():
+        return int(text, 0)
+
+    # 2. module+offset (e.g. "target+0x5f0")
+    mod_off = _MOD_OFFSET_RE.match(text)
+    if mod_off:
+        mod_name, off_str = mod_off.group(1), mod_off.group(2)
+        resolved = session._resolve_module(mod_name)
+        return int(resolved["load_base"]) + int(off_str, 0)
+
+    # 3. module:symbol (e.g. "target:tc_buf")
+    if ":" in text:
+        mod_name, sym_name = text.split(":", 1)
+        addr, _ = session._resolve_symbol_breakpoint(sym_name.strip(), mod_name.strip() or None)
+        return int(addr)
+
+    # 4. Bare symbol name
+    addr, _ = session._resolve_symbol_breakpoint(text, None)
+    return int(addr)
+
+
+def _read_u64(session: Any, address: int) -> int:
+    res = _unwrap_result(session.read_memory(hex(address), 8))
+    raw_hex = res.get("bytes")
+    if not isinstance(raw_hex, str) or len(raw_hex) < 16:
+        raise InvalidStateError(f"failed to read 8-byte pointer at {hex(address)}")
+    return int.from_bytes(bytes.fromhex(raw_hex[:16]), byteorder="little", signed=False)
+
+
+def _evaluate_value_expr(
+    session: Any,
+    expr: str | int,
+    *,
+    resolved_symbols: dict[str, int] | None = None,
+) -> int:
+    """Evaluate a literal, register (+ offset), symbol, or '[...]' dereference at a paused stop."""
+    if isinstance(expr, int) and not isinstance(expr, bool):
+        return expr
+    text = str(expr).strip()
+    if not text:
+        raise ValueError("empty expression")
+
+    deref = False
+    if text.startswith("[") and text.endswith("]"):
+        deref = True
+        text = text[1:-1].strip()
+
+    value: int | None = None
+    # 1. Pre-resolved symbol/target map (important at breakpoint stops where guest_exec is disallowed)
+    if resolved_symbols and text in resolved_symbols:
+        value = resolved_symbols[text]
+    # 2. Literal hex / decimal
+    if value is None and (text.startswith(("0x", "0X")) or text.isdigit()):
+        value = int(text, 0)
+    # 3. Register or register +/- offset
+    if value is None:
+        m = _REG_EXPR_RE.match(text)
+        if m:
+            reg_name = m.group(1).lower()
+            sign = m.group(2)
+            off_str = m.group(3)
+            offset = int(off_str, 0) if off_str else 0
+            if sign == "-":
+                offset = -offset
+            regs_res = _unwrap_result(session.get_registers([reg_name]))
+            regs = regs_res.get("registers", regs_res)
+            if isinstance(regs, dict):
+                for k, v in regs.items():
+                    if str(k).lower() == reg_name:
+                        value = _parse_hex_or_int(v) + offset
+                        break
+    # 4. Fallback: try resolving as a cached kernel symbol (e.g. module:symbol)
+    if value is None:
+        value = resolve_kernel_target(session, text)
+
+    if deref:
+        return _read_u64(session, value)
+    return value
+
+
+def _maybe_pre_resolve_expr(session: Any, expr: Any, resolved: dict[str, int]) -> None:
+    """Pre-resolve any symbol references inside an expression while still at the shell prompt."""
+    if not isinstance(expr, str):
+        return
+    inner = expr.strip()
+    if inner.startswith("[") and inner.endswith("]"):
+        inner = inner[1:-1].strip()
+    if not inner or inner.startswith(("0x", "0X")) or inner.isdigit():
+        return
+    if _REG_EXPR_RE.match(inner) and ":" not in inner and "+" not in inner:
+        # Looks like a register name (e.g. rsi, rdx); skip symbol resolution.
+        return
+    if ":" in inner or _MOD_OFFSET_RE.match(inner):
+        resolved[inner] = resolve_kernel_target(session, inner)
+
+
+def _restore_breakpoints(
+    session: Any,
+    saved_bps: list[int],
+    saved_conds: dict[int, dict[str, Any]],
+) -> None:
+    try:
+        session.bp_clear()
+        for addr in saved_bps:
+            cond = saved_conds.get(addr) or {}
+            kwargs: dict[str, Any] = {}
+            if "root" in cond:
+                kwargs["root"] = cond["root"]
+            if "privilege" in cond:
+                kwargs["privilege"] = cond["privilege"]
+            session.bp_add(hex(addr), **kwargs)
+    except Exception:
+        pass
+
+
+def run_probe_kernel(arguments: dict[str, Any], session: Any) -> dict[str, Any]:
+    """Execute a single concrete or symbolic kernel probe in an active system-mode session."""
+    if not getattr(session, "_is_system_mode", lambda: False)():
+        raise InvalidStateError("probe_kernel requires an active system-mode session (call start_system first)")
+
+    trigger_cmd = str(arguments.get("trigger_command") or "").strip()
+    if not trigger_cmd:
+        raise ValueError("trigger_command is required")
+
+    raw_targets = arguments.get("target_addresses")
+    if not isinstance(raw_targets, list) or not raw_targets:
+        raise ValueError("target_addresses must be a non-empty list")
+    raw_avoids = arguments.get("avoid_addresses") or []
+    if not isinstance(raw_avoids, list):
+        raise ValueError("avoid_addresses must be a list")
+
+    input_hex = arguments.get("input_hex")
+    if isinstance(input_hex, str):
+        cleaned_hex = "".join(input_hex.split())
+        if cleaned_hex.startswith(("0x", "0X")):
+            cleaned_hex = cleaned_hex[2:]
+        trigger_cmd = trigger_cmd.replace("{input_hex}", cleaned_hex)
+
+    snapshot_id = arguments.get("snapshot_id")
+    symbolize_at = arguments.get("symbolize_at")
+    symbolize_buffer = arguments.get("symbolize_buffer")
+    symbolize_length = arguments.get("symbolize_length")
+    symbolize_register = arguments.get("symbolize_register")
+    privilege = arguments.get("privilege", 0)
+    completion_marker = str(arguments.get("completion_marker") or "/ # ")
+    timeout = min(_MAX_TIMEOUT, max(0.5, float(arguments.get("timeout", _DEFAULT_TIMEOUT))))
+    constraint_limit = min(_MAX_CONSTRAINT_LIMIT, max(1, int(arguments.get("constraint_limit", _DEFAULT_CONSTRAINT_LIMIT))))
+    include_registers = bool(arguments.get("include_registers", False))
+    include_backtrace = bool(arguments.get("include_backtrace", False))
+    disassemble_count = min(64, max(0, int(arguments.get("disassemble_count", 0))))
+
+    if symbolize_buffer is not None and symbolize_length is None:
+        raise ValueError("symbolize_length is required when symbolize_buffer is set")
+    if (symbolize_buffer is not None or symbolize_register is not None) and not symbolize_at:
+        raise ValueError("symbolize_at is required when symbolize_buffer or symbolize_register is set")
+
+    t0 = time.monotonic()
+
+    # 1. Optional snapshot restore
+    if isinstance(snapshot_id, str) and snapshot_id.strip():
+        session.restore_snapshot(snapshot_id.strip())
+
+    # 2. Resolve all target/entry/avoid/symbol expressions while at the shell prompt
+    resolved_targets: dict[str, str] = {}
+    pre_resolved_exprs: dict[str, int] = {}
+
+    target_addrs: list[int] = []
+    for spec in raw_targets:
+        addr = resolve_kernel_target(session, str(spec))
+        resolved_targets[str(spec)] = hex(addr)
+        target_addrs.append(addr)
+
+    avoid_addrs: list[int] = []
+    for spec in raw_avoids:
+        addr = resolve_kernel_target(session, str(spec))
+        resolved_targets[str(spec)] = hex(addr)
+        avoid_addrs.append(addr)
+
+    entry_addr: int | None = None
+    if isinstance(symbolize_at, str) and symbolize_at.strip():
+        entry_addr = resolve_kernel_target(session, symbolize_at.strip())
+        resolved_targets[symbolize_at.strip()] = hex(entry_addr)
+        _maybe_pre_resolve_expr(session, symbolize_buffer, pre_resolved_exprs)
+        _maybe_pre_resolve_expr(session, symbolize_length, pre_resolved_exprs)
+
+    target_set = set(target_addrs)
+    avoid_set = set(avoid_addrs)
+
+    saved_bps = list(getattr(session, "breakpoints", []))
+    saved_conds = dict(getattr(session, "breakpoint_conditions", {}))
+    bp_kwargs: dict[str, Any] = {}
+    if privilege is not None:
+        bp_kwargs["privilege"] = int(privilege)
+
+    symbolized_info: dict[str, Any] | None = None
+    stdout_parts: list[str] = []
+    stop_reason = "unknown"
+    matched = False
+    matched_address: str | None = None
+    final_pc: int | None = None
+
+    try:
+        # 3. Arm breakpoints
+        session.bp_clear()
+        if entry_addr is not None:
+            session.bp_add(hex(entry_addr), **bp_kwargs)
+        for addr in target_addrs + avoid_addrs:
+            if addr != entry_addr:
+                session.bp_add(hex(addr), **bp_kwargs)
+
+        # 4. Trigger execution via serial console
+        cursor = session._stream_cursor("stdout")
+        session.write_stdin(trigger_cmd + "\n", symbolic=False)
+
+        # 5. Optional entry leg -> symbolize -> continue to goal
+        if entry_addr is not None:
+            leg1 = _unwrap_result(
+                session.advance(
+                    mode="continue",
+                    timeout=timeout,
+                    wait_for=completion_marker,
+                    stdout_cursor=cursor,
+                )
+            )
+            cursor = int(leg1.get("cursor", cursor))
+            if leg1.get("stdout"):
+                stdout_parts.append(str(leg1["stdout"]))
+            pc1 = _parse_hex_or_int(leg1["pc"]) if isinstance(leg1.get("pc"), str) else None
+            if leg1.get("stop_reason") != "breakpoint" or pc1 != entry_addr:
+                final_pc = pc1
+                if pc1 is not None and pc1 in target_set:
+                    matched = True
+                    matched_address = hex(pc1)
+                    stop_reason = "target"
+                elif pc1 is not None and pc1 in avoid_set:
+                    stop_reason = "avoid"
+                elif leg1.get("matched"):
+                    stop_reason = "entry_missed"
+                else:
+                    stop_reason = str(leg1.get("stop_reason") or "entry_missed")
+            else:
+                symbolized_info = {}
+                if symbolize_buffer is not None:
+                    buf_addr = _evaluate_value_expr(session, symbolize_buffer, resolved_symbols=pre_resolved_exprs)
+                    buf_len = _evaluate_value_expr(session, symbolize_length, resolved_symbols=pre_resolved_exprs)
+                    if buf_len <= 0 or buf_len > _MAX_SYMBOLIZE_LENGTH:
+                        raise InvalidStateError(
+                            f"symbolize_length evaluated to {buf_len}, expected 1..{_MAX_SYMBOLIZE_LENGTH}"
+                        )
+                    session.symbolize_memory(hex(buf_addr), buf_len, name="input")
+                    symbolized_info["address"] = hex(buf_addr)
+                    symbolized_info["size"] = buf_len
+                if isinstance(symbolize_register, str) and symbolize_register.strip():
+                    reg_name = symbolize_register.strip()
+                    session.symbolize_register(reg_name, name=f"reg_{reg_name}")
+                    symbolized_info["register"] = reg_name
+
+                # Disarm entry breakpoint (unless it is also a goal) so recursive calls don't re-trap
+                if entry_addr not in target_set and entry_addr not in avoid_set:
+                    session.bp_del(hex(entry_addr))
+
+                leg2 = _unwrap_result(
+                    session.advance(
+                        mode="continue",
+                        timeout=timeout,
+                        wait_for=completion_marker,
+                        stdout_cursor=cursor,
+                    )
+                )
+                cursor = int(leg2.get("cursor", cursor))
+                if leg2.get("stdout"):
+                    stdout_parts.append(str(leg2["stdout"]))
+                final_pc = _parse_hex_or_int(leg2["pc"]) if isinstance(leg2.get("pc"), str) else None
+                if final_pc is not None and final_pc in target_set:
+                    matched = True
+                    matched_address = hex(final_pc)
+                    stop_reason = "target"
+                elif final_pc is not None and final_pc in avoid_set:
+                    stop_reason = "avoid"
+                elif leg2.get("matched"):
+                    stop_reason = "completed"
+                else:
+                    stop_reason = str(leg2.get("stop_reason") or "timeout")
+        else:
+            leg = _unwrap_result(
+                session.advance(
+                    mode="continue",
+                    timeout=timeout,
+                    wait_for=completion_marker,
+                    stdout_cursor=cursor,
+                )
+            )
+            cursor = int(leg.get("cursor", cursor))
+            if leg.get("stdout"):
+                stdout_parts.append(str(leg["stdout"]))
+            final_pc = _parse_hex_or_int(leg["pc"]) if isinstance(leg.get("pc"), str) else None
+            if final_pc is not None and final_pc in target_set:
+                matched = True
+                matched_address = hex(final_pc)
+                stop_reason = "target"
+            elif final_pc is not None and final_pc in avoid_set:
+                stop_reason = "avoid"
+            elif leg.get("matched"):
+                stop_reason = "completed"
+            else:
+                stop_reason = str(leg.get("stop_reason") or "timeout")
+
+        # 6. Collect diagnostics while still paused at the stop
+        payload: dict[str, Any] = {
+            "matched": matched,
+            "matched_address": matched_address,
+            "stop_reason": stop_reason,
+            "pc": hex(final_pc) if final_pc is not None else None,
+            "resolved_targets": resolved_targets,
+            "stdout": "".join(stdout_parts)[-8192:],
+            "elapsed_s": round(time.monotonic() - t0, 3),
+        }
+        if symbolized_info is not None:
+            payload["symbolized"] = symbolized_info
+            try:
+                pcs = _unwrap_result(session.recent_path_constraints(limit=constraint_limit))
+                entries = pcs.get("constraints") or pcs.get("entries") or []
+                payload["constraint_count"] = len(entries)
+                payload["constraints"] = entries
+            except Exception as exc:  # noqa: BLE001
+                payload["constraint_error"] = str(exc)
+
+        if include_registers:
+            regs_res = _unwrap_result(session.get_registers())
+            regs = dict(regs_res.get("registers", regs_res))
+            try:
+                priv_res = _unwrap_result(session.get_registers(["cpl", "cr3", "el", "ttbr0_el1"]))
+                priv = priv_res.get("registers", priv_res)
+                if isinstance(priv, dict):
+                    regs.update(priv)
+            except Exception:  # noqa: BLE001
+                pass
+            payload["registers"] = regs
+
+        if include_backtrace:
+            bt_res = _unwrap_result(session.backtrace(max_frames=16))
+            payload["backtrace"] = bt_res.get("frames", [])
+
+        if disassemble_count > 0 and final_pc is not None:
+            dis_res = _unwrap_result(session.disassemble(hex(final_pc), count=disassemble_count))
+            payload["disassembly"] = dis_res.get("instructions", dis_res)
+
+        return payload
+    finally:
+        _restore_breakpoints(session, saved_bps, saved_conds)

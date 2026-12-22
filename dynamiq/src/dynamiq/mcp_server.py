@@ -17,7 +17,7 @@ from typing import Any
 from .backends.qemu_user_instrumented import QemuUserInstrumentedBackend
 from .errors import InvalidStateError, SessionTimeoutError
 from .session import AnalysisSession
-from .workflows import call_workflow_tool, workflow_tool_specs
+from .workflows import call_workflow_tool, kernel_workflow_tool_specs, probe_kernel, workflow_tool_specs
 
 
 JSON = dict[str, Any]
@@ -85,6 +85,7 @@ MCP_TOOL_CATEGORIES: dict[str, tuple[str, ...]] = {
     ),
     "system": (
         "start_system",
+        "probe_kernel",
         "snapshot_save",
         "snapshot_load",
         "trace_start",
@@ -243,7 +244,7 @@ class InteractiveAnalysisMcpServer:
         self._all_primitive_tools: dict[str, ToolSpec] = {tool.name: tool for tool in self._build_tools()}
         self._all_workflow_tools: dict[str, ToolSpec] = {
             raw["name"]: ToolSpec(raw["name"], raw["description"], raw["inputSchema"])
-            for raw in workflow_tool_specs()
+            for raw in (*workflow_tool_specs(), *kernel_workflow_tool_specs())
         }
         self._enable_tools_spec = ToolSpec(
             name="enable_tools",
@@ -279,7 +280,7 @@ class InteractiveAnalysisMcpServer:
 
         tools: dict[str, ToolSpec] = {}
         wf_names: set[str] = set()
-        if "workflows" in self._enabled_categories:
+        if not self._primitives_only:
             for name, spec in self._all_workflow_tools.items():
                 if name in allowed_tool_names:
                     tools[name] = spec
@@ -972,8 +973,11 @@ class InteractiveAnalysisMcpServer:
                 return self._tool_ok(result)
             if name in self._workflow_tool_names:
                 session = self._ensure_session()
-                proxy = self._get_workflow_proxy(session)
-                workflow_result = call_workflow_tool(name, arguments, proxy)
+                if name == "probe_kernel":
+                    workflow_result = probe_kernel(arguments, session)
+                else:
+                    proxy = self._get_workflow_proxy(session)
+                    workflow_result = call_workflow_tool(name, arguments, proxy)
                 return self._tool_ok({"ok": True, "command": name, "result": workflow_result})
             return self._tool_error(f"tool not implemented: {name}")
         except KeyError as exc:
