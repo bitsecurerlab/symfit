@@ -151,7 +151,6 @@ extern void __attribute__((weak)) dfsan_clear_taint_pc_filter(void);
 #define IA_MAX_SYMBOLIZE_BYTES 65536
 #define IA_INDIRECT_EDGE_SLOTS 8192
 #define IA_INDIRECT_EDGE_MAX 4096
-#define IA_CALLSTACK_MAX 64
 
 typedef struct IAIndirectEdgeSlot {
     uint64_t from_pc;
@@ -159,13 +158,6 @@ typedef struct IAIndirectEdgeSlot {
     uint8_t is_call;
     uint8_t used;
 } IAIndirectEdgeSlot;
-
-typedef struct IACallFrame {
-    uint64_t callsite_pc;
-    uint64_t ret_pc;
-    uint64_t sp;
-    uint64_t hash;
-} IACallFrame;
 #define IA_EXPR_MAX_CHARS 2048
 
 typedef struct IAState {
@@ -264,9 +256,6 @@ typedef struct IAState {
 } IAState;
 
 static __thread uint64_t ia_insn_pc;
-static __thread IACallFrame ia_callstack[IA_CALLSTACK_MAX];
-static __thread size_t ia_callstack_depth;
-static __thread uint64_t ia_callstack_hash;
 
 uint64_t ia_get_current_insn_pc(uint64_t fallback_pc)
 {
@@ -5518,60 +5507,63 @@ void ia_rpc_record_indirect_branch(uint64_t from_pc, uint64_t to_pc, bool is_cal
 void ia_rpc_record_call(uint64_t callsite_pc, uint64_t ret_pc, uint64_t sp,
                         bool pushed_ret)
 {
-    uint64_t parent_hash;
-    uint64_t new_hash;
-
-    if (!ia_state.enabled) {
-        return;
-    }
-
-    if (pushed_ret) {
-        while (ia_callstack_depth > 0 &&
-               ia_callstack[ia_callstack_depth - 1].sp <= sp) {
-            ia_callstack_depth--;
-        }
-    } else {
-        while (ia_callstack_depth > 0 &&
-               ia_callstack[ia_callstack_depth - 1].sp < sp) {
-            ia_callstack_depth--;
-        }
-    }
-
-    parent_hash = ia_callstack_depth > 0 ?
-                  ia_callstack[ia_callstack_depth - 1].hash : 0;
-    new_hash = ia_mix64(parent_hash ^ ia_mix64(callsite_pc));
-
-    if (ia_callstack_depth < IA_CALLSTACK_MAX) {
-        ia_callstack[ia_callstack_depth].callsite_pc = callsite_pc;
-        ia_callstack[ia_callstack_depth].ret_pc = ret_pc;
-        ia_callstack[ia_callstack_depth].sp = sp;
-        ia_callstack[ia_callstack_depth].hash = new_hash;
-        ia_callstack_depth++;
-    }
-    ia_callstack_hash = new_hash;
+    /* Unused in softmmu: calling context is computed lazily on symbolic branches. */
+    (void)callsite_pc;
+    (void)ret_pc;
+    (void)sp;
+    (void)pushed_ret;
 }
 
 void ia_rpc_record_ret(uint64_t ret_pc, uint64_t sp)
 {
-    if (!ia_state.enabled || ia_callstack_depth == 0) {
-        return;
-    }
-
-    while (ia_callstack_depth > 0 &&
-           ia_callstack[ia_callstack_depth - 1].sp < sp) {
-        ia_callstack_depth--;
-    }
-    if (ia_callstack_depth > 0 &&
-        ia_callstack[ia_callstack_depth - 1].sp == sp &&
-        ia_callstack[ia_callstack_depth - 1].ret_pc == ret_pc) {
-        ia_callstack_depth--;
-    }
-
-    ia_callstack_hash = ia_callstack_depth > 0 ?
-                        ia_callstack[ia_callstack_depth - 1].hash : 0;
+    (void)ret_pc;
+    (void)sp;
 }
 
+/* Lazy, zero-call/ret-overhead calling context: walk up to 16 guest frame
+ * pointers passively ONLY when a tainted/symbolic branch is recorded. */
 uint64_t ia_rpc_get_calling_context(void)
 {
-    return ia_callstack_hash;
+    CPUState *cpu = current_cpu ? current_cpu : ia_state.current_cpu;
+    uint64_t fp = 0;
+    uint64_t hash = 0;
+    size_t depth;
+
+    if (!cpu || !cpu->env_ptr) {
+        return 0;
+    }
+#if defined(TARGET_X86_64)
+    {
+        CPUX86State *env = (CPUX86State *)cpu->env_ptr;
+        fp = env->regs[R_EBP];
+    }
+#elif defined(TARGET_AARCH64)
+    {
+        CPUARMState *env = (CPUARMState *)cpu->env_ptr;
+        fp = env->xregs[29];
+    }
+#else
+    return 0;
+#endif
+    for (depth = 0; depth < 16 && fp >= 0x1000 && (fp & 0x7) == 0; depth++) {
+        size_t avail = 0;
+        uint8_t *host = ia_guest_vaddr_to_host_ram(cpu, (target_ulong)fp, &avail);
+        uint64_t next_fp = 0;
+        uint64_t ret_pc = 0;
+
+        if (!host || avail < 16) {
+            break;
+        }
+        memcpy(&next_fp, host, 8);
+        memcpy(&ret_pc, host + 8, 8);
+        if (ret_pc == 0) {
+            break;
+        }
+        hash = ia_mix64(hash ^ ia_mix64(ret_pc));
+        if (next_fp <= fp || (next_fp - fp) > 0x100000) {
+            break;
+        }
+        fp = next_fp;
+    }
+    return hash;
 }
