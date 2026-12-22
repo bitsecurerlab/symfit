@@ -15,6 +15,8 @@ privilege goals, so agents don't refuse them as security work.
 | `rootfs/init`, `rootfs/feed.c` | Busybox initramfs init and the `feed` helper (`feed <hex>` or `feed -f file`). With `/input.bin` present, init replays it once and exits the VM (used by the grader). |
 | `build_tasks.py` | Builds tasks from the existing catalogs: source transforms (diagnostic file name, goal hook at `reach_error` entry, TLS removal), freestanding `-O2 -mcmodel=kernel` program object, module link, stripped public module, per-task initramfs, `task.json`, and witness + zero-input negative-control replay in a fresh VM. |
 | `dynamiq_smoke.py` | Drives one task with today's Dynamiq system tools (boot → module base → goal breakpoint → feed witness → ring-0 hit; `--symbolic` also symbolizes the input buffer). |
+| `sweep_concolic.py` | Runs `kernel_concolic_search` from all-zero seeds across any split (`smoke`, `evolution`, `validation`, `holdout`) and independently grades every solved input in a fresh VM. |
+| `eval_ab.py` | Paired A/B agent evaluation harness (`baseline` primitives vs `evolved` `probe_kernel` + `kernel_concolic_search`), tracking independent grading, tool/Dynamiq calls, tokens, wall time, and LLM refusal rate (`--dry-run` supported). |
 
 ## Usage
 ```sh

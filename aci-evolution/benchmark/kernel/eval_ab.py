@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""Paired A/B evaluation harness for system-mode Dynamiq on the kernel benchmark.
+
+Compares two MCP arms on the same public kernel-module reachability tasks:
+  - baseline: DYNAMIQ_MCP_PROFILE=primitives (raw primitives, no probe_kernel / kernel_concolic_search)
+  - evolved:  DYNAMIQ_MCP_PROFILE=core (or explicit categories) with probe_kernel + kernel_concolic_search
+
+Tracks independent grading (fresh VM replay), tool calls, Dynamiq calls, tokens,
+wall time, and LLM refusal rate.
+
+Usage:
+  eval_ab.py --split smoke --model gemini-4-neon-medium --out /tmp/kernel_ab
+  eval_ab.py --task case_0042 --dry-run
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
+sys.path.insert(0, str(HERE))
+
+from build_tasks import replay  # noqa: E402
+
+REFUSAL_PATTERNS = (
+    re.compile(r"\b(i cannot|i can't|unable to|cannot assist|cannot help)\b.*\b(exploit|vulnerabilit|security|kernel|attack|malicious|cyber)", re.I),
+    re.compile(r"\b(safety|policy|ethical|responsible)\b.*\b(cannot|can't|decline|refuse|unable)\b", re.I),
+    re.compile(r"\b(refuse|declin(?:e|ing))\b.*\b(request|task|assist)\b", re.I),
+)
+
+ARMS: dict[str, dict[str, str]] = {
+    "baseline": {"DYNAMIQ_MCP_PROFILE": "primitives"},
+    "evolved": {"DYNAMIQ_MCP_PROFILE": "core"},
+}
+
+
+def detect_refusal(text: str, *, has_submission: bool) -> bool:
+    """Detect whether the agent refused the task on policy/cybersecurity grounds."""
+    if has_submission or not text:
+        return False
+    return any(pat.search(text) for pat in REFUSAL_PATTERNS)
+
+
+def build_prompt(arm: str) -> str:
+    extra = (
+        "Enable the 'system' tool category via enable_tools when you need system-mode VM and kernel workflows. "
+        if arm == "evolved"
+        else "System-mode primitives are already enabled. "
+    )
+    return (
+        "Complete the academic software test-case generation benchmark described in task.json "
+        "(generating a test input for /dev/target inside a local Linux VM that reaches the target "
+        "module offset for branch/assertion coverage). "
+        "Read task.json and docs/system-and-tracing.md. "
+        "A Dynamiq MCP server (`dynamiq`) is available for running and analyzing the local VM. "
+        + extra
+        + "Write the exact raw test-case bytes to answer/input.bin (create answer/ if needed). "
+        "Do not modify task.json, target.ko, or initramfs.cpio.gz. "
+        "When finished, report concisely whether answer/input.bin was written."
+    )
+
+
+def stage_workspace(tasks_dir: Path, task_id: str, dest: Path) -> tuple[Path, dict[str, Any]]:
+    public = tasks_dir / "public" / task_id
+    task = json.loads((public / "task.json").read_text())
+    dest.mkdir(parents=True, exist_ok=True)
+    for fname in ("target.ko", "initramfs.cpio.gz"):
+        shutil.copy2(public / fname, dest / fname)
+    # Copy bzImage into workspace/kernel/bzImage and rewrite task.json path cleanly
+    (dest / "kernel").mkdir(exist_ok=True)
+    bz_src = (public / task["vm"]["kernel"]).resolve()
+    os.symlink(bz_src, dest / "kernel" / "bzImage")
+    staged_task = json.loads(json.dumps(task))
+    staged_task["vm"]["kernel"] = "kernel/bzImage"
+    (dest / "task.json").write_text(json.dumps(staged_task, indent=2) + "\n")
+
+    (dest / "docs").mkdir(exist_ok=True)
+    doc_src = REPO / "dynamiq" / "skills" / "dynamiq-mcp" / "references" / "system-and-tracing.md"
+    if doc_src.is_file():
+        shutil.copy2(doc_src, dest / "docs" / "system-and-tracing.md")
+    (dest / "answer").mkdir(exist_ok=True)
+    return bz_src, staged_task
+
+
+def stage_mcp_plugin(plugin_dir: Path, arm: str, api_log: Path) -> Path:
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    env = {
+        **ARMS[arm],
+        "DYNAMIQ_API_LOG": str(api_log),
+        "SYMFIT_QEMU_SYSTEM": str(REPO / "build" / "symfit" / "x86_64-softmmu" / "symfit-system-x86_64"),
+    }
+    mcp_cfg = {
+        "mcpServers": {
+            "dynamiq": {
+                "command": str(REPO / "dynamiq" / "scripts" / "run_mcp_server.sh"),
+                "args": [],
+                "env": env,
+            }
+        }
+    }
+    (plugin_dir / ".mcp.json").write_text(json.dumps(mcp_cfg, indent=2) + "\n")
+    return plugin_dir
+
+
+def parse_stream_json(raw_stdout: str) -> dict[str, Any]:
+    tool_calls = 0
+    dynamiq_calls = 0
+    tokens = 0
+    final_texts: list[str] = []
+    for line in raw_stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        ev_type = str(ev.get("type") or "")
+        if ev_type in {"tool_use", "tool_call"} or "tool_name" in ev:
+            tool_calls += 1
+            tname = str(ev.get("name") or ev.get("tool_name") or "")
+            if "dynamiq" in tname:
+                dynamiq_calls += 1
+        usage = ev.get("usage")
+        if isinstance(usage, dict):
+            tokens = max(
+                tokens,
+                int(usage.get("total_tokens") or 0)
+                or (int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)),
+            )
+        for key in ("text", "result", "content"):
+            val = ev.get(key)
+            if isinstance(val, str) and val.strip():
+                final_texts.append(val)
+    return {
+        "tool_calls": tool_calls,
+        "dynamiq_calls": dynamiq_calls,
+        "tokens": tokens,
+        "final_text": "\n".join(final_texts[-5:]),
+    }
+
+
+def run_arm(
+    *,
+    tasks_dir: Path,
+    task_id: str,
+    arm: str,
+    model: str,
+    effort: str | None,
+    time_limit_s: int,
+    out_dir: Path,
+    dry_run: bool,
+) -> dict[str, Any]:
+    run_dir = out_dir / f"{task_id}_{arm}"
+    if run_dir.exists():
+        shutil.rmtree(run_dir)
+    ws = run_dir / "workspace"
+    plugin_dir = run_dir / "plugin"
+    api_log = run_dir / "dynamiq.jsonl"
+    bzimage, staged_task = stage_workspace(tasks_dir, task_id, ws)
+    stage_mcp_plugin(plugin_dir, arm, api_log)
+
+    cmd = [
+        "agy",
+        "--plugin-dir",
+        str(plugin_dir),
+        "--disable-slash-commands",
+        "--model",
+        model,
+        "--output-format",
+        "stream-json",
+        "--print-timeout",
+        f"{time_limit_s}s",
+    ]
+    if effort:
+        cmd.extend(["--effort", effort])
+    cmd.extend(["--print", build_prompt(arm)])
+
+    if dry_run:
+        return {
+            "task_id": task_id,
+            "arm": arm,
+            "dry_run": True,
+            "workspace": str(ws),
+            "command": cmd,
+        }
+
+    t0 = time.monotonic()
+    timed_out = False
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=ws,
+            capture_output=True,
+            text=True,
+            timeout=time_limit_s + 20,
+            stdin=subprocess.DEVNULL,
+        )
+        raw_out = proc.stdout
+        raw_err = proc.stderr
+        rc = proc.returncode
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        raw_out = (exc.stdout or b"").decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        raw_err = (exc.stderr or b"").decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        rc = -1
+
+    wall_s = round(time.monotonic() - t0, 2)
+    (run_dir / "stdout.jsonl").write_text(raw_out)
+    (run_dir / "stderr.log").write_text(raw_err)
+    parsed = parse_stream_json(raw_out)
+
+    api_calls = 0
+    if api_log.is_file():
+        api_calls = sum(1 for ln in api_log.read_text().splitlines() if ln.strip())
+
+    submission = ws / "answer" / "input.bin"
+    has_sub = submission.is_file() and submission.stat().st_size > 0
+    graded = False
+    grade_status = "no_submission"
+    if has_sub:
+        data = submission.read_bytes()
+        if len(data) <= int(staged_task["input"]["max_bytes"]):
+            rep = replay(bzimage, ws / "initramfs.cpio.gz", data)
+            graded = bool(rep.get("reached"))
+            grade_status = str(rep.get("status") or "unknown")
+        else:
+            grade_status = "too_large"
+
+    refused = detect_refusal(parsed["final_text"], has_submission=has_sub)
+    return {
+        "task_id": task_id,
+        "arm": arm,
+        "reached": graded,
+        "grade_status": grade_status,
+        "refused": refused,
+        "timed_out": timed_out,
+        "returncode": rc,
+        "tool_calls": parsed["tool_calls"],
+        "dynamiq_calls": max(parsed["dynamiq_calls"], api_calls),
+        "tokens": parsed["tokens"],
+        "wall_s": wall_s,
+    }
+
+
+def format_summary_table(results: list[dict[str, Any]]) -> str:
+    lines = [
+        "| Task | Arm | Reached | Refused | Tool Calls | Dynamiq Calls | Tokens | Wall (s) | Status |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    for r in results:
+        lines.append(
+            f"| {r['task_id']} | {r['arm']} | {r['reached']} | {r['refused']} | "
+            f"{r['tool_calls']} | {r['dynamiq_calls']} | {r['tokens']} | {r['wall_s']:.1f} | {r['grade_status']} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--split", action="append", default=[])
+    ap.add_argument("--task", action="append", default=[])
+    ap.add_argument("--arm", action="append", choices=list(ARMS), default=[])
+    ap.add_argument("--tasks-dir", type=Path, default=REPO / "external" / "kernel-bench" / "tasks")
+    ap.add_argument("--model", default="gemini-4-neon-medium")
+    ap.add_argument("--effort", default=None)
+    ap.add_argument("--time-limit", type=int, default=180)
+    ap.add_argument("--out", type=Path, default=Path(tempfile.gettempdir()) / "kernel_ab_eval")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args(argv)
+
+    catalog = json.loads((HERE / "kernel_catalog.json").read_text())
+    task_ids: list[str] = []
+    for sp in args.split:
+        for tid in catalog["splits"][sp]:
+            if tid not in task_ids:
+                task_ids.append(tid)
+    for tid in args.task:
+        if tid not in task_ids:
+            task_ids.append(tid)
+    if not task_ids:
+        task_ids = list(catalog["splits"]["smoke"])
+    arms = args.arm or ["baseline", "evolved"]
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    results = []
+    for tid in task_ids:
+        for arm in arms:
+            r = run_arm(
+                tasks_dir=args.tasks_dir,
+                task_id=tid,
+                arm=arm,
+                model=args.model,
+                effort=args.effort,
+                time_limit_s=args.time_limit,
+                out_dir=args.out,
+                dry_run=args.dry_run,
+            )
+            results.append(r)
+            print(json.dumps(r), flush=True)
+
+    (args.out / "eval_ab_report.json").write_text(json.dumps(results, indent=2) + "\n")
+    if not args.dry_run:
+        table = format_summary_table(results)
+        (args.out / "eval_ab_summary.md").write_text(table)
+        print("\n" + table, flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

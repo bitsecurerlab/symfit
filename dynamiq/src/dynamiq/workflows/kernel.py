@@ -996,18 +996,25 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
                 fallback.append((idx, entry))
 
             candidates_to_flip = focused if focused else fallback
-            flips_done = 0
+            added_this_run = 0
+            attempts_this_run = 0
+            max_attempts_this_run = max(16, max_flips_per_run * 6)
             merged_patch: dict[int, int] = {}
             merged_count = 0
 
             for flip_idx, (idx, entry) in enumerate(candidates_to_flip):
-                if flips_done >= max_flips_per_run or solves >= max_solves or time.monotonic() >= deadline:
+                if (
+                    added_this_run >= max_flips_per_run
+                    or attempts_this_run >= max_attempts_this_run
+                    or solves >= max_solves
+                    or time.monotonic() >= deadline
+                ):
                     break
                 pc_str = str(entry["pc"]).lower()
                 taken = bool(entry.get("taken", False))
                 flip_key = (pc_str, not taken, idx)
                 attempted_flips.add(flip_key)
-                flips_done += 1
+                attempts_this_run += 1
                 solves += 1
                 try:
                     solve_res = _unwrap_result(session.solve_path_constraint(str(entry["label"]), negate=True))
@@ -1023,6 +1030,7 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
                     new_bytes, patch = _apply_assignments(candidate, assignments, base_offset)
                     if patch and new_bytes not in seen_inputs:
                         seen_inputs.add(new_bytes)
+                        added_this_run += 1
                         seq += 1
                         # Prioritize the deepest (newest) negated branch first, plus trace depth.
                         score = len(iter_entries) + new_edges + (2 if flip_idx == 0 else 0)
