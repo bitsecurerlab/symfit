@@ -3,6 +3,12 @@
 **MCP tools (9):** `start_system`, `probe_kernel`, `kernel_concolic_search`, `snapshot_save`, `snapshot_load`, `trace_start`, `trace_stop`, `trace_status`, `trace_get`  
 **Enable:** `enable_tools {"categories":["system"]}` mid-session, `--categories debug,system`, or `--profile full`.
 
+## Recommended System-Mode Solving Workflow
+When solving reachability / test-input generation inside a VM, **do not spend many turns manually reverse-engineering large constraint logic with `objdump`/Python**. Instead:
+1. **Brief static lookup (1–3 shell commands):** inspect symbols/disassembly only enough to identify (a) the input length/framing, (b) the entry point (`symbolize_at`, e.g. `"mod:entry"` or `"mod+0x..."`) where the guest input buffer is populated in memory, and (c) the buffer address expression (`symbolize_buffer`, e.g. `"rdi"`, `"rsi"`, `"[rsp+0x8]"`, or `"[mod:buf_sym]"`).
+2. **Launch & boot:** call `start_system` with explicit `cwd` (so relative `-kernel`/`-initrd` paths resolve) and `modules` (if analyzing a host module, enabling automatic CFG guidance and symbol relocation), then `advance {"mode":"continue", "wait_for":"<prompt>", "timeout":20.0}`. (If the guest image already loads the module at boot, do not re-run `insmod`.)
+3. **Verify & solve:** run one quick `probe_kernel` to confirm `symbolize_at` hits and records `constraint_count > 0`, then hand off to `kernel_concolic_search` with `trigger_command`, `target_addresses`, `symbolize_at`, `symbolize_buffer`, and `input_length`. For stateful targets, attach a 1M scratch `qcow2`, call `snapshot_save {"name":"booted"}` after boot, and pass `snapshot_id: "booted"`.
+
 ## Full-System QEMU VMs (`start_system`)
 - Launch with explicit QEMU args, e.g.:
   `start_system {"arch":"x86_64", "qemu_args":["-kernel","bzImage","-initrd","rootfs.cpio","-append","console=ttyS0 nokaslr","-nographic","-S"]}`
