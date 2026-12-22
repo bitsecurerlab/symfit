@@ -1,0 +1,25 @@
+{
+  "benchmark": "kernel-module-reachability",
+  "description": "System-mode variants of the user-mode Test-Comp reachability catalogs. Each task runs the same program inside target.ko; goal = reach_error entry.",
+  "kernel": {"version": "6.6.166", "config": "kconfig.fragment"},
+  "base_catalogs": [
+    "../catalog.json",
+    "../hard_catalog.json",
+    "../realworld_hard_catalog.json",
+    "../realworld_hard_v3_catalog.json",
+    "../realworld_hard_v4_catalog.json"
+  ],
+  "excluded": {
+    "h3_0003": "busybox od needs real stdio/file I/O (fgetc, setbuf, vasprintf)",
+    "h4_0002": "zlib envelope not ported to the kernel harness yet",
+    "h4_0003": "base64 envelope not ported; same od stdio dependency as h3_0003",
+    "rw_0011": "trusted witness does not reach in the kernel build (libc shim divergence); needs investigation"
+  },
+  "splits": {
+    "smoke": ["case_0042", "case_0046", "hard_0001", "rw_0003"],
+    "evolution": ["hard_0001", "hard_0003", "hard_0007", "hard_0011"],
+    "validation": ["rw_0001", "rw_0007", "h4_0005", "h3_0004"],
+    "holdout": ["h4_0004", "h3_0006", "case_0064", "case_0055"]
+  },
+  "notes": "Splits follow the user-mode convention (distinct program families per split). They are provisional until baseline agent runs calibrate difficulty under system mode."
+}

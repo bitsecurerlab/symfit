@@ -1,0 +1,24 @@
+#!/bin/sh
+# Init for SymFit system-mode benchmark guests.
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mount -t tmpfs tmpfs /tmp
+echo 0 > /proc/sys/kernel/kptr_restrict 2>/dev/null
+echo 1 > /proc/sys/kernel/printk 2>/dev/null
+
+for m in /lib/modules/*.ko; do
+    [ -e "$m" ] && insmod "$m"
+done
+
+if [ -f /input.bin ]; then
+    # Non-interactive replay (grader): deliver the input once and power off.
+    echo "BENCH_REPLAY_BEGIN"
+    feed -f /input.bin
+    echo "BENCH_REPLAY_END"
+    reboot -f  # QEMU runs with -no-reboot, so this exits the VM
+fi
+
+echo "BENCH_READY"
+export PS1='/ # '
+exec setsid cttyhack sh
