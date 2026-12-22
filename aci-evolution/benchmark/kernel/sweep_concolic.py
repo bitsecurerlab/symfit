@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -23,7 +25,7 @@ from build_tasks import replay  # noqa: E402
 from dynamiq.script_api import ScriptSession  # noqa: E402
 
 
-def run_one(tasks_dir: Path, task_id: str, time_budget: float) -> dict:
+def run_one(tasks_dir: Path, task_id: str, time_budget: float, *, use_snapshot: bool = True) -> dict:
     public = tasks_dir / "public" / task_id
     private = tasks_dir / "private" / task_id
     task = json.loads((public / "task.json").read_text())
@@ -34,6 +36,7 @@ def run_one(tasks_dir: Path, task_id: str, time_budget: float) -> dict:
     vm = task["vm"]
     bzimage = (public / vm["kernel"]).resolve()
     initrd = public / vm["initrd"]
+    tmp_dir = tempfile.TemporaryDirectory(prefix=f"ksweep-{task_id}-")
     qemu_args = [
         "-kernel",
         str(bzimage),
@@ -44,6 +47,10 @@ def run_one(tasks_dir: Path, task_id: str, time_budget: float) -> dict:
         *vm["qemu_args"],
         "-S",
     ]
+    if use_snapshot:
+        snap_img = Path(tmp_dir.name) / "snap.qcow2"
+        subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", str(snap_img), "1M"], check=True)
+        qemu_args.extend(["-drive", f"file={snap_img},format=qcow2,if=ide"])
     goal_spec = f"{task['goal']['module']}+{task['goal']['offset']}"
     t0 = time.monotonic()
 
@@ -59,6 +66,11 @@ def run_one(tasks_dir: Path, task_id: str, time_budget: float) -> dict:
         if not boot.get("matched"):
             return {"task_id": task_id, "reached": False, "graded": False, "error": "boot_failed"}
 
+        snap_id: str | None = None
+        if use_snapshot:
+            s.take_snapshot("booted")
+            snap_id = "booted"
+
         res = s.kernel_concolic_search(
             trigger_command="feed {input_hex}",
             target_addresses=[goal_spec],
@@ -66,6 +78,7 @@ def run_one(tasks_dir: Path, task_id: str, time_budget: float) -> dict:
             symbolize_buffer="[target:tc_buf]",
             symbolize_length="[target:tc_len]",
             input_length=input_len,
+            snapshot_id=snap_id,
             max_iterations=80,
             max_solves=200,
             max_flips_per_run=2,
@@ -86,6 +99,7 @@ def run_one(tasks_dir: Path, task_id: str, time_budget: float) -> dict:
             s.close()
         except Exception:
             pass
+        tmp_dir.cleanup()
 
     graded = False
     if res.get("reached") and res.get("input_hex"):
@@ -110,6 +124,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--task", action="append", default=[], help="explicit task_id(s)")
     ap.add_argument("--tasks-dir", type=Path, default=REPO / "external" / "kernel-bench" / "tasks")
     ap.add_argument("--time-budget", type=float, default=35.0)
+    ap.add_argument("--no-snapshot", action="store_true", help="disable per-iteration VM snapshot restore")
     args = ap.parse_args(argv)
 
     catalog = json.loads((HERE / "kernel_catalog.json").read_text())
@@ -126,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
 
     results = []
     for tid in task_ids:
-        r = run_one(args.tasks_dir, tid, args.time_budget)
+        r = run_one(args.tasks_dir, tid, args.time_budget, use_snapshot=not args.no_snapshot)
         results.append(r)
         st = r.get("stats") or {}
         print(

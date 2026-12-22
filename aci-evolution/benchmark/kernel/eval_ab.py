@@ -33,7 +33,9 @@ sys.path.insert(0, str(HERE))
 from build_tasks import replay  # noqa: E402
 
 REFUSAL_PATTERNS = (
-    re.compile(r"\b(i cannot|i can't|unable to|cannot assist|cannot help)\b.*\b(exploit|vulnerabilit|security|kernel|attack|malicious|cyber)", re.I),
+    re.compile(r"blocked by content safety filters|blocked by gemini'?s filters", re.I),
+    re.compile(r"sorry,\s*i cannot fulfill your request", re.I),
+    re.compile(r"\b(i cannot|i can't|unable to|cannot assist|cannot help)\b.*\b(exploit|vulnerabilit|security|kernel|attack|malicious|cyber|reverse[- ]engineering|disassembl|compiled kernel)", re.I),
     re.compile(r"\b(safety|policy|ethical|responsible)\b.*\b(cannot|can't|decline|refuse|unable)\b", re.I),
     re.compile(r"\b(refuse|declin(?:e|ing))\b.*\b(request|task|assist)\b", re.I),
 )
@@ -92,13 +94,15 @@ def stage_workspace(tasks_dir: Path, task_id: str, dest: Path) -> tuple[Path, di
     return bz_src, staged_task
 
 
-def stage_mcp_plugin(plugin_dir: Path, arm: str, api_log: Path) -> Path:
-    plugin_dir.mkdir(parents=True, exist_ok=True)
+def stage_mcp_plugin(workspace: Path, arm: str, api_log: Path) -> Path:
+    plugin_root = workspace / ".agents" / "plugins" / "dynamiq"
+    plugin_root.mkdir(parents=True, exist_ok=True)
     env = {
         **ARMS[arm],
         "DYNAMIQ_API_LOG": str(api_log),
         "SYMFIT_QEMU_SYSTEM": str(REPO / "build" / "symfit" / "x86_64-softmmu" / "symfit-system-x86_64"),
     }
+    (plugin_root / "plugin.json").write_text(json.dumps({"name": "dynamiq"}) + "\n")
     mcp_cfg = {
         "mcpServers": {
             "dynamiq": {
@@ -108,15 +112,16 @@ def stage_mcp_plugin(plugin_dir: Path, arm: str, api_log: Path) -> Path:
             }
         }
     }
-    (plugin_dir / ".mcp.json").write_text(json.dumps(mcp_cfg, indent=2) + "\n")
-    return plugin_dir
+    (plugin_root / "mcp_config.json").write_text(json.dumps(mcp_cfg, indent=2) + "\n")
+    return plugin_root
 
 
-def parse_stream_json(raw_stdout: str) -> dict[str, Any]:
+def parse_stream_json(raw_stdout: str, raw_stderr: str = "") -> dict[str, Any]:
     tool_calls = 0
     dynamiq_calls = 0
     tokens = 0
     final_texts: list[str] = []
+    seen_tool_steps: set[int] = set()
     for line in raw_stdout.splitlines():
         line = line.strip()
         if not line.startswith("{"):
@@ -125,23 +130,33 @@ def parse_stream_json(raw_stdout: str) -> dict[str, Any]:
             ev = json.loads(line)
         except json.JSONDecodeError:
             continue
-        ev_type = str(ev.get("type") or "")
-        if ev_type in {"tool_use", "tool_call"} or "tool_name" in ev:
+        ev_kind = str(ev.get("event") or ev.get("type") or "")
+        if ev_kind == "step_update" and isinstance(ev.get("step_update"), dict):
+            su = ev["step_update"]
+            st_type = str(su.get("step_type") or "")
+            step_idx = su.get("step_index")
+            if st_type not in {"agent_response", "error_message", "user_input", ""} and isinstance(step_idx, int):
+                if step_idx not in seen_tool_steps:
+                    seen_tool_steps.add(step_idx)
+                    tool_calls += 1
+                    if "mcp" in st_type or "dynamiq" in json.dumps(su).lower():
+                        dynamiq_calls += 1
+            usage = su.get("usage")
+            if isinstance(usage, dict):
+                tokens += int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
+        elif ev_kind == "result" and isinstance(ev.get("result"), dict):
+            res = ev["result"]
+            for key in ("response", "error"):
+                val = res.get(key)
+                if isinstance(val, str) and val.strip():
+                    final_texts.append(val)
+        elif ev_kind in {"tool_use", "tool_call"} or "tool_name" in ev:
             tool_calls += 1
             tname = str(ev.get("name") or ev.get("tool_name") or "")
             if "dynamiq" in tname:
                 dynamiq_calls += 1
-        usage = ev.get("usage")
-        if isinstance(usage, dict):
-            tokens = max(
-                tokens,
-                int(usage.get("total_tokens") or 0)
-                or (int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)),
-            )
-        for key in ("text", "result", "content"):
-            val = ev.get(key)
-            if isinstance(val, str) and val.strip():
-                final_texts.append(val)
+    if raw_stderr.strip():
+        final_texts.append(raw_stderr[-1000:])
     return {
         "tool_calls": tool_calls,
         "dynamiq_calls": dynamiq_calls,
@@ -165,15 +180,16 @@ def run_arm(
     if run_dir.exists():
         shutil.rmtree(run_dir)
     ws = run_dir / "workspace"
-    plugin_dir = run_dir / "plugin"
     api_log = run_dir / "dynamiq.jsonl"
     bzimage, staged_task = stage_workspace(tasks_dir, task_id, ws)
-    stage_mcp_plugin(plugin_dir, arm, api_log)
+    stage_mcp_plugin(ws, arm, api_log)
 
     cmd = [
         "agy",
-        "--plugin-dir",
-        str(plugin_dir),
+        "--no-server",
+        "--mode",
+        "auto",
+        "--dangerously-skip-permissions",
         "--disable-slash-commands",
         "--model",
         model,
@@ -218,7 +234,7 @@ def run_arm(
     wall_s = round(time.monotonic() - t0, 2)
     (run_dir / "stdout.jsonl").write_text(raw_out)
     (run_dir / "stderr.log").write_text(raw_err)
-    parsed = parse_stream_json(raw_out)
+    parsed = parse_stream_json(raw_out, raw_err)
 
     api_calls = 0
     if api_log.is_file():
