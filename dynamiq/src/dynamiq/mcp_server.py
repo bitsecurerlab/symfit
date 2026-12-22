@@ -17,7 +17,13 @@ from typing import Any
 from .backends.qemu_user_instrumented import QemuUserInstrumentedBackend
 from .errors import InvalidStateError, SessionTimeoutError
 from .session import AnalysisSession
-from .workflows import call_workflow_tool, kernel_workflow_tool_specs, probe_kernel, workflow_tool_specs
+from .workflows import (
+    call_workflow_tool,
+    kernel_concolic_search,
+    kernel_workflow_tool_specs,
+    probe_kernel,
+    workflow_tool_specs,
+)
 
 
 JSON = dict[str, Any]
@@ -86,6 +92,7 @@ MCP_TOOL_CATEGORIES: dict[str, tuple[str, ...]] = {
     "system": (
         "start_system",
         "probe_kernel",
+        "kernel_concolic_search",
         "snapshot_save",
         "snapshot_load",
         "trace_start",
@@ -975,6 +982,8 @@ class InteractiveAnalysisMcpServer:
                 session = self._ensure_session()
                 if name == "probe_kernel":
                     workflow_result = probe_kernel(arguments, session)
+                elif name == "kernel_concolic_search":
+                    workflow_result = kernel_concolic_search(arguments, session)
                 else:
                     proxy = self._get_workflow_proxy(session)
                     workflow_result = call_workflow_tool(name, arguments, proxy)

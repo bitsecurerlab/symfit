@@ -1,6 +1,6 @@
 # System-Mode VMs & Tracing (`system` Category)
 
-**MCP tools (8):** `start_system`, `probe_kernel`, `snapshot_save`, `snapshot_load`, `trace_start`, `trace_stop`, `trace_status`, `trace_get`  
+**MCP tools (9):** `start_system`, `probe_kernel`, `kernel_concolic_search`, `snapshot_save`, `snapshot_load`, `trace_start`, `trace_stop`, `trace_status`, `trace_get`  
 **Enable:** `enable_tools {"categories":["system"]}` mid-session, `--categories debug,system`, or `--profile full`.
 
 ## Full-System QEMU VMs (`start_system`)
@@ -14,6 +14,9 @@
   - Prefer `probe_kernel` over manual `bp_add` + `send_bytes` + `advance` + `symbolize_mem` loops once the VM is booted (or pass `snapshot_id` to restore a booted snapshot first).
   - Supports hex addresses, `module+0xoffset` (e.g. `"target+0x5f0"`), `module:symbol`, and bare kernel symbols for `target_addresses`, `avoid_addresses`, and `symbolize_at`.
   - Pass `symbolize_at` + `symbolize_buffer` (register, `reg+off`, or `[ptr]`/`[mod:sym]` deref) + `symbolize_length` (int, register, or `[mod:sym]`) and/or `symbolize_register` to automatically taint kernel inputs and return collected path constraints, registers, backtrace, and serial output in one call.
+- **Automated kernel SMT search (`kernel_concolic_search`):**
+  - Iteratively runs `trigger_command` (substituting `{input_hex}`), breaks at `symbolize_at`, symbolizes `symbolize_buffer`, collects per-iteration path constraints, and solves negated branches with Z3 until any `target_addresses` breakpoint is reached.
+  - Pass `snapshot_id` for stateful drivers so each iteration starts from a clean booted snapshot; omit `snapshot_id` for stateless device triggers to run directly in the booted VM.
 - **VM snapshots (`snapshot_save`, `snapshot_load`):**
   - Save once after boot (`snapshot_save {"name":"booted"}`) and restore (`snapshot_load {"snapshot_id":"booted"}`) between experiments to skip reboot latency.
   - QEMU `savevm` requires at least one writable `qcow2` drive attached to the VM. For diskless `-kernel`/`-initrd` guests, create a tiny scratch image (`qemu-img create -f qcow2 snap.qcow2 1M`) and attach it with `-drive file=snap.qcow2,format=qcow2,if=virtio` (or `if=ide`).

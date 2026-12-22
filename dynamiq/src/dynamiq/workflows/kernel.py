@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import re
 import time
 from typing import Any
@@ -16,6 +17,17 @@ _DEFAULT_TIMEOUT = 20.0
 _MAX_TIMEOUT = 120.0
 _DEFAULT_CONSTRAINT_LIMIT = 128
 _MAX_CONSTRAINT_LIMIT = 512
+_DEFAULT_INPUT_LENGTH = 32
+_MAX_INPUT_LENGTH = 4096
+_DEFAULT_MAX_ITERATIONS = 64
+_MAX_ITERATIONS_CAP = 256
+_DEFAULT_MAX_SOLVES = 256
+_MAX_SOLVES_CAP = 640
+_DEFAULT_MAX_FLIPS_PER_RUN = 3
+_MAX_FLIPS_PER_RUN_CAP = 8
+_DEFAULT_TIME_BUDGET_S = 90.0
+_MAX_TIME_BUDGET_S = 180.0
+_UNSAT_PC_CIRCUIT_BREAKER = 6
 
 
 def kernel_workflow_tool_specs() -> list[dict[str, Any]]:
@@ -137,7 +149,133 @@ def kernel_workflow_tool_specs() -> list[dict[str, Any]]:
                 "required": ["trigger_command", "target_addresses"],
                 "additionalProperties": False,
             },
-        }
+        },
+        {
+            "name": "kernel_concolic_search",
+            "description": (
+                "Automated bounded concolic SMT search inside a booted system-mode Linux VM. "
+                "Iteratively delivers candidate inputs via trigger_command ('{input_hex}'), breaks at "
+                "symbolize_at, symbolizes the kernel input buffer (tracking per-iteration base_offset), "
+                "collects new path constraints, solves negated branches with Z3 (including parallel patch "
+                "merging), and explores until any target_addresses breakpoint is reached or budgets expire. "
+                "Optionally restores snapshot_id before each iteration for stateful drivers."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "trigger_command": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Guest shell command with '{input_hex}' placeholder (e.g. 'feed {input_hex}').",
+                    },
+                    "target_addresses": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "description": "Goal breakpoints (hex, 'module+0xoff', 'module:symbol', or symbol).",
+                    },
+                    "avoid_addresses": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "default": [],
+                        "description": "Optional early-stop avoid breakpoints (same target syntax).",
+                    },
+                    "symbolize_at": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Entry breakpoint where the kernel input buffer is symbolized.",
+                    },
+                    "symbolize_buffer": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Guest buffer address expression at symbolize_at (reg, reg+off, '[ptr]', '[mod:sym]', or hex).",
+                    },
+                    "symbolize_length": {
+                        "type": ["integer", "string", "null"],
+                        "description": "Optional byte count expression at symbolize_at (defaults to input_length).",
+                    },
+                    "input_length": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": _MAX_INPUT_LENGTH,
+                        "default": _DEFAULT_INPUT_LENGTH,
+                        "description": "Exact candidate input byte length.",
+                    },
+                    "seed_hex": {
+                        "type": ["string", "null"],
+                        "description": "Optional initial hex seed prefix.",
+                    },
+                    "seed_utf8": {
+                        "type": ["string", "null"],
+                        "description": "Optional initial UTF-8 seed prefix.",
+                    },
+                    "fill_byte": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 255,
+                        "default": 0,
+                        "description": "Fill/pad byte 0-255 (default 0).",
+                    },
+                    "snapshot_id": {
+                        "type": ["string", "null"],
+                        "description": "Optional VM snapshot to restore before each iteration.",
+                    },
+                    "focus_module": {
+                        "type": ["string", "null"],
+                        "description": "Optional loaded module name to prioritize branch flips within.",
+                    },
+                    "privilege": {
+                        "type": ["integer", "null"],
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Privilege filter for breakpoints (0 = ring-0 kernel; null = any).",
+                    },
+                    "completion_marker": {
+                        "type": "string",
+                        "default": "/ # ",
+                        "description": "Serial output marker indicating the trigger command finished.",
+                    },
+                    "max_iterations": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": _MAX_ITERATIONS_CAP,
+                        "default": _DEFAULT_MAX_ITERATIONS,
+                    },
+                    "max_solves": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": _MAX_SOLVES_CAP,
+                        "default": _DEFAULT_MAX_SOLVES,
+                    },
+                    "max_flips_per_run": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": _MAX_FLIPS_PER_RUN_CAP,
+                        "default": _DEFAULT_MAX_FLIPS_PER_RUN,
+                    },
+                    "constraint_limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": _MAX_CONSTRAINT_LIMIT,
+                        "default": _DEFAULT_CONSTRAINT_LIMIT,
+                    },
+                    "step_timeout": {
+                        "type": "number",
+                        "minimum": 0.5,
+                        "maximum": _MAX_TIMEOUT,
+                        "default": _DEFAULT_TIMEOUT,
+                    },
+                    "time_budget_s": {
+                        "type": "number",
+                        "minimum": 1.0,
+                        "maximum": _MAX_TIME_BUDGET_S,
+                        "default": _DEFAULT_TIME_BUDGET_S,
+                    },
+                },
+                "required": ["trigger_command", "target_addresses", "symbolize_at", "symbolize_buffer"],
+                "additionalProperties": False,
+            },
+        },
     ]
 
 
@@ -515,5 +653,431 @@ def run_probe_kernel(arguments: dict[str, Any], session: Any) -> dict[str, Any]:
             payload["disassembly"] = dis_res.get("instructions", dis_res)
 
         return payload
+    finally:
+        _restore_breakpoints(session, saved_bps, saved_conds)
+
+
+def _build_kernel_seed(arguments: dict[str, Any]) -> bytes:
+    input_length = min(_MAX_INPUT_LENGTH, max(1, int(arguments.get("input_length", _DEFAULT_INPUT_LENGTH))))
+    fill_byte = max(0, min(255, int(arguments.get("fill_byte", 0))))
+    prefix = b""
+    seed_hex = arguments.get("seed_hex")
+    seed_utf8 = arguments.get("seed_utf8")
+    if isinstance(seed_hex, str) and seed_hex.strip():
+        cleaned = "".join(seed_hex.split())
+        if cleaned.startswith(("0x", "0X")):
+            cleaned = cleaned[2:]
+        prefix = bytes.fromhex(cleaned)
+    elif isinstance(seed_utf8, str) and seed_utf8:
+        prefix = seed_utf8.encode("utf-8")
+    if len(prefix) >= input_length:
+        return prefix[:input_length]
+    return prefix + bytes([fill_byte]) * (input_length - len(prefix))
+
+
+def _infer_focus_range(
+    session: Any,
+    focus_module: str | None,
+    raw_targets: list[Any],
+    symbolize_at: str,
+) -> tuple[int, int] | None:
+    mod_name = focus_module.strip() if isinstance(focus_module, str) and focus_module.strip() else None
+    if not mod_name:
+        for spec in (*raw_targets, symbolize_at):
+            text = str(spec).strip()
+            m = _MOD_OFFSET_RE.match(text)
+            if m:
+                mod_name = m.group(1)
+                break
+            if ":" in text and not text.startswith(("0x", "0X")):
+                mod_name = text.split(":", 1)[0].strip()
+                break
+    if not mod_name:
+        return None
+    try:
+        info = session._resolve_module(mod_name)
+        base = int(info["load_base"])
+        size = int(info.get("size") or 0)
+        if base > 0 and size > 0:
+            return (base, base + size)
+        if base > 0:
+            return (base, base + 0x100000)
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _apply_assignments(base: bytes, assignments: list[dict[str, Any]], base_offset: int) -> tuple[bytes, dict[int, int]]:
+    mut = bytearray(base)
+    patch: dict[int, int] = {}
+    n = len(mut)
+    for item in assignments:
+        if not isinstance(item, dict):
+            continue
+        raw_off = item.get("offset")
+        raw_val = item.get("value")
+        if raw_off is None or raw_val is None:
+            continue
+        rel = _parse_hex_or_int(raw_off) - base_offset
+        if 0 <= rel < n:
+            val = _parse_hex_or_int(raw_val) & 0xFF
+            mut[rel] = val
+            patch[rel] = val
+    return bytes(mut), patch
+
+
+def _drain_to_marker(session: Any, marker: str, cursor: int, timeout: float) -> int:
+    """When paused mid-syscall without snapshot restore, continue back to the shell prompt."""
+    session.bp_clear()
+    res = _unwrap_result(
+        session.advance(
+            mode="continue",
+            timeout=timeout,
+            wait_for=marker,
+            stdout_cursor=cursor,
+        )
+    )
+    return int(res.get("cursor", cursor))
+
+
+def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[str, Any]:
+    """Bounded concolic SMT search over a booted system-mode Linux VM."""
+    if not getattr(session, "_is_system_mode", lambda: False)():
+        raise InvalidStateError(
+            "kernel_concolic_search requires an active system-mode session (call start_system first)"
+        )
+
+    trigger_template = str(arguments.get("trigger_command") or "").strip()
+    if not trigger_template:
+        raise ValueError("trigger_command is required")
+    if "{input_hex}" not in trigger_template:
+        raise ValueError("trigger_command must include '{input_hex}' placeholder")
+
+    raw_targets = arguments.get("target_addresses")
+    if not isinstance(raw_targets, list) or not raw_targets:
+        raise ValueError("target_addresses must be a non-empty list")
+    raw_avoids = arguments.get("avoid_addresses") or []
+    if not isinstance(raw_avoids, list):
+        raise ValueError("avoid_addresses must be a list")
+
+    symbolize_at = str(arguments.get("symbolize_at") or "").strip()
+    symbolize_buffer = str(arguments.get("symbolize_buffer") or "").strip()
+    symbolize_length = arguments.get("symbolize_length")
+    if not symbolize_at or not symbolize_buffer:
+        raise ValueError("symbolize_at and symbolize_buffer are required")
+
+    snapshot_id = arguments.get("snapshot_id")
+    use_snapshot = isinstance(snapshot_id, str) and bool(snapshot_id.strip())
+    snapshot_name = snapshot_id.strip() if use_snapshot else None
+    focus_module = arguments.get("focus_module")
+    privilege = arguments.get("privilege", 0)
+    completion_marker = str(arguments.get("completion_marker") or "/ # ")
+    max_iterations = min(_MAX_ITERATIONS_CAP, max(1, int(arguments.get("max_iterations", _DEFAULT_MAX_ITERATIONS))))
+    max_solves = min(_MAX_SOLVES_CAP, max(1, int(arguments.get("max_solves", _DEFAULT_MAX_SOLVES))))
+    max_flips_per_run = min(
+        _MAX_FLIPS_PER_RUN_CAP, max(1, int(arguments.get("max_flips_per_run", _DEFAULT_MAX_FLIPS_PER_RUN)))
+    )
+    constraint_limit = min(
+        _MAX_CONSTRAINT_LIMIT, max(1, int(arguments.get("constraint_limit", _DEFAULT_CONSTRAINT_LIMIT)))
+    )
+    step_timeout = min(_MAX_TIMEOUT, max(0.5, float(arguments.get("step_timeout", _DEFAULT_TIMEOUT))))
+    time_budget_s = min(_MAX_TIME_BUDGET_S, max(1.0, float(arguments.get("time_budget_s", _DEFAULT_TIME_BUDGET_S))))
+
+    t0 = time.monotonic()
+    deadline = t0 + time_budget_s
+    seed = _build_kernel_seed(arguments)
+
+    if use_snapshot and snapshot_name:
+        session.restore_snapshot(snapshot_name)
+
+    # Pre-resolve all symbolic targets once while at the shell prompt
+    resolved_targets: dict[str, str] = {}
+    pre_resolved_exprs: dict[str, int] = {}
+
+    target_addrs: list[int] = []
+    for spec in raw_targets:
+        addr = resolve_kernel_target(session, str(spec))
+        resolved_targets[str(spec)] = hex(addr)
+        target_addrs.append(addr)
+
+    avoid_addrs: list[int] = []
+    for spec in raw_avoids:
+        addr = resolve_kernel_target(session, str(spec))
+        resolved_targets[str(spec)] = hex(addr)
+        avoid_addrs.append(addr)
+
+    entry_addr = resolve_kernel_target(session, symbolize_at)
+    resolved_targets[symbolize_at] = hex(entry_addr)
+    _maybe_pre_resolve_expr(session, symbolize_buffer, pre_resolved_exprs)
+    if symbolize_length is not None:
+        _maybe_pre_resolve_expr(session, symbolize_length, pre_resolved_exprs)
+
+    focus_range = _infer_focus_range(session, focus_module, raw_targets, symbolize_at)
+
+    target_set = set(target_addrs)
+    avoid_set = set(avoid_addrs)
+
+    saved_bps = list(getattr(session, "breakpoints", []))
+    saved_conds = dict(getattr(session, "breakpoint_conditions", {}))
+    bp_kwargs: dict[str, Any] = {}
+    if privilege is not None:
+        bp_kwargs["privilege"] = int(privilege)
+
+    frontier: list[tuple[int, int, int, bytes]] = []
+    seq = 0
+    heapq.heappush(frontier, (0, 0, seq, seed))
+    seen_inputs: set[bytes] = {seed}
+    seen_edges: set[tuple[str, bool]] = set()
+    attempted_flips: set[tuple[str, bool, int]] = set()
+    unsat_pc_counts: dict[str, int] = {}
+
+    iterations = 0
+    solves = 0
+    sat_solves = 0
+    unsat_solves = 0
+    solve_errors = 0
+    last_solve_error: str | None = None
+    best_input = seed
+    best_depth = -1
+    stop_reason = "frontier_exhausted"
+
+    try:
+        while frontier and iterations < max_iterations and solves < max_solves:
+            if time.monotonic() >= deadline:
+                stop_reason = "time_budget"
+                break
+
+            _, depth, _, candidate = heapq.heappop(frontier)
+            iterations += 1
+
+            if use_snapshot and snapshot_name and iterations > 1:
+                session.restore_snapshot(snapshot_name)
+
+            # Snapshot constraint count before this iteration
+            before_resp = _unwrap_result(session.recent_path_constraints(limit=1))
+            before_total = int(before_resp.get("total", before_resp.get("count", 0)) or 0)
+
+            # Arm entry + goal + avoid breakpoints
+            session.bp_clear()
+            session.bp_add(hex(entry_addr), **bp_kwargs)
+            for addr in target_addrs + avoid_addrs:
+                if addr != entry_addr:
+                    session.bp_add(hex(addr), **bp_kwargs)
+
+            cursor = session._stream_cursor("stdout")
+            trigger_cmd = trigger_template.replace("{input_hex}", candidate.hex())
+            session.write_stdin(trigger_cmd + "\n", symbolic=False)
+
+            leg1 = _unwrap_result(
+                session.advance(
+                    mode="continue",
+                    timeout=step_timeout,
+                    wait_for=completion_marker,
+                    stdout_cursor=cursor,
+                )
+            )
+            cursor = int(leg1.get("cursor", cursor))
+            pc1 = _parse_hex_or_int(leg1["pc"]) if isinstance(leg1.get("pc"), str) else None
+
+            if pc1 is not None and pc1 in target_set:
+                return {
+                    "reached": True,
+                    "matched_address": hex(pc1),
+                    "input_hex": candidate.hex(),
+                    "resolved_targets": resolved_targets,
+                    "stop_reason": "target_reached",
+                    "stats": {
+                        "iterations": iterations,
+                        "solves": solves,
+                        "sat_solves": sat_solves,
+                        "unsat_solves": unsat_solves,
+                        "solve_errors": solve_errors,
+                        "unique_edges": len(seen_edges),
+                        "elapsed_s": round(time.monotonic() - t0, 3),
+                    },
+                }
+
+            if leg1.get("stop_reason") != "breakpoint" or pc1 != entry_addr:
+                if not use_snapshot and not leg1.get("matched"):
+                    _drain_to_marker(session, completion_marker, cursor, step_timeout)
+                continue
+
+            # Symbolize kernel input buffer at entry_addr
+            buf_addr = _evaluate_value_expr(session, symbolize_buffer, resolved_symbols=pre_resolved_exprs)
+            buf_len = (
+                _evaluate_value_expr(session, symbolize_length, resolved_symbols=pre_resolved_exprs)
+                if symbolize_length is not None
+                else len(candidate)
+            )
+            if buf_len <= 0 or buf_len > _MAX_SYMBOLIZE_LENGTH:
+                raise InvalidStateError(
+                    f"symbolize_length evaluated to {buf_len}, expected 1..{_MAX_SYMBOLIZE_LENGTH}"
+                )
+            sym_res = _unwrap_result(session.symbolize_memory(hex(buf_addr), buf_len, name="input"))
+            base_offset = int(sym_res.get("base_offset", 0) or 0)
+
+            if entry_addr not in target_set and entry_addr not in avoid_set:
+                session.bp_del(hex(entry_addr))
+
+            leg2 = _unwrap_result(
+                session.advance(
+                    mode="continue",
+                    timeout=step_timeout,
+                    wait_for=completion_marker,
+                    stdout_cursor=cursor,
+                )
+            )
+            cursor = int(leg2.get("cursor", cursor))
+            final_pc = _parse_hex_or_int(leg2["pc"]) if isinstance(leg2.get("pc"), str) else None
+
+            if final_pc is not None and final_pc in target_set:
+                return {
+                    "reached": True,
+                    "matched_address": hex(final_pc),
+                    "input_hex": candidate.hex(),
+                    "resolved_targets": resolved_targets,
+                    "stop_reason": "target_reached",
+                    "stats": {
+                        "iterations": iterations,
+                        "solves": solves,
+                        "sat_solves": sat_solves,
+                        "unsat_solves": unsat_solves,
+                        "solve_errors": solve_errors,
+                        "unique_edges": len(seen_edges),
+                        "elapsed_s": round(time.monotonic() - t0, 3),
+                    },
+                }
+
+            # Collect ONLY the new path constraints from this iteration
+            after_resp = _unwrap_result(session.recent_path_constraints(limit=constraint_limit))
+            raw_entries = list(after_resp.get("constraints") or after_resp.get("entries") or [])
+            after_total = int(after_resp.get("total", len(raw_entries)) or 0)
+            delta = max(0, after_total - before_total)
+            iter_entries = list(reversed(raw_entries[: min(delta, len(raw_entries))]))
+
+            new_edges = 0
+            for entry in iter_entries:
+                pc_str = str(entry.get("pc", "")).lower()
+                taken = bool(entry.get("taken", False))
+                edge = (pc_str, taken)
+                if edge not in seen_edges:
+                    seen_edges.add(edge)
+                    new_edges += 1
+
+            if len(iter_entries) > best_depth:
+                best_depth = len(iter_entries)
+                best_input = candidate
+
+            # Select candidate branches to flip (focus module first, newest first)
+            focused: list[tuple[int, dict[str, Any]]] = []
+            fallback: list[tuple[int, dict[str, Any]]] = []
+            for idx in range(len(iter_entries) - 1, -1, -1):
+                entry = iter_entries[idx]
+                if entry.get("exportable") is False:
+                    continue
+                pc_str = str(entry.get("pc", "")).lower()
+                label = entry.get("label")
+                if not pc_str or not label:
+                    continue
+                taken = bool(entry.get("taken", False))
+                flip_key = (pc_str, not taken, idx)
+                if flip_key in attempted_flips:
+                    continue
+                if unsat_pc_counts.get(pc_str, 0) >= _UNSAT_PC_CIRCUIT_BREAKER:
+                    continue
+                if focus_range is not None:
+                    try:
+                        pc_int = int(pc_str, 0)
+                        if focus_range[0] <= pc_int < focus_range[1]:
+                            focused.append((idx, entry))
+                            continue
+                    except ValueError:
+                        pass
+                fallback.append((idx, entry))
+
+            candidates_to_flip = focused if focused else fallback
+            flips_done = 0
+            merged_patch: dict[int, int] = {}
+            merged_count = 0
+
+            for flip_idx, (idx, entry) in enumerate(candidates_to_flip):
+                if flips_done >= max_flips_per_run or solves >= max_solves or time.monotonic() >= deadline:
+                    break
+                pc_str = str(entry["pc"]).lower()
+                taken = bool(entry.get("taken", False))
+                flip_key = (pc_str, not taken, idx)
+                attempted_flips.add(flip_key)
+                flips_done += 1
+                solves += 1
+                try:
+                    solve_res = _unwrap_result(session.solve_path_constraint(str(entry["label"]), negate=True))
+                except Exception as exc:  # noqa: BLE001
+                    solve_errors += 1
+                    last_solve_error = str(exc)
+                    continue
+
+                status = str(solve_res.get("status", "")).lower()
+                if status == "sat":
+                    sat_solves += 1
+                    assignments = solve_res.get("assignments") or []
+                    new_bytes, patch = _apply_assignments(candidate, assignments, base_offset)
+                    if patch and new_bytes not in seen_inputs:
+                        seen_inputs.add(new_bytes)
+                        seq += 1
+                        # Prioritize the deepest (newest) negated branch first, plus trace depth.
+                        score = len(iter_entries) + new_edges + (2 if flip_idx == 0 else 0)
+                        heapq.heappush(frontier, (-score, -(depth + 1), seq, new_bytes))
+                        # Accumulate disjoint patches for parallel merging
+                        if not (set(patch) & set(merged_patch)):
+                            merged_patch.update(patch)
+                            merged_count += 1
+                elif status == "unsat":
+                    unsat_solves += 1
+                    unsat_pc_counts[pc_str] = unsat_pc_counts.get(pc_str, 0) + 1
+                else:
+                    solve_errors += 1
+                    last_solve_error = str(solve_res.get("error") or status or "unknown")
+
+            if merged_count >= 2:
+                combined = bytearray(candidate)
+                for off, val in merged_patch.items():
+                    combined[off] = val
+                combined_bytes = bytes(combined)
+                if combined_bytes not in seen_inputs:
+                    seen_inputs.add(combined_bytes)
+                    seq += 1
+                    heapq.heappush(
+                        frontier,
+                        (-(len(iter_entries) + new_edges + merged_count + 2), -(depth + merged_count), seq, combined_bytes),
+                    )
+
+            # If paused mid-syscall (e.g. avoid bp) without snapshot, drain back to shell prompt
+            if not use_snapshot and not leg2.get("matched"):
+                _drain_to_marker(session, completion_marker, cursor, step_timeout)
+
+        if iterations >= max_iterations:
+            stop_reason = "max_iterations"
+        elif solves >= max_solves:
+            stop_reason = "max_solves"
+
+        out: dict[str, Any] = {
+            "reached": False,
+            "best_input_hex": best_input.hex(),
+            "resolved_targets": resolved_targets,
+            "stop_reason": stop_reason,
+            "stats": {
+                "iterations": iterations,
+                "solves": solves,
+                "sat_solves": sat_solves,
+                "unsat_solves": unsat_solves,
+                "solve_errors": solve_errors,
+                "unique_edges": len(seen_edges),
+                "remaining_frontier": len(frontier),
+                "elapsed_s": round(time.monotonic() - t0, 3),
+            },
+        }
+        if last_solve_error:
+            out["last_solve_error"] = last_solve_error
+        return out
     finally:
         _restore_breakpoints(session, saved_bps, saved_conds)

@@ -104,3 +104,55 @@ def test_live_probe_kernel_concrete_miss_and_symbolic_hit() -> None:
         assert any("[target]" in sym for sym in frame_syms), hit["backtrace"]
     finally:
         s.close()
+
+
+@pytest.mark.live_qemu
+def test_live_kernel_concolic_search_solves_from_zero_seed() -> None:
+    """Solve a real Test-Comp task (case_0042, byte_add-1) inside the live Linux 6.6 kernel from all zeros."""
+    if os.environ.get("RUN_LIVE_QEMU") != "1":
+        pytest.skip("set RUN_LIVE_QEMU=1 to run live qemu-system integration tests")
+    task_id = "case_0042"
+    public = TASKS / "public" / task_id
+    private = TASKS / "private" / task_id
+    if not QEMU.exists() or not (public / "task.json").exists() or not (private / "target.ko").exists():
+        pytest.skip("case_0042 kernel benchmark task not built")
+    task = json.loads((public / "task.json").read_text())
+    vm = task["vm"]
+    qemu_args = [
+        "-kernel",
+        str((public / vm["kernel"]).resolve()),
+        "-initrd",
+        str(public / vm["initrd"]),
+        "-append",
+        vm["append"],
+        *vm["qemu_args"],
+        "-S",
+    ]
+    goal_spec = f"{task['goal']['module']}+{task['goal']['offset']}"
+
+    s = ScriptSession.system(
+        qemu_system_path=str(QEMU),
+        qemu_args=qemu_args,
+        arch="x86_64",
+        modules={"target": str(private / "target.ko")},
+    )
+    try:
+        s.start()
+        boot = s.session.advance("continue", timeout=60.0, wait_for=PROMPT)["result"]
+        assert boot["matched"], boot
+
+        res = s.kernel_concolic_search(
+            trigger_command="feed {input_hex}",
+            target_addresses=[goal_spec],
+            symbolize_at="target:target_main",
+            symbolize_buffer="[target:tc_buf]",
+            symbolize_length="[target:tc_len]",
+            input_length=8,
+            max_iterations=24,
+            max_solves=64,
+            time_budget_s=60.0,
+        )
+        assert res["reached"] is True, res
+        assert len(bytes.fromhex(res["input_hex"])) == 8
+    finally:
+        s.close()

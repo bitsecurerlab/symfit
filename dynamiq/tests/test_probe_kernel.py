@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 
 from dynamiq.mcp_server import InteractiveAnalysisMcpServer
-from dynamiq.workflows.kernel import resolve_kernel_target, run_probe_kernel
+from dynamiq.workflows.kernel import resolve_kernel_target, run_kernel_concolic_search, run_probe_kernel
 
 
 class _FakeKernelSession:
@@ -179,3 +179,121 @@ def test_mcp_probe_kernel_category_gating() -> None:
 
     prims = InteractiveAnalysisMcpServer(profile="primitives")
     assert "probe_kernel" not in prims._tools
+    assert "kernel_concolic_search" not in prims._tools
+    assert "kernel_concolic_search" in core._tools
+
+
+def test_kernel_concolic_search_tracks_base_offset_and_solves() -> None:
+    """Multi-iteration mock: verifies base_offset subtraction and constraint delta slicing."""
+    secret = bytes([0x41, 0x42, 0x43, 0x44])
+
+    class _MockConcolicKernelSession:
+        def __init__(self) -> None:
+            self.breakpoints: list[int] = []
+            self.breakpoint_conditions: dict[int, dict[str, Any]] = {}
+            self.next_base_offset = 0
+            self.all_constraints: list[dict[str, Any]] = []
+            self.label_to_solve: dict[str, list[dict[str, int]]] = {}
+            self.current_input = b""
+            self.current_base = 0
+            self.leg = 0
+            self.snapshots: list[str] = []
+
+        def _is_system_mode(self) -> bool:
+            return True
+
+        def _resolve_module(self, name: str) -> dict[str, Any]:
+            assert name == "target"
+            return {"load_base": 0xFFFFFFFFA0000000, "size": 0x4000, "path": "/tmp/target.ko"}
+
+        def _resolve_symbol_breakpoint(self, symbol: str, module: str | None) -> tuple[int, dict[str, Any]]:
+            table = {
+                ("target", "target_main"): 0xFFFFFFFFA0000200,
+                ("target", "tc_buf"): 0xFFFFFFFFA0003000,
+            }
+            return table[(module, symbol)], {}
+
+        def restore_snapshot(self, sid: str) -> dict[str, Any]:
+            self.snapshots.append(sid)
+            return {"result": {"snapshot_id": sid}}
+
+        def bp_clear(self) -> dict[str, Any]:
+            self.breakpoints.clear()
+            return {"result": {}}
+
+        def bp_add(self, address: str, **kwargs: Any) -> dict[str, Any]:
+            del kwargs
+            self.breakpoints.append(int(address, 0))
+            return {"result": {"armed": True}}
+
+        def bp_del(self, address: str) -> dict[str, Any]:
+            val = int(address, 0)
+            if val in self.breakpoints:
+                self.breakpoints.remove(val)
+            return {"result": {}}
+
+        def _stream_cursor(self, _name: str) -> int:
+            return 0
+
+        def write_stdin(self, data: str, symbolic: bool = False) -> dict[str, Any]:
+            del symbolic
+            hex_part = data.strip().split()[-1]
+            self.current_input = bytes.fromhex(hex_part)
+            self.leg = 0
+            return {"result": {"written": len(data)}}
+
+        def read_memory(self, address: str, size: int) -> dict[str, Any]:
+            assert int(address, 0) == 0xFFFFFFFFA0003000
+            return {"result": {"bytes": (0xFFFF888000550000).to_bytes(size, "little").hex()}}
+
+        def symbolize_memory(self, address: str, size: int, name: str | None = None) -> dict[str, Any]:
+            del address, name
+            self.current_base = self.next_base_offset
+            self.next_base_offset += size
+            return {"result": {"size": size, "base_offset": self.current_base}}
+
+        def advance(self, **kwargs: Any) -> dict[str, Any]:
+            del kwargs
+            self.leg += 1
+            if self.leg == 1:
+                return {"result": {"stop_reason": "breakpoint", "pc": "0xffffffffa0000200", "matched": False, "cursor": 1}}
+            # Leg 2: compare byte by byte against secret
+            for idx, expected in enumerate(secret):
+                lbl = f"0x{len(self.all_constraints) + 1:x}"
+                matched_byte = self.current_input[idx] == expected
+                self.all_constraints.append(
+                    {"pc": hex(0xFFFFFFFFA0000300 + idx * 4), "label": lbl, "taken": matched_byte, "exportable": True}
+                )
+                if not matched_byte:
+                    self.label_to_solve[lbl] = [{"offset": self.current_base + idx, "value": expected}]
+                    return {"result": {"stop_reason": "stdout_match", "pc": "0xffffffff81000100", "matched": True, "cursor": 2}}
+            return {"result": {"stop_reason": "breakpoint", "pc": "0xffffffffa00005f0", "matched": False, "cursor": 2}}
+
+        def recent_path_constraints(self, limit: int = 128) -> dict[str, Any]:
+            newest_first = list(reversed(self.all_constraints))[:limit]
+            return {"result": {"constraints": newest_first, "count": len(newest_first), "total": len(self.all_constraints)}}
+
+        def solve_path_constraint(self, label: str, negate: bool = True) -> dict[str, Any]:
+            del negate
+            assigns = self.label_to_solve.get(label)
+            if assigns:
+                return {"result": {"status": "sat", "assignments": assigns}}
+            return {"result": {"status": "unsat", "assignments": []}}
+
+    session = _MockConcolicKernelSession()
+    res = run_kernel_concolic_search(
+        {
+            "trigger_command": "feed {input_hex}",
+            "target_addresses": ["target+0x5f0"],
+            "symbolize_at": "target:target_main",
+            "symbolize_buffer": "[target:tc_buf]",
+            "input_length": 4,
+            "snapshot_id": "booted",
+            "max_iterations": 10,
+        },
+        session,
+    )
+    assert res["reached"] is True, res
+    assert res["input_hex"] == secret.hex()
+    assert res["stats"]["iterations"] == 5  # 0000 -> 4100 -> 4142 -> 414243 -> 41424344
+    assert len(session.snapshots) == 5

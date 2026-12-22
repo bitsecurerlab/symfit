@@ -412,6 +412,7 @@ static void ia_set_paused_locked(void)
     ia_state.stop_address_set_enabled = false;
     ia_state.stop_address_count = 0;
     ia_state.stop_cpu = NULL;
+    ia_state.resume_skip_cpu = NULL;
     ia_state.exec_state = IA_EXEC_PAUSED;
     ia_update_active_flag_locked(); // For performance issue fix
     qemu_cond_broadcast(&ia_state.cond);
@@ -1514,6 +1515,20 @@ static QDict *ia_handle_set_breakpoints(int64_t id, QDict *params)
     memcpy(ia_state.breakpoints, parsed, count * sizeof(parsed[0]));
     ia_state.breakpoint_count = count;
     ia_state.breakpoint_matched = false;
+    if (ia_state.resume_skip_cpu) {
+        /* Keep resume_skip only if the skipped PC is still in the breakpoint set. */
+        bool still_present = false;
+        size_t i;
+        for (i = 0; i < count; i++) {
+            if (ia_state.breakpoints[i].address == ia_state.resume_skip_pc) {
+                still_present = true;
+                break;
+            }
+        }
+        if (!still_present) {
+            ia_state.resume_skip_cpu = NULL;
+        }
+    }
     atomic_set(&ia_breakpoints_armed, count > 0);
     result = ia_breakpoint_list_locked();
     qemu_mutex_unlock(&ia_state.lock);
@@ -2438,7 +2453,8 @@ static void ia_append_guest_memory_labels(QList *bytes, CPUState *cpu,
 }
 
 static bool ia_symbolize_guest_memory(CPUState *cpu, uint64_t addr, size_t size,
-                                      uint64_t pc, QList *bytes)
+                                      uint64_t pc, QList *bytes,
+                                      uint64_t *out_base_offset)
 {
     size_t done = 0;
 
@@ -2456,6 +2472,9 @@ static bool ia_symbolize_guest_memory(CPUState *cpu, uint64_t addr, size_t size,
     uint64_t base_offset = ia_state.symbolic_value_next_offset;
     ia_state.symbolic_value_next_offset += (uint64_t)size;
     qemu_mutex_unlock(&ia_state.lock);
+    if (out_base_offset) {
+        *out_base_offset = base_offset;
+    }
 
     done = 0;
     while (done < size) {
@@ -2934,7 +2953,8 @@ static QDict *ia_handle_symbolize_memory(int64_t id, QDict *params)
     pc = get_pc(env);
     qemu_mutex_unlock(&ia_state.lock);
 
-    if (!ia_symbolize_guest_memory(cpu, addr, (size_t)size, pc, bytes)) {
+    uint64_t base_offset = 0;
+    if (!ia_symbolize_guest_memory(cpu, addr, (size_t)size, pc, bytes, &base_offset)) {
         qobject_unref(bytes);
         qobject_unref(result);
         return ia_make_error_response(id, "invalid_address",
@@ -2944,6 +2964,7 @@ static QDict *ia_handle_symbolize_memory(int64_t id, QDict *params)
     norm_addr = g_strdup_printf("0x%" PRIx64, addr);
     qdict_put_str(result, "address", norm_addr);
     qdict_put_int(result, "size", size);
+    qdict_put_int(result, "base_offset", (int64_t)base_offset);
     if (include_bytes) {
         qdict_put(result, "bytes", bytes);
     } else {
@@ -3169,6 +3190,7 @@ static QDict *ia_handle_get_recent_path_constraints(int64_t id, QDict *params)
 
     qdict_put(result, "constraints", entries);
     qdict_put_int(result, "count", count);
+    qdict_put_int(result, "total", available);
     qdict_put_bool(result, "truncated", available > count);
     return ia_make_ok_response(id, result);
 }

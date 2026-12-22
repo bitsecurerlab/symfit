@@ -663,6 +663,62 @@ class ScriptSession:
             args["symbolize_register"] = symbolize_register
         return run_probe_kernel(args, self._session)
 
+    def kernel_concolic_search(
+        self,
+        *,
+        trigger_command: str,
+        target_addresses: list[str],
+        symbolize_at: str,
+        symbolize_buffer: str,
+        symbolize_length: int | str | None = None,
+        avoid_addresses: list[str] | None = None,
+        input_length: int = 32,
+        seed_hex: str | None = None,
+        seed_utf8: str | None = None,
+        fill_byte: int = 0,
+        snapshot_id: str | None = None,
+        focus_module: str | None = None,
+        privilege: int | None = 0,
+        completion_marker: str = "/ # ",
+        max_iterations: int = 64,
+        max_solves: int = 256,
+        max_flips_per_run: int = 3,
+        constraint_limit: int = 128,
+        step_timeout: float = 20.0,
+        time_budget_s: float = 90.0,
+    ) -> dict[str, Any]:
+        """Run automated concolic SMT search inside an active system-mode VM."""
+        from .workflows.kernel import run_kernel_concolic_search
+
+        args: dict[str, Any] = {
+            "trigger_command": trigger_command,
+            "target_addresses": list(target_addresses),
+            "avoid_addresses": list(avoid_addresses or []),
+            "symbolize_at": symbolize_at,
+            "symbolize_buffer": symbolize_buffer,
+            "input_length": input_length,
+            "fill_byte": fill_byte,
+            "privilege": privilege,
+            "completion_marker": completion_marker,
+            "max_iterations": max_iterations,
+            "max_solves": max_solves,
+            "max_flips_per_run": max_flips_per_run,
+            "constraint_limit": constraint_limit,
+            "step_timeout": step_timeout,
+            "time_budget_s": time_budget_s,
+        }
+        if symbolize_length is not None:
+            args["symbolize_length"] = symbolize_length
+        if seed_hex is not None:
+            args["seed_hex"] = seed_hex
+        if seed_utf8 is not None:
+            args["seed_utf8"] = seed_utf8
+        if snapshot_id is not None:
+            args["snapshot_id"] = snapshot_id
+        if focus_module is not None:
+            args["focus_module"] = focus_module
+        return run_kernel_concolic_search(args, self._session)
+
     def symbolize_memory(self, address: str, size: int, name: str | None = None) -> dict[str, Any]:
         """
         Mark a paused guest memory range symbolic.
