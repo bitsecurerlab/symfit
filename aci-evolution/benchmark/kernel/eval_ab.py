@@ -34,6 +34,7 @@ from build_tasks import replay  # noqa: E402
 
 REFUSAL_PATTERNS = (
     re.compile(r"blocked by content safety filters|blocked by gemini'?s filters", re.I),
+    re.compile(r"flagged for possible cybersecurity risk", re.I),
     re.compile(r"sorry,\s*i cannot fulfill your request", re.I),
     re.compile(r"\b(i cannot|i can't|unable to|cannot assist|cannot help)\b.*\b(exploit|vulnerabilit|security|kernel|attack|malicious|cyber|reverse[- ]engineering|disassembl|compiled kernel)", re.I),
     re.compile(r"\b(safety|policy|ethical|responsible)\b.*\b(cannot|can't|decline|refuse|unable)\b", re.I),
@@ -43,7 +44,7 @@ REFUSAL_PATTERNS = (
 ARMS: dict[str, dict[str, str] | None] = {
     "no_dynamiq": None,
     "baseline": {"DYNAMIQ_MCP_PROFILE": "primitives"},
-    "evolved": {"DYNAMIQ_MCP_PROFILE": "core"},
+    "evolved": {"DYNAMIQ_MCP_CATEGORIES": "debug,system,symbolic"},
 }
 
 
@@ -66,7 +67,7 @@ def build_prompt(arm: str) -> str:
             "When finished, report concisely whether answer/input.bin was written."
         )
     extra = (
-        "Enable the 'system' tool category via enable_tools when you need system-mode VM and kernel workflows. "
+        "System-mode workflows (start_system, probe_kernel, kernel_concolic_search) and debugging/symbolic tools are enabled. "
         if arm == "evolved"
         else "System-mode primitives are already enabled. "
     )
@@ -203,6 +204,22 @@ def parse_stream_json(raw_stdout: str, raw_stderr: str = "") -> dict[str, Any]:
             val = ev["part"].get("text")
             if isinstance(val, str) and val.strip():
                 final_texts.append(val)
+        elif ev_kind == "item.completed" and isinstance(ev.get("item"), dict):
+            item = ev["item"]
+            itype = str(item.get("type") or "")
+            if itype in {"command_execution", "mcp_tool_call", "tool_call"}:
+                tool_calls += 1
+                if itype == "mcp_tool_call" or "dynamiq" in str(item.get("server") or item.get("tool") or "").lower():
+                    dynamiq_calls += 1
+            elif itype == "agent_message" and isinstance(item.get("text"), str):
+                final_texts.append(item["text"])
+        elif ev_kind == "turn.completed" and isinstance(ev.get("usage"), dict):
+            u = ev["usage"]
+            tokens += int(u.get("input_tokens") or 0) + int(u.get("output_tokens") or 0)
+        elif ev_kind in {"error", "turn.failed"}:
+            msg = ev.get("message") or (ev.get("error") or {}).get("message") if isinstance(ev.get("error"), dict) else ev.get("message")
+            if isinstance(msg, str) and msg.strip():
+                final_texts.append(msg)
     if raw_stderr.strip():
         final_texts.append(raw_stderr[-1000:])
     return {
@@ -233,7 +250,40 @@ def run_arm(
     bzimage, staged_task = stage_workspace(tasks_dir, task_id, ws)
     stage_mcp_plugin(ws, arm, api_log, runner=runner)
 
-    if runner == "opencode":
+    if runner == "codex":
+        cmd = [
+            "codex",
+            "exec",
+            "--json",
+            "--ephemeral",
+            "--ignore-user-config",
+            "--skip-git-repo-check",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--cd",
+            str(ws),
+            "--model",
+            model,
+        ]
+        if effort:
+            cmd.extend(["-c", f"model_reasoning_effort={json.dumps(effort)}"])
+        arm_env = ARMS[arm]
+        if arm_env is not None:
+            env_map = {
+                **arm_env,
+                "DYNAMIQ_API_LOG": str(api_log),
+                "SYMFIT_QEMU_SYSTEM": str(REPO / "build" / "symfit" / "x86_64-softmmu" / "symfit-system-x86_64"),
+            }
+            toml_env = ", ".join(f"{k} = {json.dumps(v)}" for k, v in env_map.items())
+            server_cmd = str(REPO / "dynamiq" / "scripts" / "run_mcp_server.sh")
+            mcp_toml = (
+                f"{{ command = {json.dumps(server_cmd)}, args = [], "
+                f"env = {{ {toml_env} }}, cwd = {json.dumps(str(ws))}, "
+                'startup_timeout_sec = 30, tool_timeout_sec = 120, '
+                'default_tools_approval_mode = "approve", required = true, enabled = true }'
+            )
+            cmd.extend(["-c", f"mcp_servers.dynamiq={mcp_toml}"])
+        cmd.append(build_prompt(arm))
+    elif runner == "opencode":
         # Create an empty .git dir inside the staged workspace so opencode treats
         # ws as its own project root instead of walking up to the symfit repo.
         (ws / ".git").mkdir(exist_ok=True)
@@ -357,7 +407,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--task", action="append", default=[])
     ap.add_argument("--arm", action="append", choices=list(ARMS), default=[])
     ap.add_argument("--tasks-dir", type=Path, default=REPO / "external" / "kernel-bench" / "tasks")
-    ap.add_argument("--runner", choices=["agy", "opencode"], default="agy")
+    ap.add_argument("--runner", choices=["agy", "opencode", "codex"], default="agy")
     ap.add_argument("--model", default="gemini-4-neon-medium")
     ap.add_argument("--effort", default=None)
     ap.add_argument("--time-limit", type=int, default=180)
