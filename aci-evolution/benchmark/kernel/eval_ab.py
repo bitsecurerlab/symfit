@@ -108,6 +108,32 @@ def stage_workspace(tasks_dir: Path, task_id: str, dest: Path) -> tuple[Path, di
 
 def stage_mcp_plugin(workspace: Path, arm: str, api_log: Path, *, runner: str = "agy") -> Path | None:
     arm_env = ARMS[arm]
+    if runner == "claude":
+        cfg_path = workspace / ".claude_mcp.json"
+        if arm_env is None:
+            cfg_path.write_text(json.dumps({"mcpServers": {}}, indent=2) + "\n")
+            return cfg_path
+        env = {
+            **arm_env,
+            "DYNAMIQ_API_LOG": str(api_log),
+            "SYMFIT_QEMU_SYSTEM": str(REPO / "build" / "symfit" / "x86_64-softmmu" / "symfit-system-x86_64"),
+        }
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "dynamiq": {
+                            "command": str(REPO / "dynamiq" / "scripts" / "run_mcp_server.sh"),
+                            "args": [],
+                            "env": env,
+                        }
+                    }
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+        return cfg_path
     if arm_env is None:
         if runner == "opencode":
             cfg_path = workspace / "opencode.json"
@@ -220,6 +246,23 @@ def parse_stream_json(raw_stdout: str, raw_stderr: str = "") -> dict[str, Any]:
             msg = ev.get("message") or (ev.get("error") or {}).get("message") if isinstance(ev.get("error"), dict) else ev.get("message")
             if isinstance(msg, str) and msg.strip():
                 final_texts.append(msg)
+        elif ev_kind == "assistant" and isinstance(ev.get("message"), dict):
+            msg = ev["message"]
+            usage = msg.get("usage")
+            if isinstance(usage, dict):
+                tokens += int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
+            for block in msg.get("content") or []:
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype == "tool_use":
+                    tool_calls += 1
+                    if "dynamiq" in str(block.get("name") or "").lower():
+                        dynamiq_calls += 1
+                elif btype == "text" and isinstance(block.get("text"), str):
+                    final_texts.append(block["text"])
+        elif ev_kind == "result" and isinstance(ev.get("result"), str):
+            final_texts.append(ev["result"])
     if raw_stderr.strip():
         final_texts.append(raw_stderr[-1000:])
     return {
@@ -250,7 +293,22 @@ def run_arm(
     bzimage, staged_task = stage_workspace(tasks_dir, task_id, ws)
     stage_mcp_plugin(ws, arm, api_log, runner=runner)
 
-    if runner == "codex":
+    if runner == "claude":
+        cmd = [
+            "claude",
+            "-p",
+            "--dangerously-skip-permissions",
+            "--strict-mcp-config",
+            "--mcp-config",
+            str(ws / ".claude_mcp.json"),
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--model",
+            model,
+            build_prompt(arm),
+        ]
+    elif runner == "codex":
         cmd = [
             "codex",
             "exec",
@@ -407,7 +465,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--task", action="append", default=[])
     ap.add_argument("--arm", action="append", choices=list(ARMS), default=[])
     ap.add_argument("--tasks-dir", type=Path, default=REPO / "external" / "kernel-bench" / "tasks")
-    ap.add_argument("--runner", choices=["agy", "opencode", "codex"], default="agy")
+    ap.add_argument("--runner", choices=["agy", "opencode", "codex", "claude"], default="agy")
     ap.add_argument("--model", default="gemini-4-neon-medium")
     ap.add_argument("--effort", default=None)
     ap.add_argument("--time-limit", type=int, default=180)
