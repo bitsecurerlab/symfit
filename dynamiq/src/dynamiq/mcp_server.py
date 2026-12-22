@@ -494,6 +494,17 @@ class InteractiveAnalysisMcpServer:
                 env = self._parse_string_map(arguments, "env", default={})
                 if env:
                     qemu_config["env"] = env
+                vmlinux = self._parse_optional_string(arguments, "vmlinux", default=None)
+                if isinstance(vmlinux, str) and vmlinux.strip():
+                    qemu_config["vmlinux"] = vmlinux.strip()
+                system_map = self._parse_optional_string(arguments, "system_map", default=None)
+                if isinstance(system_map, str) and system_map.strip():
+                    qemu_config["system_map"] = system_map.strip()
+                raw_modules = arguments.get("modules")
+                if isinstance(raw_modules, dict):
+                    qemu_config["modules"] = {str(k): str(v) for k, v in raw_modules.items() if str(v).strip()}
+                elif isinstance(raw_modules, list):
+                    qemu_config["modules"] = [str(v) for v in raw_modules if str(v).strip()]
                 cwd = self._parse_optional_string(arguments, "cwd", default=None)
                 try:
                     result = session.start(
@@ -1436,6 +1447,21 @@ class InteractiveAnalysisMcpServer:
                             "description": "Extra environment variables for qemu-system.",
                             "additionalProperties": {"type": "string"},
                             "default": {},
+                        },
+                        "vmlinux": {
+                            "type": ["string", "null"],
+                            "description": "Optional host vmlinux ELF path for kernel symbol resolution (auto-detected next to -kernel if present).",
+                            "default": None,
+                        },
+                        "system_map": {
+                            "type": ["string", "null"],
+                            "description": "Optional host System.map path for kernel symbol resolution (auto-detected next to -kernel if present).",
+                            "default": None,
+                        },
+                        "modules": {
+                            "type": ["object", "array", "null"],
+                            "description": "Optional host .ko paths for module symbol resolution (dict {module_name: path} or list of paths).",
+                            "default": None,
                         },
                     },
                     "additionalProperties": False,

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import secrets
+import shlex
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -9,6 +11,14 @@ from typing import Any
 from .annotations import Annotation
 from .backends.base import BackendAdapter
 from .errors import InvalidStateError, SessionTimeoutError, UnsupportedOperationError
+from .kernel_symbols import (
+    KernelSymbolCache,
+    build_module_query_command,
+    discover_kernel_files,
+    normalize_module_name,
+    parse_kallsyms,
+    parse_module_query_output,
+)
 from .snapshot import Snapshot
 from .state import ExecutionState
 
@@ -43,6 +53,7 @@ class AnalysisSession:
     breakpoints: list[int] = field(default_factory=list)
     breakpoint_conditions: dict[int, dict[str, Any]] = field(default_factory=dict)
     watchpoints: list[dict[str, Any]] = field(default_factory=list)
+    _kernel_symbols: KernelSymbolCache = field(default_factory=KernelSymbolCache)
 
     def __post_init__(self) -> None:
         # Opt-in instrumentation is installed once at the shared backend boundary.
@@ -77,7 +88,282 @@ class AnalysisSession:
         self.state.trace_start_head = 0
         self.state.capabilities = self.backend.capabilities()
         self._merge_state(self.backend.get_state())
+        self._kernel_symbols = KernelSymbolCache()
+        if self._is_system_mode() or (isinstance(qemu_config, dict) and qemu_config.get("mode") == "system"):
+            self._configure_kernel_symbols(qemu_config=qemu_config, cwd=cwd)
         return self._response("start", {"target": target})
+
+    def _is_system_mode(self) -> bool:
+        return self.state.qemu_mode == "system"
+
+    def _qemu_binary_path(self) -> str:
+        return (
+            self.state.launched_qemu_path
+            or self.state.launched_qemu_user_path
+            or self.state.launched_qemu_system_path
+            or ""
+        ).lower()
+
+    def _configure_kernel_symbols(
+        self,
+        *,
+        qemu_config: dict[str, Any] | None,
+        cwd: str | None,
+    ) -> None:
+        cfg = dict(qemu_config or {})
+        raw_args = cfg.get("qemu_args") or cfg.get("system_args") or []
+        discovered = discover_kernel_files([str(item) for item in raw_args], cwd=cwd)
+        cache = self._kernel_symbols
+        cache.kernel_path = discovered.get("kernel")
+        vmlinux = cfg.get("vmlinux")
+        if isinstance(vmlinux, str) and vmlinux.strip():
+            cache.vmlinux_path = vmlinux.strip()
+        elif discovered.get("vmlinux"):
+            cache.vmlinux_path = discovered["vmlinux"]
+        system_map = cfg.get("system_map")
+        if isinstance(system_map, str) and system_map.strip():
+            cache.system_map_path = system_map.strip()
+        elif discovered.get("system_map"):
+            cache.system_map_path = discovered["system_map"]
+        modules_cfg = cfg.get("modules")
+        if isinstance(modules_cfg, dict):
+            for mod_name, mod_path in modules_cfg.items():
+                if isinstance(mod_path, str) and mod_path.strip():
+                    cache.register_module_path(mod_path.strip(), name=str(mod_name))
+        elif isinstance(modules_cfg, (list, tuple)):
+            for mod_path in modules_cfg:
+                if isinstance(mod_path, str) and mod_path.strip():
+                    cache.register_module_path(mod_path.strip())
+
+    def guest_exec(self, command: str, timeout: float = 10.0) -> dict[str, Any]:
+        """Run a shell command on the guest serial console in system mode and return its output."""
+        if not self._is_system_mode():
+            raise UnsupportedOperationError("guest_exec is only available in system mode")
+        if not isinstance(command, str) or not command.strip():
+            raise InvalidStateError("guest_exec command must be non-empty")
+        if self.state.stop_reason in {"breakpoint", "watchpoint"}:
+            raise InvalidStateError(
+                f"cannot run guest_exec while paused at a {self.state.stop_reason}; "
+                "resolve modules/symbols at the shell prompt or pass vmlinux/modules to start_system"
+            )
+        token = secrets.token_hex(4)
+        begin_marker = f"__DQ_{token}_B__"
+        end_marker = f"__DQ_{token}_E__"
+        # Splitting the echoed literal with "" prevents the tty echo from matching the markers.
+        wire = f'echo __DQ_""{token}_B__; {command}; echo __DQ_""{token}_E__\n'
+        cursor = self._stream_cursor("stdout")
+        self.write_stdin(wire, symbolic=False)
+        adv = self.advance(mode="continue", timeout=timeout, wait_for=end_marker, stdout_cursor=cursor)
+        res = adv.get("result") or {}
+        if not res.get("matched"):
+            reason = res.get("stop_reason", "timeout")
+            raise InvalidStateError(
+                f"guest_exec did not complete (stop_reason={reason}); "
+                "ensure the guest is at a serial shell prompt"
+            )
+        raw_out = str(res.get("stdout") or "").replace("\r", "")
+        b_idx = raw_out.find(begin_marker)
+        e_idx = raw_out.find(end_marker, b_idx + len(begin_marker) if b_idx >= 0 else 0)
+        if b_idx >= 0 and e_idx >= 0:
+            body = raw_out[b_idx + len(begin_marker) : e_idx]
+        elif e_idx >= 0:
+            body = raw_out[:e_idx]
+        else:
+            body = raw_out
+        if body.startswith("\n"):
+            body = body[1:]
+        if body.endswith("\n"):
+            body = body[:-1]
+        return self._response(
+            "guest_exec",
+            {
+                "command": command,
+                "output": body,
+                "cursor": res.get("cursor", cursor),
+            },
+        )
+
+    def _ensure_kernel_modules(
+        self,
+        *,
+        refresh: bool = False,
+        allow_guest_query: bool = True,
+    ) -> dict[str, dict[str, Any]]:
+        cache = self._kernel_symbols
+        if cache.modules_queried and not refresh:
+            return cache.modules
+        if not allow_guest_query or self.state.stop_reason in {"breakpoint", "watchpoint"}:
+            return cache.modules
+        out = self.guest_exec(build_module_query_command(), timeout=10.0)["result"]["output"]
+        parsed = parse_module_query_output(out)
+        for mod_name, info in parsed.items():
+            host_path = cache.module_paths.get(mod_name)
+            if host_path:
+                info["path"] = host_path
+        cache.modules = parsed
+        cache.modules_queried = True
+        cache.ko_symbols_cache.clear()
+        return cache.modules
+
+    def _ensure_kaslr_slide(self) -> int:
+        cache = self._kernel_symbols
+        if cache.kaslr_checked:
+            return cache.kaslr_slide
+        if not cache.vmlinux_path and not cache.system_map_path:
+            cache.kaslr_checked = True
+            return 0
+        if self.state.stop_reason in {"breakpoint", "watchpoint"}:
+            return cache.kaslr_slide
+        host_syms = cache.load_host_kernel_symbols()
+        host_anchors = {
+            item["name"]: int(item["value"], 16)
+            for item in host_syms
+            if item.get("name") in {"_text", "_stext"} and isinstance(item.get("value"), str)
+        }
+        if not host_anchors:
+            cache.kaslr_checked = True
+            return 0
+        try:
+            out = self.guest_exec(
+                "echo 0 >/proc/sys/kernel/kptr_restrict 2>/dev/null; "
+                "grep -E ' [Tt] (_text|_stext)$' /proc/kallsyms 2>/dev/null | head -n 4",
+                timeout=5.0,
+            )["result"]["output"]
+            live_syms = parse_kallsyms(out)
+            for item in live_syms:
+                name = item.get("name")
+                if name in host_anchors and isinstance(item.get("loaded_address"), str):
+                    slide = int(item["loaded_address"], 16) - host_anchors[name]
+                    if slide != cache.kaslr_slide:
+                        cache.kaslr_slide = slide
+                        cache.kernel_symbols = None  # reload with new slide
+                    break
+        except Exception:
+            pass
+        cache.kaslr_checked = True
+        return cache.kaslr_slide
+
+    def _query_guest_kallsyms(
+        self,
+        *,
+        name_filter: str | None = None,
+        module_filter: str | None = None,
+        max_count: int = 500,
+    ) -> list[dict[str, Any]]:
+        cache = self._kernel_symbols
+        if self.state.stop_reason in {"breakpoint", "watchpoint"}:
+            return [
+                item
+                for item in cache.kallsyms_cache
+                if (not name_filter or name_filter.lower() in str(item.get("name", "")).lower())
+                and (
+                    not module_filter
+                    or normalize_module_name(module_filter).lower() in str(item.get("module", "")).lower()
+                )
+            ][:max_count]
+
+        prefix = "echo 0 >/proc/sys/kernel/kptr_restrict 2>/dev/null; "
+        limit = max(max_count * 2, 500) if (name_filter and module_filter) else max_count
+        if module_filter:
+            mod_tag = f"[{normalize_module_name(module_filter)}]"
+            cmd = f"{prefix}grep -F -- {shlex.quote(mod_tag)} /proc/kallsyms 2>/dev/null"
+            if name_filter:
+                cmd += f" | grep -i -F -- {shlex.quote(name_filter)}"
+            cmd += f" | head -n {limit}"
+        elif name_filter:
+            cmd = f"{prefix}grep -i -F -- {shlex.quote(name_filter)} /proc/kallsyms 2>/dev/null | head -n {limit}"
+        else:
+            cmd = f"{prefix}head -n {limit} /proc/kallsyms 2>/dev/null"
+        out = self.guest_exec(cmd, timeout=15.0)["result"]["output"]
+        entries = parse_kallsyms(
+            out,
+            name_filter=name_filter,
+            module_filter=module_filter,
+            max_count=max_count,
+        )
+        cache.merge_kallsyms(entries)
+        return entries
+
+    def _system_symbols(
+        self,
+        *,
+        max_count: int,
+        name_filter: str | None,
+        module_filter: str | None,
+        include_modules: bool,
+    ) -> dict[str, Any]:
+        cache = self._kernel_symbols
+        modules = self._ensure_kernel_modules()
+        needle = name_filter.lower() if isinstance(name_filter, str) and name_filter else None
+        mod_needle = normalize_module_name(module_filter).lower() if isinstance(module_filter, str) and module_filter else None
+
+        collected: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+
+        def _append(items: list[dict[str, Any]]) -> None:
+            for item in items:
+                if len(collected) >= max_count:
+                    break
+                name = str(item.get("name", ""))
+                if needle and needle not in name.lower():
+                    continue
+                if mod_needle and mod_needle not in str(item.get("module", "")).lower():
+                    continue
+                key = (name, str(item.get("loaded_address", "")))
+                if key in seen:
+                    continue
+                seen.add(key)
+                collected.append(item)
+
+        if module_filter:
+            for mod_name in modules:
+                if mod_needle and mod_needle not in mod_name.lower():
+                    continue
+                _append(cache.load_host_module_symbols(mod_name))
+            if len(collected) < max_count:
+                _append(
+                    self._query_guest_kallsyms(
+                        name_filter=name_filter,
+                        module_filter=module_filter,
+                        max_count=max_count - len(collected),
+                    )
+                )
+        else:
+            if include_modules:
+                for mod_name in modules:
+                    _append(cache.load_host_module_symbols(mod_name))
+            self._ensure_kaslr_slide()
+            host_kernel = cache.load_host_kernel_symbols()
+            if host_kernel:
+                _append(host_kernel)
+            if len(collected) < max_count and (not host_kernel or include_modules or (name_filter and not collected)):
+                _append(
+                    self._query_guest_kallsyms(
+                        name_filter=name_filter,
+                        module_filter=None,
+                        max_count=max_count - len(collected),
+                    )
+                )
+
+        return self._response(
+            "symbols",
+            {
+                "target": cache.vmlinux_path or cache.system_map_path or "kernel",
+                "elf_type": "KERNEL",
+                "load_base": hex(cache.kaslr_slide),
+                "include_modules": include_modules,
+                "module_filter": module_filter,
+                "modules": {
+                    name: {
+                        "load_base": hex(int(info["load_base"])),
+                        "size": int(info.get("size", 0)),
+                        "sections": {k: hex(v) for k, v in dict(info.get("sections") or {}).items()},
+                    }
+                    for name, info in modules.items()
+                },
+                "symbols": collected[:max_count],
+            },
+        )
 
 
     def pause(self, timeout: float = 5.0) -> dict[str, Any]:
@@ -823,17 +1109,17 @@ class AnalysisSession:
         regs32 = self.get_registers(["pc", "eip", "ebp", "esp"]).get("result", {}).get("registers", {})
         pc64 = self._parse_optional_address(regs64.get("pc") or regs64.get("rip"))
         pc32 = self._parse_optional_address(regs32.get("pc") or regs32.get("eip"))
-        qemu_path = (self.state.launched_qemu_user_path or "").lower()
+        qemu_path = self._qemu_binary_path()
         if "aarch64" in qemu_path:
             return 8
-        if "qemu-i386" in qemu_path:
+        if "i386" in qemu_path:
             return 4
-        if "qemu-x86_64" in qemu_path:
+        if "x86_64" in qemu_path:
             return 8
         return 8 if pc64 is not None and (pc32 is None or pc64 > 0xFFFFFFFF) else 4
 
     def _current_return_address(self) -> int | None:
-        qemu_path = (self.state.launched_qemu_user_path or "").lower()
+        qemu_path = self._qemu_binary_path()
         if "aarch64" in qemu_path:
             regs = self.get_registers(["x30"]).get("result", {}).get("registers", {})
             lr = self._parse_optional_address(regs.get("x30"))
@@ -916,6 +1202,13 @@ class AnalysisSession:
     ) -> dict[str, Any]:
         if max_count < 1:
             raise InvalidStateError("max_count must be >= 1")
+        if self._is_system_mode():
+            return self._system_symbols(
+                max_count=max_count,
+                name_filter=name_filter,
+                module_filter=module_filter,
+                include_modules=include_modules,
+            )
         target = self.state.target
         if not isinstance(target, str) or target == "":
             raise InvalidStateError("session target is not available")
@@ -980,12 +1273,12 @@ class AnalysisSession:
         fp32 = self._parse_optional_address(regs32.get("ebp"))
         sp32 = self._parse_optional_address(regs32.get("esp"))
 
-        qemu_path = (self.state.launched_qemu_user_path or "").lower()
+        qemu_path = self._qemu_binary_path()
         if "aarch64" in qemu_path:
             prefer_64 = True
-        elif "qemu-i386" in qemu_path:
+        elif "i386" in qemu_path:
             prefer_64 = False
-        elif "qemu-x86_64" in qemu_path:
+        elif "x86_64" in qemu_path:
             prefer_64 = True
         else:
             prefer_64 = pc64 is not None and pc64 > 0xFFFFFFFF
@@ -1245,6 +1538,26 @@ class AnalysisSession:
         return self._forward("disassemble", self.backend.disassemble(address, count))
 
     def list_memory_maps(self) -> dict[str, Any]:
+        if self._is_system_mode():
+            modules = self._ensure_kernel_modules()
+            regions: list[dict[str, Any]] = []
+            for mod_name, info in sorted(modules.items()):
+                start = int(info.get("load_base", 0))
+                size = int(info.get("size", 0))
+                regions.append(
+                    {
+                        "start": hex(start),
+                        "end": hex(start + size) if size > 0 else hex(start),
+                        "size": size,
+                        "permissions": "rwxk",
+                        "offset": "0x0",
+                        "name": mod_name,
+                        "path": info.get("path") or f"/sys/module/{mod_name}",
+                        "sections": {k: hex(v) for k, v in dict(info.get("sections") or {}).items()},
+                    }
+                )
+            self.state.memory_maps = regions
+            return self._response("list_memory_maps", {"maps": {"regions": regions}})
         response = self._forward("list_memory_maps", self.backend.list_memory_maps())
         regions = response.get("result", {}).get("maps", {}).get("regions", [])
         if isinstance(regions, list):
@@ -1408,6 +1721,7 @@ class AnalysisSession:
         return response
 
     def restore_snapshot(self, snapshot_id: str) -> dict[str, Any]:
+        self._kernel_symbols.clear_live()
         return self._forward("restore_snapshot", self.backend.restore_snapshot(snapshot_id))
 
     def diff_snapshots(self, left_id: str, right_id: str) -> dict[str, Any]:
@@ -1575,7 +1889,9 @@ class AnalysisSession:
         self.backend.close()
         _teardown_log("close backend.close returned")
         self.breakpoints.clear()
+        self.breakpoint_conditions.clear()
         self.watchpoints.clear()
+        self._kernel_symbols = KernelSymbolCache()
         self.state.session_status = "closed"
         self.state.trace_active = False
         self.state.trace_kind = None
@@ -1807,6 +2123,19 @@ class AnalysisSession:
         return items
 
     def _resolve_module(self, module: str) -> dict[str, Any]:
+        if self._is_system_mode():
+            modules = self._ensure_kernel_modules()
+            norm = normalize_module_name(module)
+            info = modules.get(norm)
+            if info is None:
+                available = ", ".join(sorted(modules)[:10]) or "none"
+                raise InvalidStateError(f"kernel module not loaded: {module} (loaded: {available})")
+            return {
+                "path": str(info.get("path") or f"/sys/module/{norm}"),
+                "name": norm,
+                "load_base": int(info["load_base"]),
+                "sections": dict(info.get("sections") or {}),
+            }
         regions = self.list_memory_maps()["result"].get("maps", {}).get("regions", [])
         if not isinstance(regions, list):
             raise InvalidStateError(f"module not found in memory maps: {module}")
@@ -1841,7 +2170,20 @@ class AnalysisSession:
         return exact[0]
 
     def _resolve_symbol_breakpoint(self, symbol: str, module: str | None) -> tuple[int, dict[str, Any]]:
-        if module is None:
+        if self._is_system_mode():
+            payload = self._system_symbols(
+                max_count=4096,
+                name_filter=symbol,
+                module_filter=module,
+                include_modules=(module is not None),
+            )["result"]
+            candidates = payload.get("symbols", [])
+            if module is not None:
+                resolved_module = self._resolve_module(module)
+                module_base = hex(int(resolved_module["load_base"]))
+            else:
+                module_base = payload.get("load_base", "0x0")
+        elif module is None:
             payload = self.symbols(max_count=4096, name_filter=symbol)["result"]
             candidates = payload.get("symbols", [])
             module_base = payload.get("load_base", "0x0")
@@ -2049,6 +2391,9 @@ class AnalysisSession:
         return int.from_bytes(raw[:pointer_size], byteorder="little", signed=False)
 
     def _build_symbol_lookup(self) -> list[tuple[int, str]]:
+        if self._is_system_mode():
+            # Strictly passive: never resume the VM during backtrace().
+            return self._kernel_symbols.lookup_table()
         try:
             payload = self.symbols(max_count=4096)
         except Exception:

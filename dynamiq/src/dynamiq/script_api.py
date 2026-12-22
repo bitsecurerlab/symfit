@@ -126,6 +126,9 @@ class ScriptSession:
         qemu_system_path: str | None = None,
         arch: str = "x86_64",
         cwd: str | None = None,
+        vmlinux: str | None = None,
+        system_map: str | None = None,
+        modules: dict[str, str] | list[str] | None = None,
         qemu_config: dict[str, Any] | None = None,
         auto_start: bool = False,
     ) -> ScriptSession:
@@ -138,6 +141,12 @@ class ScriptSession:
         }
         if qemu_system_path:
             config["qemu_system_path"] = qemu_system_path
+        if vmlinux:
+            config["vmlinux"] = vmlinux
+        if system_map:
+            config["system_map"] = system_map
+        if modules is not None:
+            config["modules"] = modules
         return cls(
             target="qemu-system",
             args=[],
@@ -572,13 +581,21 @@ class ScriptSession:
         """
         return self._session.list_memory_maps()
 
-    def symbols(self, max_count: int = 500, name_filter: str | None = None) -> dict[str, Any]:
+    def symbols(
+        self,
+        max_count: int = 500,
+        name_filter: str | None = None,
+        module_filter: str | None = None,
+        include_modules: bool = False,
+    ) -> dict[str, Any]:
         """
-        Query ELF symbols with automatic PIE handling.
+        Query ELF or kernel/module symbols with automatic PIE / KASLR / module-base handling.
 
         Args:
             max_count: Maximum symbols to return (default: 500)
             name_filter: Filter symbols by name substring (default: None)
+            module_filter: Filter by loaded module name (default: None)
+            include_modules: Include loaded module symbols (default: False)
 
         Returns:
             Response dict with symbol table.
@@ -586,7 +603,16 @@ class ScriptSession:
         Raises:
             InvalidStateError: If target binary not accessible
         """
-        return self._session.symbols(max_count=max_count, name_filter=name_filter)
+        return self._session.symbols(
+            max_count=max_count,
+            name_filter=name_filter,
+            module_filter=module_filter,
+            include_modules=include_modules,
+        )
+
+    def guest_exec(self, command: str, timeout: float = 10.0) -> dict[str, Any]:
+        """Run a shell command on the guest serial console (system mode) and return its output."""
+        return self._session.guest_exec(command=command, timeout=timeout)
 
     def symbolize_memory(self, address: str, size: int, name: str | None = None) -> dict[str, Any]:
         """

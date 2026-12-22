@@ -13,6 +13,10 @@
 - **VM snapshots (`snapshot_save`, `snapshot_load`):**
   - Save once after boot (`snapshot_save {"name":"booted"}`) and restore (`snapshot_load {"snapshot_id":"booted"}`) between experiments to skip reboot latency.
   - QEMU `savevm` requires at least one writable `qcow2` drive attached to the VM. For diskless `-kernel`/`-initrd` guests, create a tiny scratch image (`qemu-img create -f qcow2 snap.qcow2 1M`) and attach it with `-drive file=snap.qcow2,format=qcow2,if=virtio` (or `if=ide`).
+- **Kernel symbols, modules, and backtraces:**
+  - Optionally pass `vmlinux`, `system_map`, and/or `modules` (dict `{name: "/path/to/mod.ko"}` or list of `.ko` paths) to `start_system`; sibling `vmlinux` / `System.map` next to `-kernel` are auto-detected.
+  - Once booted to a shell prompt, `bp_add {"module":"target", "offset":"0x5f0"}`, `bp_add {"symbol":"target_main"}`, `syms`, and `maps` automatically query `/proc/modules`, `/sys/module/*/sections/*`, and `/proc/kallsyms` over serial and cache the result (no manual `cat /sys/module/...` needed).
+  - `bt` detects 64-bit/32-bit system mode automatically and passively symbolizes frames from cached kernel and module symbols without resuming the VM.
 - **Kernel inspection & symbolic analysis:**
   - Read or patch physical memory with `address_space: "physical"` on `mem` / `mem_write` (virtual addresses walk guest page tables passively without faulting).
   - Inspect privileged CPU state via `regs` (`cr0`..`cr4`, `cpl`, `cs`, `ss`, `fs_base`, `gs_base`, `kernelgsbase`, `efer`, `rflags` on x86-64; `ttbr0_el1`, `ttbr1_el1`, `tpidr_el0`, `tpidr_el1`, `vbar_el1`, `el` on AArch64).
