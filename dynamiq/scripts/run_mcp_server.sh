@@ -4,9 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
-cd "$REPO_ROOT"
-
-export PYTHONPATH="$REPO_ROOT/src"
+export PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 
 if [[ -x "$REPO_ROOT/.venv/bin/python" ]]; then
   exec "$REPO_ROOT/.venv/bin/python" -m dynamiq.mcp_server

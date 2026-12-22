@@ -498,6 +498,11 @@ class InteractiveAnalysisMcpServer:
                 if isinstance(qemu_system_path, str) and qemu_system_path.strip():
                     qemu_config["qemu_system_path"] = qemu_system_path.strip()
                 qemu_args = self._parse_string_list(arguments, "qemu_args", default=[])
+                if not qemu_args:
+                    return self._tool_error(
+                        "start_system requires non-empty `qemu_args` "
+                        '(example: {"qemu_args":["-kernel","bzImage","-initrd","initramfs.cpio.gz","-nographic","-S"]})'
+                    )
                 qemu_config["qemu_args"] = qemu_args
                 env = self._parse_string_map(arguments, "env", default={})
                 if env:
@@ -1446,9 +1451,9 @@ class InteractiveAnalysisMcpServer:
                         },
                         "qemu_args": {
                             "type": "array",
-                            "description": "Full qemu-system VM arguments, for example ['-machine', 'pc', '-display', 'none'].",
+                            "minItems": 1,
+                            "description": "Full qemu-system VM arguments, for example ['-kernel', 'bzImage', '-initrd', 'initramfs.cpio.gz', '-nographic', '-S'].",
                             "items": {"type": "string"},
-                            "default": [],
                         },
                         "cwd": {
                             "type": ["string", "null"],
@@ -1477,6 +1482,7 @@ class InteractiveAnalysisMcpServer:
                             "default": None,
                         },
                     },
+                    "required": ["qemu_args"],
                     "additionalProperties": False,
                 },
             ),
