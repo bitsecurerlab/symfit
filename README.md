@@ -13,7 +13,6 @@ SymFit now carries its companion projects in this repository:
 
 - `symsan/` - Symsan compiler, runtime, and solver sources
 - `dynamiq/` - Python control and analysis tooling for live SymFit sessions
-- `mcp-server/` - Node.js MCP server for campaign-style automation
 - `tests/symfit/` - concolic, IA/RPC, and system-mode smoke tests
 - `docs/interactive_scripting_contract.md` - IA/RPC contract for interactive analysis
 
@@ -22,23 +21,15 @@ Generated Symsan installs and libc++ build outputs are intentionally not tracked
 libc++ archives are optional and require the separate build described in
 [symsan/README.md](symsan/README.md#libcxx).
 
-## MCP Servers for LLM Agents
+## MCP Server for LLM Agents
 
-SymFit includes two MCP-facing integration points:
+The MCP server lives in `dynamiq/`. It exposes interactive IA/RPC sessions for
+live SymFit targets (start/advance/pause, registers, memory, breakpoints,
+tracing, symbolic stdin, and solving) over stdio. The repository-level
+`.mcp.json` launches it through `dynamiq/scripts/run_mcp_server.sh`.
 
-- `mcp-server/` exposes the original campaign-oriented Node.js server.
-- `dynamiq/` exposes the newer interactive server and scripting API for live
-  SymFit sessions.
-
-The MCP interfaces provide a standardized way to:
-
-- Run symbolic execution campaigns
-- Manage test case corpora
-- Analyze coverage and results
-- Automate binary analysis workflows
-
-See [mcp-server/README.md](mcp-server/README.md) for setup instructions and [mcp-server/EXAMPLES.md](mcp-server/EXAMPLES.md) for usage examples.
-For live interactive control, see [dynamiq/README.md](dynamiq/README.md).
+See [dynamiq/README.md](dynamiq/README.md) for setup instructions and the
+exposed tool list.
 
 ## Interactive + Scripting Roadmap
 

@@ -1,5 +1,0 @@
-node_modules/
-mcp-workdir/
-*.log
-.DS_Store
-.env
