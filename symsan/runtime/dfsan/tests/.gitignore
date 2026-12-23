@@ -1,0 +1,4 @@
+shadow_memory_test_plain
+shadow_memory_test_tsan
+shadow_memory_test_asan
+shadow_memory_bench
