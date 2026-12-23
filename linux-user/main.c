@@ -144,10 +144,18 @@ void fork_start(void)
     start_exclusive();
     mmap_fork_start();
     cpu_list_lock();
+    /* Freeze shadow storage last, with the other vCPUs quiesced, so the child
+     * inherits a consistent page directory and unlocked-able locks. */
+    dfsan_shadow_fork_prepare();
 }
 
 void fork_end(int child)
 {
+    if (child) {
+        dfsan_shadow_fork_child();
+    } else {
+        dfsan_shadow_fork_parent();
+    }
     mmap_fork_end(child);
     if (child) {
         CPUState *cpu, *next_cpu;

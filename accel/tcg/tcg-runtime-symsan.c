@@ -94,10 +94,31 @@ void symsan_refresh_shadow_gate(CPUState *cs)
     if (!dfsan_shadow_exists()) {
         return;
     }
-    atomic_set(&symsan_shadow_gate, 1);
+    /* Single winner: under MTTCG several vCPUs (and the IA-RPC thread) can
+     * race here; only the one that opens the gate flushes.  The gate store
+     * precedes the flush request, and tb_flush() runs as safe work after every
+     * vCPU has left its execution loop, so any TB translated while the gate
+     * still read 0 -- on any vCPU -- exists by then and is discarded. */
+    if (atomic_cmpxchg(&symsan_shadow_gate, 0, 1) != 0) {
+        return;
+    }
+    if (!cs) {
+        cs = first_cpu;
+    }
     if (cs) {
         tb_flush(cs);
     }
+}
+
+/* Called by the dfsan runtime once, outside every shadow-storage lock, by
+ * the thread that published the first sparse shadow page.  Opening the gate
+ * here instead of waiting for a vCPU to leave symbolic mode closes the window
+ * in which other vCPUs keep running concrete TBs without taint probes while
+ * taint already exists (docs/shadow_memory_concurrency.md section 5.4). */
+void __dfsan_shadow_first_page_hook(void);
+void __dfsan_shadow_first_page_hook(void)
+{
+    symsan_refresh_shadow_gate(current_cpu ? current_cpu : first_cpu);
 }
 
 #ifdef TARGET_ARM

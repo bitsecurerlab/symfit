@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/atomic.h"
 #include "cpu.h"
 #include "exec/exec-all.h"
 #include "tcg.h"
@@ -42,7 +43,11 @@ extern bool ia_instrumentation_active;
  * look for taint that cannot exist yet -- are not emitted at all.
  * symsan_refresh_shadow_gate() flushes the code cache when it opens, so TBs
  * always match the current gate state.  Same translate-time gating pattern as
- * ia_instrumentation_active above. */
+ * ia_instrumentation_active above.  Read with atomic_read(): under MTTCG
+ * another vCPU (or the dfsan first-page hook) may open the gate while this
+ * thread translates; a TB translated with a stale 0 is discarded by the
+ * tb_flush() queued after the gate store (docs/shadow_memory_concurrency.md
+ * section 5.4). */
 
 /* Reduce the number of ifdefs below.  This assumes that all uses of
    TCGV_HIGH and TCGV_LOW are properly protected by a conditional that
@@ -3485,7 +3490,7 @@ void tcg_gen_qemu_ld_i32(TCGv_i32 val, TCGv addr, TCGArg idx, TCGMemOp memop)
      * with the loaded value before the replay can re-read the address).
      * User mode has no hardware TLB, so probing before the load is safe.
      */
-    if (!second_ccache_flag && symsan_shadow_gate) {
+    if (!second_ccache_flag && atomic_read(&symsan_shadow_gate)) {
         gen_helper_symsan_check_load_guest(cpu_env, saved_addr, load_size,
                                            mmu_idx);
     }
@@ -3511,7 +3516,7 @@ void tcg_gen_qemu_ld_i32(TCGv_i32 val, TCGv addr, TCGArg idx, TCGMemOp memop)
                                          saved_addr,
                                          tcgv_i64_expr_num(saved_addr),
                                          load_size, mmu_idx);
-    } else if (symsan_shadow_gate) {
+    } else if (atomic_read(&symsan_shadow_gate)) {
         gen_helper_symsan_check_load_guest(cpu_env, saved_addr, load_size,
                                            mmu_idx);
     }
@@ -3582,7 +3587,7 @@ void tcg_gen_qemu_st_i32(TCGv_i32 val, TCGv addr, TCGArg idx, TCGMemOp memop)
     if(second_ccache_flag) {
         // gen_helper_sym_store_guest_i32(cpu_env, val, tcgv_i32_expr(val), addr, tcgv_i64_expr(addr), store_size);
         gen_helper_symsan_store_guest_i32(cpu_env, tcgv_i32_expr_num(val), addr, tcgv_i64_expr_num(addr), store_size, mmu_idx);
-    } else if (symsan_shadow_gate) {
+    } else if (atomic_read(&symsan_shadow_gate)) {
         //gen_helper_sym_check_store_guest_i32(cpu_env, addr, store_size);
         gen_helper_symsan_check_store_guest(cpu_env, addr, store_size, mmu_idx);
     }
@@ -3645,7 +3650,7 @@ void tcg_gen_qemu_ld_i64(TCGv_i64 val, TCGv addr, TCGArg idx, TCGMemOp memop)
 
 #ifdef CONFIG_USER_ONLY
     /* User mode: probe before the load — same rationale as the i32 path. */
-    if (!second_ccache_flag && symsan_shadow_gate) {
+    if (!second_ccache_flag && atomic_read(&symsan_shadow_gate)) {
         gen_helper_symsan_check_load_guest(cpu_env, saved_addr, load_size,
                                            mmu_idx);
     }
@@ -3665,7 +3670,7 @@ void tcg_gen_qemu_ld_i64(TCGv_i64 val, TCGv addr, TCGArg idx, TCGMemOp memop)
         gen_helper_symsan_load_guest_i64(tcgv_i64_expr_num(val), cpu_env,
                                          saved_addr, tcgv_i64_expr_num(saved_addr),
                                          load_size, mmu_idx);
-    } else if (symsan_shadow_gate) {
+    } else if (atomic_read(&symsan_shadow_gate)) {
         gen_helper_symsan_check_load_guest(cpu_env, saved_addr, load_size,
                                            mmu_idx);
     }
@@ -3756,7 +3761,7 @@ void tcg_gen_qemu_st_i64(TCGv_i64 val, TCGv addr, TCGArg idx, TCGMemOp memop)
                                        addr, tcgv_i64_expr(addr),
                                        store_size);*/
         gen_helper_symsan_store_guest_i64(cpu_env, shadow_i64(val), addr, tcgv_i64_expr_num(addr), store_size, mmu_idx);
-    } else if (symsan_shadow_gate) {
+    } else if (atomic_read(&symsan_shadow_gate)) {
         //gen_helper_sym_check_store_guest_i64(cpu_env, addr, store_size);
         gen_helper_symsan_check_store_guest(cpu_env, addr, store_size, mmu_idx);
     }

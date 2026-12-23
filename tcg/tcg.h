@@ -504,6 +504,8 @@ extern target_ulong concrete_count;
  * shadow memory exists; see symsan_refresh_shadow_gate() in
  * accel/tcg/tcg-runtime-symsan.c. */
 extern int symsan_shadow_gate;
+/* Open the gate (once) if shadow memory exists; flushes stale TBs. */
+void symsan_refresh_shadow_gate(CPUState *cs);
 /* call flags */
 /* Helper does not read globals (either directly or through an exception). It
    implies TCG_CALL_NO_WRITE_GLOBALS. */

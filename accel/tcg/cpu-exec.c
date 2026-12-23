@@ -39,6 +39,7 @@
 #include "sysemu/replay.h"
 
 #ifdef CONFIG_2nd_CCACHE
+int dfsan_shadow_exists(void);   /* symsan runtime (dfsan_interface.h) */
 #ifdef CONFIG_USER_ONLY
 int second_ccache_flag = 0;
 #else
@@ -709,6 +710,15 @@ int cpu_exec(CPUState *cpu)
     /* Keep the symbolic cache selection with the vCPU across scheduling
      * and EXCP_SWITCH exits, including a load not yet re-executed. */
     second_ccache_flag = cpu->symfit_symbolic_mode;
+#endif
+
+#ifdef CONFIG_2nd_CCACHE
+    /* A vCPU (re)entering execution after another thread published the first
+     * shadow page must not keep running TBs translated without the concrete-
+     * mode taint probes.  One load once the gate is open. */
+    if (!atomic_read(&symsan_shadow_gate) && dfsan_shadow_exists()) {
+        symsan_refresh_shadow_gate(cpu);
+    }
 #endif
 
     if (cpu_handle_halt(cpu)) {
