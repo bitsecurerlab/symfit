@@ -560,6 +560,65 @@ void shadow_snapshot(uintptr_t addr, size_t n, label_t *out) {
   }
 }
 
+bool shadow_load_small(uintptr_t addr, size_t n, label_t *out) {
+  SHADOW_ASSERT(g_initialized);
+  SHADOW_ASSERT(t_data_lock_depth == 0);
+  if (n == 0 || n > kWindowBytes || !range_ok(addr, n) || !shadow_any())
+    return false;
+  const uintptr_t page = page_base(addr);
+  if (g_cache_enabled && page == page_base(addr + n - 1)) {
+    CacheEntry &e = cache_slot(page);
+    if (e.key == (page | 1)) {
+      if (e.page == nullptr) {
+        // Validated absence: the whole access reads as zero.
+        if (e.gen == gen_load()) return false;
+      } else {
+        const unsigned s = shard_of_page(page);
+        const label_t *src = e.page->labels + (addr - page);
+        label_t acc = 0;
+        data_lock(s);
+        for (size_t i = 0; i < n; ++i) acc |= (out[i] = src[i]);
+        data_unlock(s);
+        return acc != 0;
+      }
+    }
+  }
+  snapshot_window(addr, n, out);
+  return any_nonzero(out, n);
+}
+
+void shadow_clear_small(uintptr_t addr, size_t n) {
+  SHADOW_ASSERT(g_initialized);
+  SHADOW_ASSERT(t_data_lock_depth == 0);
+  if (n == 0 || !range_ok(addr, n) || !shadow_any()) return;
+  if (n > kWindowBytes) {
+    shadow_fill(addr, n, 0);
+    return;
+  }
+  const uintptr_t page = page_base(addr);
+  if (g_cache_enabled && page == page_base(addr + n - 1)) {
+    CacheEntry &e = cache_slot(page);
+    if (e.key == (page | 1)) {
+      if (e.page == nullptr) {
+        if (e.gen == gen_load()) return;  // absent: already zero
+      } else {
+        const unsigned s = shard_of_page(page);
+        label_t *dst = e.page->labels + (addr - page);
+        data_lock(s);
+        label_t acc = 0;
+        for (size_t i = 0; i < n; ++i) acc |= dst[i];
+        if (acc != 0) {
+          memset(dst, 0, n * sizeof(label_t));
+          ++g_data[s].version;
+        }
+        data_unlock(s);
+        return;
+      }
+    }
+  }
+  shadow_fill_window(addr, n, 0, nullptr);
+}
+
 bool shadow_is_concrete(uintptr_t addr, size_t n) {
   SHADOW_ASSERT(g_initialized);
   if (n == 0 || !range_ok(addr, n) || !shadow_any()) return true;

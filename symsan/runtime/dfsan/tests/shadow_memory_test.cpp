@@ -15,6 +15,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -291,6 +292,35 @@ void test_forced_collision_single_thread() {
   shadow_test_force_shard(-1);
 }
 
+void test_small_paths() {
+  uintptr_t base = fresh_region(3);
+  label_t out[64];
+  size_t pages = shadow_page_count();
+  // Absent page (cold and cached).
+  CHECK(!shadow_load_small(base + 10, 8, out));
+  CHECK(!shadow_load_small(base + 10, 8, out));
+  shadow_clear_small(base + 10, 8);
+  CHECK(shadow_page_count() == pages);
+  // Absent first page, tainted second page: cross-page small load.
+  commit(base + kPageSize, pattern(4, 70));
+  CHECK(shadow_load_small(base + kPageSize - 4, 8, out));
+  CHECK(out[0] == 0 && out[3] == 0 && out[4] == 70 && out[7] == 73);
+  // Negative entry for page 0 must be invalidated by page 1's publication:
+  // publish page 0 by another path and read it through the cached entry.
+  CHECK(!shadow_load_small(base + 8, 4, out));        // caches page 0 absent
+  commit(base + 8, pattern(4, 90));                   // publishes page 0
+  CHECK(shadow_load_small(base + 8, 4, out) && out[0] == 90 && out[3] == 93);
+  // Present page, cached: clear and reload.
+  shadow_clear_small(base + 8, 4);
+  CHECK(!shadow_load_small(base + 8, 4, out));
+  CHECK(all_eq(snap(base + 8, 4), 0));
+  // Cross-page clear starting on a present page reaching a present page.
+  commit(base + kPageSize - 2, pattern(4, 5));
+  shadow_clear_small(base + kPageSize - 2, 4);
+  CHECK(all_eq(snap(base + kPageSize - 2, 4), 0));
+  CHECK(shadow_test_lock_depth() == 0);
+}
+
 void run_deterministic_suite(const char *label) {
   fprintf(stderr, "  deterministic suite (%s)\n", label);
   test_round_trip();
@@ -304,6 +334,7 @@ void run_deterministic_suite(const char *label) {
   test_concrete_queries();
   test_compare_commit_basic();
   test_forced_collision_single_thread();
+  test_small_paths();
 }
 
 // ---------------------------------------------------------------------------
@@ -381,8 +412,14 @@ void stress_ab(uintptr_t a, size_t n, const char *what) {
   for (int r = 0; r < readers; ++r)
     ts.emplace_back([&] {
       std::vector<label_t> s(n);
+      bool small = false;
       while (!stop.load()) {
-        shadow_snapshot(a, n, s.data());
+        small = !small;
+        if (small && n <= kWindowBytes) {
+          if (!shadow_load_small(a, n, s.data())) std::fill(s.begin(), s.end(), 0);
+        } else {
+          shadow_snapshot(a, n, s.data());
+        }
         if (s != A && s != B) bad++;
         if (shadow_is_concrete(a, n)) bad++;
         reads++;
@@ -463,7 +500,7 @@ void stress_mixed_clear() {
       bar.wait();
       uintptr_t a = addrs[i];
       if (t == 0) {
-        shadow_fill(a, 8, 0);
+        if (i & 1) shadow_clear_small(a, 8); else shadow_fill(a, 8, 0);
       } else if (t == 1) {
         shadow_commit(a, 8, Y.data());
       } else {
@@ -584,7 +621,11 @@ void stress_missing_page_readers() {
         auto p = pattern(8, 7000);  // every writer writes the same pattern
         shadow_commit(a, 8, p.data());
       } else {
-        shadow_snapshot(a, 8, s.data());
+        if (i & 1) {
+          if (!shadow_load_small(a, 8, s.data())) std::fill(s.begin(), s.end(), 0);
+        } else {
+          shadow_snapshot(a, 8, s.data());
+        }
         bool zero = all_eq(s, 0);
         bool full = s == pattern(8, 7000);
         if (!zero && !full) bad++;
@@ -711,6 +752,16 @@ void bench() {
         [&](int i) { shadow_snapshot(absent + (i & 1023) * kPageSize, 8, buf); });
     run("clear 8B absent page",
         [&](int) { shadow_fill(absent + 64, 8, 0); });
+    run("load_small 8B absent page (same page)",
+        [&](int) { (void)shadow_load_small(absent + 64, 8, buf); });
+    run("load_small 8B absent pages (16 rotating)",
+        [&](int i) { (void)shadow_load_small(absent + (i & 15) * kPageSize, 8, buf); });
+    run("clear_small 8B absent page",
+        [&](int) { shadow_clear_small(absent + 64, 8); });
+    run("load_small 8B present page",
+        [&](int) { (void)shadow_load_small(present + 64, 8, buf); });
+    run("clear_small 8B present page (already clear)",
+        [&](int) { shadow_clear_small(present + 64, 8); });
     run("snapshot 8B present page",
         [&](int) { shadow_snapshot(present + 64, 8, buf); });
     run("clear 8B present page (already clear)",

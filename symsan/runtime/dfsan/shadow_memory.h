@@ -79,6 +79,14 @@ bool shadow_is_concrete(uintptr_t addr, size_t n);
 
 // Coherent snapshot of any size (> kWindowBytes uses version validation).
 void shadow_snapshot(uintptr_t addr, size_t n, label_t *out);
+// Hot-path variants for scalar guest accesses (any n <= kWindowBytes, tuned
+// for n <= kAtomicBytes).  Same semantics as shadow_snapshot /
+// shadow_fill(..., 0) but with a short path for the common single-page case
+// that resolves from the thread-local cache.
+// shadow_load_small returns false when every label is zero, in which case
+// `out` may be left unwritten; otherwise it fills `out` and returns true.
+bool shadow_load_small(uintptr_t addr, size_t n, label_t *out);
+void shadow_clear_small(uintptr_t addr, size_t n);
 // Commit prepared labels.  Atomic for n <= kWindowBytes, windowed above.
 void shadow_commit(uintptr_t addr, size_t n, const label_t *in);
 // Atomic compare-and-replace; n <= kWindowBytes.  Absent pages compare as 0.
