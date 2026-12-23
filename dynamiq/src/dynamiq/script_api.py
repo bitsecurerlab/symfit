@@ -657,8 +657,12 @@ class ScriptSession:
             args["symbolize_at"] = symbolize_at
         if symbolize_buffer is not None:
             args["symbolize_buffer"] = symbolize_buffer
+        if symbolize_buffer is not None:
+            args["symbolize_buffer"] = symbolize_buffer
         if symbolize_length is not None:
             args["symbolize_length"] = symbolize_length
+        if symbolize_register is not None:
+            args["symbolize_register"] = symbolize_register
         if symbolize_register is not None:
             args["symbolize_register"] = symbolize_register
         return run_probe_kernel(args, self._session)
@@ -669,8 +673,9 @@ class ScriptSession:
         trigger_command: str,
         target_addresses: list[str],
         symbolize_at: str,
-        symbolize_buffer: str,
+        symbolize_buffer: str | None = None,
         symbolize_length: int | str | None = None,
+        symbolize_register: str | None = None,
         avoid_addresses: list[str] | None = None,
         input_length: int = 32,
         seed_hex: str | None = None,
@@ -695,7 +700,6 @@ class ScriptSession:
             "target_addresses": list(target_addresses),
             "avoid_addresses": list(avoid_addresses or []),
             "symbolize_at": symbolize_at,
-            "symbolize_buffer": symbolize_buffer,
             "input_length": input_length,
             "fill_byte": fill_byte,
             "privilege": privilege,
@@ -707,8 +711,12 @@ class ScriptSession:
             "step_timeout": step_timeout,
             "time_budget_s": time_budget_s,
         }
+        if symbolize_buffer is not None:
+            args["symbolize_buffer"] = symbolize_buffer
         if symbolize_length is not None:
             args["symbolize_length"] = symbolize_length
+        if symbolize_register is not None:
+            args["symbolize_register"] = symbolize_register
         if seed_hex is not None:
             args["seed_hex"] = seed_hex
         if seed_utf8 is not None:

@@ -191,13 +191,16 @@ def kernel_workflow_tool_specs() -> list[dict[str, Any]]:
                         "description": "Entry breakpoint where the kernel input buffer is symbolized.",
                     },
                     "symbolize_buffer": {
-                        "type": "string",
-                        "minLength": 1,
+                        "type": ["string", "null"],
                         "description": "Guest buffer address expression at symbolize_at (reg, reg+off, '[ptr]', '[mod:sym]', or hex).",
                     },
                     "symbolize_length": {
                         "type": ["integer", "string", "null"],
                         "description": "Optional byte count expression at symbolize_at (defaults to input_length).",
+                    },
+                    "symbolize_register": {
+                        "type": ["string", "null"],
+                        "description": "Optional register to symbolize at symbolize_at (e.g. 'rsi' for ioctl cmd) instead of symbolize_buffer.",
                     },
                     "input_length": {
                         "type": "integer",
@@ -277,7 +280,7 @@ def kernel_workflow_tool_specs() -> list[dict[str, Any]]:
                         "default": _DEFAULT_TIME_BUDGET_S,
                     },
                 },
-                "required": ["trigger_command", "target_addresses", "symbolize_at", "symbolize_buffer"],
+                "required": ["trigger_command", "target_addresses", "symbolize_at"],
                 "additionalProperties": False,
             },
         },
@@ -390,6 +393,19 @@ def _evaluate_value_expr(
     return value
 
 
+_KNOWN_REG_NAMES: frozenset[str] = frozenset(
+    {
+        "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "rip", "rflags",
+        "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp", "eip",
+        *(f"r{i}" for i in range(8, 16)),
+        *(f"r{i}d" for i in range(8, 16)),
+        *(f"x{i}" for i in range(31)),
+        *(f"w{i}" for i in range(31)),
+        "sp", "pc", "lr", "fp",
+    }
+)
+
+
 def _maybe_pre_resolve_expr(session: Any, expr: Any, resolved: dict[str, int]) -> None:
     """Pre-resolve any symbol references inside an expression while still at the shell prompt."""
     if not isinstance(expr, str):
@@ -399,8 +415,9 @@ def _maybe_pre_resolve_expr(session: Any, expr: Any, resolved: dict[str, int]) -
         inner = inner[1:-1].strip()
     if not inner or inner.startswith(("0x", "0X")) or inner.isdigit():
         return
-    if _REG_EXPR_RE.match(inner) and ":" not in inner and "+" not in inner:
-        # Looks like a register name (e.g. rsi, rdx); skip symbol resolution.
+    reg_m = _REG_EXPR_RE.match(inner)
+    if reg_m and ":" not in inner and reg_m.group(1).lower() in _KNOWN_REG_NAMES:
+        # Register or register +/- offset (e.g. rsi, rdi+8, rsp+0x18); evaluate at stop, not as module+off.
         return
     if ":" in inner or _MOD_OFFSET_RE.match(inner):
         resolved[inner] = resolve_kernel_target(session, inner)
@@ -960,10 +977,11 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
         raise ValueError("avoid_addresses must be a list")
 
     symbolize_at = str(arguments.get("symbolize_at") or "").strip()
-    symbolize_buffer = str(arguments.get("symbolize_buffer") or "").strip()
+    symbolize_buffer = str(arguments.get("symbolize_buffer") or "").strip() or None
     symbolize_length = arguments.get("symbolize_length")
-    if not symbolize_at or not symbolize_buffer:
-        raise ValueError("symbolize_at and symbolize_buffer are required")
+    symbolize_register = str(arguments.get("symbolize_register") or "").strip() or None
+    if not symbolize_at or (not symbolize_buffer and not symbolize_register):
+        raise ValueError("symbolize_at and either symbolize_buffer or symbolize_register are required")
 
     snapshot_id = arguments.get("snapshot_id")
     use_snapshot = isinstance(snapshot_id, str) and bool(snapshot_id.strip())
@@ -1114,19 +1132,24 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
                     _drain_to_marker(session, completion_marker, cursor, step_timeout)
                 continue
 
-            # Symbolize kernel input buffer at entry_addr
-            buf_addr = _evaluate_value_expr(session, symbolize_buffer, resolved_symbols=pre_resolved_exprs)
-            buf_len = (
-                _evaluate_value_expr(session, symbolize_length, resolved_symbols=pre_resolved_exprs)
-                if symbolize_length is not None
-                else len(candidate)
-            )
-            if buf_len <= 0 or buf_len > _MAX_SYMBOLIZE_LENGTH:
-                raise InvalidStateError(
-                    f"symbolize_length evaluated to {buf_len}, expected 1..{_MAX_SYMBOLIZE_LENGTH}"
+            # Symbolize kernel input buffer or register at entry_addr
+            if symbolize_buffer is not None:
+                buf_addr = _evaluate_value_expr(session, symbolize_buffer, resolved_symbols=pre_resolved_exprs)
+                buf_len = (
+                    _evaluate_value_expr(session, symbolize_length, resolved_symbols=pre_resolved_exprs)
+                    if symbolize_length is not None
+                    else len(candidate)
                 )
-            sym_res = _unwrap_result(session.symbolize_memory(hex(buf_addr), buf_len, name="input"))
-            base_offset = int(sym_res.get("base_offset", 0) or 0)
+                if buf_len <= 0 or buf_len > _MAX_SYMBOLIZE_LENGTH:
+                    raise InvalidStateError(
+                        f"symbolize_length evaluated to {buf_len}, expected 1..{_MAX_SYMBOLIZE_LENGTH}"
+                    )
+                sym_res = _unwrap_result(session.symbolize_memory(hex(buf_addr), buf_len, name="input"))
+                base_offset = int(sym_res.get("base_offset", 0) or 0)
+            else:
+                assert symbolize_register is not None
+                sym_res = _unwrap_result(session.symbolize_register(symbolize_register, name=f"reg_{symbolize_register}"))
+                base_offset = int(sym_res.get("base_offset", 0) or 0)
 
             if entry_addr not in target_set and entry_addr not in avoid_set:
                 session.bp_del(hex(entry_addr))

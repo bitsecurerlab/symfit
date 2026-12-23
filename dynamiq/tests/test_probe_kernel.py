@@ -336,3 +336,94 @@ def test_probe_kernel_emits_actionable_hint_on_miss() -> None:
     assert res["matched"] is False
     assert res["stop_reason"] == "entry_missed"
     assert "symbolize_at" in res.get("hint", "")
+
+
+def test_maybe_pre_resolve_expr_skips_register_offsets() -> None:
+    from dynamiq.workflows.kernel import _maybe_pre_resolve_expr
+
+    class _StrictSession:
+        def _resolve_module(self, name: str) -> dict[str, Any]:
+            raise AssertionError(f"should not resolve register as module: {name}")
+
+    resolved: dict[str, int] = {}
+    for expr in ("rdi+8", "rsi+0x10", "rbp-0x20", "[rsp+0x18]", "x0+8"):
+        _maybe_pre_resolve_expr(_StrictSession(), expr, resolved)
+    assert resolved == {}
+
+
+def test_kernel_concolic_search_supports_symbolize_register() -> None:
+    class _RegConcolicSession:
+        def __init__(self) -> None:
+            self.breakpoints: list[int] = []
+            self.breakpoint_conditions: dict[int, dict[str, Any]] = {}
+            self.next_base = 0
+            self.constraints: list[dict[str, Any]] = []
+            self.current_cmd = 0
+            self.leg = 0
+
+        def _is_system_mode(self) -> bool:
+            return True
+
+        def _resolve_module(self, name: str) -> dict[str, Any]:
+            return {"load_base": 0xFFFFFFFFC0000000, "size": 0x4000}
+
+        def _resolve_symbol_breakpoint(self, symbol: str, module: str | None) -> tuple[int, dict[str, Any]]:
+            return 0xFFFFFFFFC0000060, {}
+
+        def bp_clear(self) -> dict[str, Any]:
+            self.breakpoints.clear()
+            return {"result": {}}
+
+        def bp_add(self, address: str, **kwargs: Any) -> dict[str, Any]:
+            self.breakpoints.append(int(address, 0))
+            return {"result": {}}
+
+        def bp_del(self, address: str) -> dict[str, Any]:
+            return {"result": {}}
+
+        def _stream_cursor(self, _name: str) -> int:
+            return 0
+
+        def write_stdin(self, data: str, symbolic: bool = False) -> dict[str, Any]:
+            self.current_cmd = int.from_bytes(bytes.fromhex(data.strip().split()[-1]), "little")
+            self.leg = 0
+            return {"result": {}}
+
+        def symbolize_register(self, register: str, name: str | None = None) -> dict[str, Any]:
+            assert register == "rsi"
+            base = self.next_base
+            self.next_base += 8
+            return {"result": {"register": register, "base_offset": base}}
+
+        def advance(self, **kwargs: Any) -> dict[str, Any]:
+            self.leg += 1
+            if self.leg == 1:
+                return {"result": {"stop_reason": "breakpoint", "pc": "0xffffffffc0000060", "matched": False, "cursor": 1}}
+            if self.current_cmd == 0x13370005:
+                return {"result": {"stop_reason": "breakpoint", "pc": "0xffffffffc00000d2", "matched": False, "cursor": 2}}
+            self.constraints.append(
+                {"pc": "0xffffffffc00000c5", "label": "0x1", "taken": False, "exportable": True}
+            )
+            return {"result": {"stop_reason": "stdout_match", "pc": "0xffffffff81000000", "matched": True, "cursor": 2}}
+
+        def recent_path_constraints(self, limit: int = 128) -> dict[str, Any]:
+            return {"result": {"constraints": list(reversed(self.constraints))[:limit], "total": len(self.constraints)}}
+
+        def solve_path_constraint(self, label: str, negate: bool = True) -> dict[str, Any]:
+            target_bytes = (0x13370005).to_bytes(4, "little")
+            return {"result": {"status": "sat", "assignments": [{"offset": i, "value": b} for i, b in enumerate(target_bytes)]}}
+
+    res = run_kernel_concolic_search(
+        {
+            "trigger_command": "lk_trig angus {input_hex}",
+            "target_addresses": ["angus+0xd2"],
+            "symbolize_at": "angus:module_ioctl",
+            "symbolize_register": "rsi",
+            "input_length": 4,
+            "seed_hex": "99003713",
+            "max_iterations": 4,
+        },
+        _RegConcolicSession(),
+    )
+    assert res["reached"] is True
+    assert res["input_hex"] == "05003713"

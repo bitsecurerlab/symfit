@@ -3091,6 +3091,7 @@ static QDict *ia_handle_symbolize_register(int64_t id, QDict *params)
     qdict_put_str(result, "value", value_hex);
     qdict_put_bool(result, "symbolic", true);
     qdict_put_str(result, "label", label_hex);
+    qdict_put_int(result, "base_offset", (int64_t)base_offset);
     return ia_make_ok_response(id, result);
 #endif
 }

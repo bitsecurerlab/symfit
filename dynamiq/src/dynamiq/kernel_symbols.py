@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import struct
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -196,6 +197,37 @@ def read_elf_section_names(path: str | Path) -> dict[str, str]:
         if match:
             sections[match.group(1)] = match.group(2)
     return sections
+
+
+def read_elf_section_bytes(elf_path: str | Path, section_name: str = ".text", max_bytes: int = 64) -> bytes | None:
+    """Read up to max_bytes from a named section of an ELF64 file without spawning subprocesses."""
+    try:
+        data = Path(elf_path).read_bytes()
+    except OSError:
+        return None
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2:
+        return None
+    endian = "<" if data[5] == 1 else ">"
+    e_shoff, = struct.unpack_from(f"{endian}Q", data, 40)
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(f"{endian}HHH", data, 58)
+    if e_shoff == 0 or e_shentsize < 64 or e_shnum == 0 or e_shstrndx >= e_shnum:
+        return None
+    shstr_off_pos = e_shoff + e_shstrndx * e_shentsize
+    if shstr_off_pos + 64 > len(data):
+        return None
+    _, _, _, _, shstr_off, shstr_size = struct.unpack_from(f"{endian}IIQQQQ", data, shstr_off_pos)
+    shstr = data[shstr_off : shstr_off + shstr_size]
+    target_name = section_name.encode("ascii")
+    for idx in range(e_shnum):
+        pos = e_shoff + idx * e_shentsize
+        if pos + 64 > len(data):
+            break
+        sh_name, _, _, _, sh_offset, sh_size = struct.unpack_from(f"{endian}IIQQQQ", data, pos)
+        end = shstr.find(b"\x00", sh_name)
+        name = shstr[sh_name:end] if end != -1 else shstr[sh_name:]
+        if name == target_name:
+            return data[sh_offset : sh_offset + min(sh_size, max_bytes)]
+    return None
 
 
 def read_ko_symbols(

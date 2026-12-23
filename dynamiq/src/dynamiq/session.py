@@ -18,6 +18,7 @@ from .kernel_symbols import (
     normalize_module_name,
     parse_kallsyms,
     parse_module_query_output,
+    read_elf_section_bytes,
 )
 from .snapshot import Snapshot
 from .state import ExecutionState
@@ -200,10 +201,42 @@ class AnalysisSession:
             host_path = cache.module_paths.get(mod_name)
             if host_path:
                 info["path"] = host_path
+                if int(info.get("load_base") or 0) == 0:
+                    probed = self._probe_module_text_base(host_path)
+                    if probed is not None:
+                        info["load_base"] = probed
+                        info.setdefault("sections", {})[".text"] = probed
         cache.modules = parsed
         cache.modules_queried = True
         cache.ko_symbols_cache.clear()
         return cache.modules
+
+    def _probe_module_text_base(self, host_path: str) -> int | None:
+        """Passively locate a kernel module's live .text base when kptr_restrict masks /proc/modules."""
+        text_bytes = read_elf_section_bytes(host_path, ".text", max_bytes=64)
+        if not text_bytes or len(text_bytes) < 6:
+            return None
+        sig_off = 0
+        sig_len = min(8, len(text_bytes))
+        for off in range(0, max(1, len(text_bytes) - 7)):
+            chunk = text_bytes[off : off + 8]
+            if b"\x00\x00\x00\x00" not in chunk:
+                sig_off = off
+                sig_len = 8
+                break
+        sig = text_bytes[sig_off : sig_off + sig_len]
+        is_aarch64 = "aarch64" in self._qemu_binary_path()
+        bases = (0xFFFF800000000000,) if is_aarch64 else (0xFFFFFFFFC0000000, 0xFFFFFFFFA0000000)
+        for base in bases:
+            for page in range(64):
+                cand = base + page * 0x1000
+                try:
+                    raw_hex = self.read_memory(hex(cand + sig_off), sig_len)["result"].get("bytes", "")
+                    if isinstance(raw_hex, str) and bytes.fromhex(raw_hex[: sig_len * 2]) == sig:
+                        return cand
+                except Exception:  # noqa: BLE001
+                    continue
+        return None
 
     def _ensure_kaslr_slide(self) -> int:
         cache = self._kernel_symbols
