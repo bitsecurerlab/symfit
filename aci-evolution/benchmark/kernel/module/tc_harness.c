@@ -23,6 +23,9 @@
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
+#ifdef TC_ENVELOPE_ZLIB
+#include <linux/zlib.h>
+#endif
 #ifdef TC_USE_FPU
 #include <asm/fpu/api.h>
 #endif
@@ -151,7 +154,7 @@ static void *tc_alloc(size_t n, bool zero)
 	return p + TC_HDR;
 }
 
-void *malloc(size_t n) { return tc_alloc(n, false); }
+void *malloc(size_t n) { return tc_alloc(n, true); }
 void *calloc(size_t a, size_t b)
 {
 	size_t n;
@@ -271,6 +274,35 @@ static enum tc_status tc_check_envelope(const unsigned char *raw, size_t total,
 		return TC_BAD_ENVELOPE;
 	*payload = raw + 8;
 	*plen = len;
+#elif defined(TC_ENVELOPE_ZLIB)
+	static unsigned char decoded[TC_MAX_INPUT];
+	struct z_stream_s strm;
+	void *ws;
+	int rc;
+
+	if (total < 2)
+		return TC_BAD_ENVELOPE;
+	ws = kvmalloc(zlib_inflate_workspacesize(), GFP_KERNEL);
+	if (!ws)
+		return TC_OUT_OF_MEMORY;
+	memset(&strm, 0, sizeof(strm));
+	strm.workspace = ws;
+	strm.next_in = (unsigned char *)raw;
+	strm.avail_in = total;
+	strm.next_out = decoded;
+	strm.avail_out = sizeof(decoded);
+	rc = zlib_inflateInit(&strm);
+	if (rc != Z_OK) {
+		kvfree(ws);
+		return TC_BAD_ENVELOPE;
+	}
+	rc = zlib_inflate(&strm, Z_FINISH);
+	zlib_inflateEnd(&strm);
+	kvfree(ws);
+	if (rc != Z_STREAM_END || strm.total_out == 0)
+		return TC_BAD_ENVELOPE;
+	*payload = decoded;
+	*plen = strm.total_out;
 #else
 	*payload = raw;
 	*plen = total;

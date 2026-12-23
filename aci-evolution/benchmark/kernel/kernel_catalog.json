@@ -11,9 +11,7 @@
   ],
   "excluded": {
     "h3_0003": "busybox od needs real stdio/file I/O (fgetc, setbuf, vasprintf)",
-    "h4_0002": "zlib envelope not ported to the kernel harness yet",
-    "h4_0003": "base64 envelope not ported; same od stdio dependency as h3_0003",
-    "rw_0011": "trusted witness does not reach in the kernel build (libc shim divergence); needs investigation"
+    "h4_0003": "base64 envelope + busybox od stdio dependency (same as h3_0003)"
   },
   "splits": {
     "smoke": ["case_0042", "case_0046", "hard_0001", "rw_0003"],

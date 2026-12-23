@@ -657,6 +657,48 @@ def run_probe_kernel(arguments: dict[str, Any], session: Any) -> dict[str, Any]:
             dis_res = _unwrap_result(session.disassemble(hex(final_pc), count=disassemble_count))
             payload["disassembly"] = dis_res.get("instructions", dis_res)
 
+        if not matched:
+            if stop_reason == "timeout":
+                if symbolize_at and symbolized_info is None:
+                    payload["hint"] = (
+                        f"Timed out before hitting symbolize_at ({symbolize_at}); verify trigger_command "
+                        "invokes that address and the VM is at the shell prompt."
+                    )
+                else:
+                    payload["hint"] = (
+                        f"Timed out before hitting target or completion_marker ({completion_marker!r}); "
+                        "increase timeout, check completion_marker, or inspect pc/backtrace."
+                    )
+            elif stop_reason in {"completed", "entry_missed"}:
+                if symbolize_at and symbolized_info is None:
+                    payload["hint"] = (
+                        f"Command completed without hitting symbolize_at ({symbolize_at}); verify "
+                        "trigger_command reaches that address or check privilege filter."
+                    )
+                elif symbolized_info is not None:
+                    n_con = int(payload.get("constraint_count") or 0)
+                    if n_con == 0:
+                        payload["hint"] = (
+                            f"Input was symbolized at {symbolized_info.get('address')}, but 0 path "
+                            "constraints were recorded; verify symbolize_buffer/symbolize_length point "
+                            "to the kernel input bytes read by the target."
+                        )
+                    else:
+                        payload["hint"] = (
+                            f"Recorded {n_con} symbolic constraints without reaching target; run "
+                            "kernel_concolic_search with the same trigger_command/symbolize_* parameters "
+                            "or solve_path_constraint on a recorded label."
+                        )
+                else:
+                    payload["hint"] = (
+                        "Target not reached on this concrete input; re-run with symbolize_at + "
+                        "symbolize_buffer (+ symbolize_length) or launch kernel_concolic_search."
+                    )
+            elif stop_reason == "avoid" and final_pc is not None:
+                payload["hint"] = (
+                    f"Hit avoid breakpoint at {hex(final_pc)}; try a different seed or adjust avoid_addresses."
+                )
+
         return payload
     finally:
         _restore_breakpoints(session, saved_bps, saved_conds)
@@ -1300,6 +1342,23 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
         }
         if last_solve_error:
             out["last_solve_error"] = last_solve_error
+        if iterations == 0 or not seen_edges:
+            out["hint"] = (
+                "No symbolic branches were explored; verify symbolize_at is reached by trigger_command "
+                "and symbolize_buffer/symbolize_length point to the input bytes."
+            )
+        elif stop_reason == "frontier_exhausted":
+            out["hint"] = (
+                f"Frontier exhausted after {iterations} iterations ({sat_solves}/{solves} SAT, "
+                f"{len(seen_edges)} edges); try a different seed_hex, larger input_length, or inspect "
+                "best_input_hex with probe_kernel."
+            )
+        elif stop_reason in {"time_budget", "max_iterations", "max_solves"}:
+            out["hint"] = (
+                f"Search stopped due to {stop_reason} ({iterations} iters, {sat_solves}/{solves} SAT, "
+                f"{len(seen_edges)} edges); resume from best_input_hex with a larger time_budget_s/"
+                "max_solves or narrower focus_module."
+            )
         return out
     finally:
         _restore_breakpoints(session, saved_bps, saved_conds)

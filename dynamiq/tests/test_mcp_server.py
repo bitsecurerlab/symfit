@@ -705,6 +705,31 @@ def test_mcp_tool_call_start_system_accepts_vm_launch_config() -> None:
     }
 
 
+def test_mcp_start_system_validates_launch_paths(tmp_path) -> None:  # noqa: ANN001
+    bz = tmp_path / "bzImage"
+    bz.write_bytes(b"bz")
+    err = InteractiveAnalysisMcpServer._validate_system_launch_paths(
+        qemu_args=["-kernel", "bzImage", "-initrd", "missing.cpio.gz"],
+        cwd=str(tmp_path),
+    )
+    assert err is not None
+    assert "-initrd" in err and "missing.cpio.gz" in err
+
+    ok = InteractiveAnalysisMcpServer._validate_system_launch_paths(
+        qemu_args=["-kernel", "bzImage", "-nographic"],
+        cwd=str(tmp_path),
+    )
+    assert ok is None
+
+    mod_err = InteractiveAnalysisMcpServer._validate_system_launch_paths(
+        qemu_args=["-kernel", "bzImage"],
+        cwd=str(tmp_path),
+        modules={"target": "nonexistent.ko"},
+    )
+    assert mod_err is not None
+    assert "modules['target']" in mod_err
+
+
 def test_mcp_tool_call_start_uses_server_locked_qemu_path(monkeypatch) -> None:  # noqa: ANN001
     fake = FakeSession()
     server = InteractiveAnalysisMcpServer(session_factory=lambda: fake, profile="full")

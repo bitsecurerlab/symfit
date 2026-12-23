@@ -315,3 +315,24 @@ def test_cfg_branch_distance_relocates_live_module_pc() -> None:
     assert _cfg_branch_distance(guidance, 0xFFFFFFFFA0000060, False) == 9
     # Fallback to enclosing function distance * 100 when opaddr is not in edge_dist
     assert _cfg_branch_distance(guidance, 0xFFFFFFFFA00001A0, True) == 100
+
+
+def test_probe_kernel_emits_actionable_hint_on_miss() -> None:
+    session = _FakeKernelSession(
+        advance_results=[
+            {"stop_reason": "stdout_match", "pc": "0xffffffff81000000", "matched": True, "cursor": 20, "stdout": "/ # "},
+        ]
+    )
+    res = run_probe_kernel(
+        {
+            "trigger_command": "feed 00",
+            "target_addresses": ["target+0x5f0"],
+            "symbolize_at": "target:target_main",
+            "symbolize_buffer": "[target:tc_buf]",
+            "symbolize_length": "[target:tc_len]",
+        },
+        session,
+    )
+    assert res["matched"] is False
+    assert res["stop_reason"] == "entry_missed"
+    assert "symbolize_at" in res.get("hint", "")

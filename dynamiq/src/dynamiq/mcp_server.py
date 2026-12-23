@@ -519,6 +519,17 @@ class InteractiveAnalysisMcpServer:
                 elif isinstance(raw_modules, list):
                     qemu_config["modules"] = [str(v) for v in raw_modules if str(v).strip()]
                 cwd = self._parse_optional_string(arguments, "cwd", default=None)
+                if isinstance(session, AnalysisSession):
+                    path_err = self._validate_system_launch_paths(
+                        qemu_args=qemu_args,
+                        cwd=cwd,
+                        qemu_system_path=qemu_config.get("qemu_system_path"),
+                        vmlinux=qemu_config.get("vmlinux"),
+                        system_map=qemu_config.get("system_map"),
+                        modules=qemu_config.get("modules"),
+                    )
+                    if path_err is not None:
+                        return self._tool_error(path_err)
                 try:
                     result = session.start(
                         target="qemu-system",
@@ -1053,6 +1064,70 @@ class InteractiveAnalysisMcpServer:
         if not isinstance(value, dict):
             raise ValueError(f"{key} must be an object")
         return dict(value)
+
+    @staticmethod
+    def _validate_system_launch_paths(
+        *,
+        qemu_args: list[str],
+        cwd: str | None = None,
+        qemu_system_path: str | None = None,
+        vmlinux: str | None = None,
+        system_map: str | None = None,
+        modules: dict[str, str] | list[str] | None = None,
+    ) -> str | None:
+        base_dir = Path(cwd).expanduser() if cwd else Path.cwd()
+        if cwd and not base_dir.is_dir():
+            return f"start_system: cwd directory does not exist: {cwd!r} (resolved {str(base_dir.resolve())!r})"
+
+        def _check_file(label: str, raw: str) -> str | None:
+            p = Path(raw).expanduser()
+            resolved = p if p.is_absolute() else (base_dir / p)
+            if not resolved.is_file():
+                return (
+                    f"start_system: {label} file not found: {raw!r} "
+                    f"(resolved {str(resolved)!r}, cwd={str(base_dir)!r}). "
+                    "Pass an absolute path or set `cwd`."
+                )
+            return None
+
+        if isinstance(qemu_system_path, str) and ("/" in qemu_system_path or os.sep in qemu_system_path):
+            err = _check_file("qemu_system_path", qemu_system_path)
+            if err:
+                return err
+
+        file_flags = {"-kernel", "-initrd", "-bios", "-pflash", "-dtb"}
+        i = 0
+        while i < len(qemu_args):
+            tok = qemu_args[i]
+            if tok in file_flags and i + 1 < len(qemu_args):
+                val = qemu_args[i + 1]
+                if val and not val.startswith("-"):
+                    err = _check_file(tok, val)
+                    if err:
+                        return err
+                i += 2
+                continue
+            i += 1
+
+        if isinstance(vmlinux, str) and vmlinux.strip():
+            err = _check_file("vmlinux", vmlinux.strip())
+            if err:
+                return err
+        if isinstance(system_map, str) and system_map.strip():
+            err = _check_file("system_map", system_map.strip())
+            if err:
+                return err
+        if isinstance(modules, dict):
+            for mod_name, mod_path in modules.items():
+                err = _check_file(f"modules[{mod_name!r}]", mod_path)
+                if err:
+                    return err
+        elif isinstance(modules, list):
+            for mod_path in modules:
+                err = _check_file("modules", mod_path)
+                if err:
+                    return err
+        return None
 
     @staticmethod
     def _parse_string_map(arguments: JSON, key: str, default: dict[str, str] | None = None) -> dict[str, str]:

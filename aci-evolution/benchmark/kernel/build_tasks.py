@@ -51,7 +51,7 @@ NO_FPU_CFLAGS = ["-mno-sse", "-mno-mmx", "-mno-sse2", "-mno-3dnow", "-mno-avx", 
 FPU_CFLAGS = ["-DTC_USE_FPU", "-msse2", "-mfpmath=sse"]
 
 REACH_DEF = re.compile(r"\bvoid\s+reach_error\s*\(\s*(?:void)?\s*\)\s*\{")
-SUPPORTED_ENVELOPES = {"default": None, "ext": None, "crc32": "TC_ENVELOPE_CRC32"}
+SUPPORTED_ENVELOPES = {"default": None, "ext": None, "crc32": "TC_ENVELOPE_CRC32", "zlib": "TC_ENVELOPE_ZLIB"}
 
 QEMU_APPEND = "console=ttyS0 loglevel=3 nokaslr panic=-1 oops=panic quiet"
 QEMU_ARGS = ["-m", "128M", "-smp", "1", "-cpu", "qemu64", "-nographic", "-monitor", "none",
@@ -259,6 +259,13 @@ def zero_control(witness: bytes, adapter: str) -> bytes:
         payload = bytes(len(witness) - 8)
         import zlib
         return len(payload).to_bytes(4, "little") + zlib.crc32(payload).to_bytes(4, "little") + payload
+    if adapter == "zlib":
+        import zlib
+        try:
+            plain_len = len(zlib.decompress(witness))
+        except Exception:
+            plain_len = max(1, len(witness))
+        return zlib.compress(bytes(plain_len))
     return bytes(len(witness))
 
 
