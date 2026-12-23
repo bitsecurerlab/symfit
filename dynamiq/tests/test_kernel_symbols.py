@@ -265,3 +265,21 @@ def test_mcp_start_system_forwards_symbol_hints() -> None:
     assert captured["qemu_config"]["vmlinux"] == "/tmp/vmlinux"
     assert captured["qemu_config"]["system_map"] == "/tmp/System.map"
     assert captured["qemu_config"]["modules"] == {"target": "/tmp/target.ko"}
+
+
+def test_bare_metal_host_symbols_do_not_query_linux_guest(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    smap = tmp_path / "System.map"
+    smap.write_text("0000000040080020 T goal\n000000004008005c T dispatch\n")
+
+    backend = FakeSystemSerialBackend()
+    session = AnalysisSession(backend=backend)
+    session.start(target="qemu-system", qemu_config={"mode": "system", "system_map": str(smap)})
+
+    def _forbid_guest_exec(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("guest_exec must not be called when resolving host symbols without module_filter")
+
+    monkeypatch.setattr(AnalysisSession, "guest_exec", _forbid_guest_exec)
+    res = session.symbols(name_filter="goal")["result"]
+    assert len(res["symbols"]) == 1
+    assert res["symbols"][0]["name"] == "goal"
+    assert res["symbols"][0]["loaded_address"] == "0x40080020"

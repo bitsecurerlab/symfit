@@ -326,7 +326,7 @@ class AnalysisSession:
         include_modules: bool,
     ) -> dict[str, Any]:
         cache = self._kernel_symbols
-        modules = self._ensure_kernel_modules()
+        modules: dict[str, dict[str, Any]] = dict(cache.modules)
         needle = name_filter.lower() if isinstance(name_filter, str) and name_filter else None
         mod_needle = normalize_module_name(module_filter).lower() if isinstance(module_filter, str) and module_filter else None
 
@@ -349,6 +349,7 @@ class AnalysisSession:
                 collected.append(item)
 
         if module_filter:
+            modules = self._ensure_kernel_modules()
             for mod_name in modules:
                 if mod_needle and mod_needle not in mod_name.lower():
                     continue
@@ -363,6 +364,7 @@ class AnalysisSession:
                 )
         else:
             if include_modules:
+                modules = self._ensure_kernel_modules()
                 for mod_name in modules:
                     _append(cache.load_host_module_symbols(mod_name))
             self._ensure_kaslr_slide()
