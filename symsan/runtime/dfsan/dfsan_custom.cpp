@@ -350,11 +350,7 @@ __dfsw_strlen(const char *s, dfsan_label s_label, dfsan_label *ret_label) {
 }
 
 static void *dfsan_memcpy(void *dest, const void *src, size_t n) {
-  //dfsan_label *sdest = shadow_for(dest);
-  dfsan_label *sdest = const_cast<dfsan_label *>(shadow_for(dest));
-  const dfsan_label *ssrc = shadow_for(src);
-  // FIXME: check and avoid copying labels?
-  internal_memcpy((void *)sdest, (const void *)ssrc, n * sizeof(dfsan_label));
+  dfsan_shadow_copy(dest, src, n);
   return internal_memcpy(dest, src, n);
 }
 
@@ -375,13 +371,9 @@ SANITIZER_INTERFACE_ATTRIBUTE
 void *__dfsw_memmove(void *dest, const void *src, size_t n,
                      dfsan_label dest_label, dfsan_label src_label,
                      dfsan_label n_label, dfsan_label *ret_label) {
-  dfsan_label tmp[n];
-  //dfsan_label *sdest = shadow_for(dest);
-  dfsan_label *sdest = const_cast<dfsan_label *>(shadow_for(dest));
-  const dfsan_label *ssrc = shadow_for(src);
-  internal_memcpy((void *)tmp, (const void *)ssrc, n * sizeof(dfsan_label));
+  // Overlap-safe, windowed label move (no unbounded stack buffer).
+  dfsan_shadow_move(dest, src, n);
   void *ret = internal_memmove(dest, src, n);
-  internal_memcpy((void *)sdest, (const void *)tmp, n * sizeof(dfsan_label));
   *ret_label = dest_label;
   return ret;
 }
@@ -666,8 +658,7 @@ char *__dfsw_stpcpy(char *dest, const char *src, dfsan_label dest_label,
                     dfsan_label src_label, dfsan_label *ret_label) {
   char *ret = stpcpy(dest, src);
   if (ret) {
-    internal_memcpy((void*)shadow_for(dest), shadow_for(src), sizeof(dfsan_label) *
-                    (strlen(src) + 1));
+    dfsan_shadow_copy(dest, src, (strlen(src) + 1));
   }
   *ret_label = dest_label;
   return ret;
@@ -678,8 +669,7 @@ char *__dfsw_strcpy(char *dest, const char *src, dfsan_label dst_label,
                     dfsan_label src_label, dfsan_label *ret_label) {
   char *ret = strcpy(dest, src);
   if (ret) {
-    internal_memcpy((void*)shadow_for(dest), shadow_for(src),
-                    sizeof(dfsan_label) * (strlen(src) + 1));
+    dfsan_shadow_copy(dest, src, (strlen(src) + 1));
   }
   *ret_label = dst_label;
   return ret;
@@ -1199,9 +1189,7 @@ static int format_buffer(char *str, size_t size, const char *fmt,
           char *arg = va_arg(ap, char *);
           retval = formatter.format(arg);
           va_labels++;
-          internal_memcpy((void*)shadow_for(formatter.str_cur()), shadow_for(arg),
-                          sizeof(dfsan_label) *
-                              formatter.num_written_bytes(retval));
+          dfsan_shadow_copy(formatter.str_cur(), arg, formatter.num_written_bytes(retval));
           end_fmt = true;
           break;
         }
@@ -1646,7 +1634,7 @@ __dfsw_realloc(void *ptr, size_t new_size,
   *ret_label = 0;
 
   if (ret) {
-    internal_memset((void*)shadow_for(ret), 0, sizeof(dfsan_label) * new_size);
+    dfsan_shadow_clear(ret, new_size);
     if (flags().trace_bounds) {
       dfsan_label bound = dfsan_union(0, new_size_label, Alloca, sizeof(ret) * 8,
           (u64)ret, (u64)ret + new_size, pc);
@@ -1660,7 +1648,7 @@ __dfsw_realloc(void *ptr, size_t new_size,
       size_t size = malloc_usable_size(ptr);
       size = size < new_size ? size : new_size;
       internal_memcpy(ret, ptr, size);
-      internal_memcpy((void*)shadow_for(ret), shadow_for(ptr), sizeof(dfsan_label) * size);
+      dfsan_shadow_copy(ret, ptr, size);
     }
     if (flags().trace_bounds) {
       // mark old buffer as freed without truely free it
@@ -1689,7 +1677,7 @@ __dfsw___libc_realloc(void *ptr, size_t new_size,
   void *ret = malloc(new_size);
   *ret_label = 0;
   if (ret) {
-    internal_memset((void*)shadow_for(ret), 0, sizeof(dfsan_label) * new_size);
+    dfsan_shadow_clear(ret, new_size);
     if (flags().trace_bounds) {
       dfsan_label bound = dfsan_union(0, new_size_label, Alloca, sizeof(ret) * 8,
           (u64)ret, (u64)ret + new_size, pc);
@@ -1703,7 +1691,7 @@ __dfsw___libc_realloc(void *ptr, size_t new_size,
       size_t size = malloc_usable_size(ptr);
       size = size < new_size ? size : new_size;
       internal_memcpy(ret, ptr, size);
-      internal_memcpy((void*)shadow_for(ret), shadow_for(ptr), sizeof(dfsan_label) * size);
+      dfsan_shadow_copy(ret, ptr, size);
     }
     if (flags().trace_bounds) {
       // mark old buffer as freed without truely free it
@@ -1732,7 +1720,7 @@ void *__dfsw_reallocarray(void *ptr, size_t nmemb, size_t new_size,
   void *ret = calloc(nmemb, new_size);
   *ret_label = 0;
   if (ret) {
-    internal_memset((void*)shadow_for(ret), 0, sizeof(dfsan_label) * new_size * nmemb);
+    dfsan_shadow_clear(ret, new_size * nmemb);
     if (flags().trace_bounds) {
       dfsan_label bound = dfsan_union(nmemb_label, new_size_label, Alloca, sizeof(ret) * 8,
           (u64)ret, (u64)ret + (new_size * nmemb), pc);
@@ -1746,7 +1734,7 @@ void *__dfsw_reallocarray(void *ptr, size_t nmemb, size_t new_size,
       size_t size = malloc_usable_size(ptr);
       size = size < new_size ? size : new_size * nmemb;
       internal_memcpy(ret, ptr, size);
-      internal_memcpy((void*)shadow_for(ret), shadow_for(ptr), sizeof(dfsan_label) * size);
+      dfsan_shadow_copy(ret, ptr, size);
     }
     if (flags().trace_bounds) {
       // mark old buffer as freed without truely free it
@@ -1774,7 +1762,7 @@ void *__dfsw___libc_reallocarray(void *ptr, size_t nmemb, size_t new_size,
                                  dfsan_label new_size_label, dfsan_label *ret_label, u64 pc) {
   void *ret = calloc(nmemb, new_size);
   if (ret) {
-    internal_memset((void*)shadow_for(ret), 0, sizeof(dfsan_label) * new_size * nmemb);
+    dfsan_shadow_clear(ret, new_size * nmemb);
     if (flags().trace_bounds) {
       dfsan_label bound = dfsan_union(nmemb_label, new_size_label, Alloca, sizeof(ret) * 8,
           (u64)ret, (u64)ret + (new_size * nmemb), pc);
@@ -1788,7 +1776,7 @@ void *__dfsw___libc_reallocarray(void *ptr, size_t nmemb, size_t new_size,
       size_t size = malloc_usable_size(ptr);
       size = size < new_size ? size : new_size * nmemb;
       internal_memcpy(ret, ptr, size);
-      internal_memcpy((void*)shadow_for(ret), shadow_for(ptr), sizeof(dfsan_label) * size);
+      dfsan_shadow_copy(ret, ptr, size);
     }
     if (flags().trace_bounds) {
       // mark old buffer as freed without truely free it
@@ -1817,7 +1805,7 @@ void *__dfsw_calloc(size_t nmemb, size_t size,
   void *ret = calloc(nmemb, size);
   *ret_label = 0;
   if (ret) {
-    internal_memset((void*)shadow_for(ret), 0, sizeof(dfsan_label) * size * nmemb);
+    dfsan_shadow_clear(ret, size * nmemb);
     if (flags().trace_bounds) {
       dfsan_label bound = dfsan_union(nmemb_label, size_label, Alloca, sizeof(ret) * 8,
           (u64)ret, (u64)ret + (size * nmemb), pc);
@@ -1836,7 +1824,7 @@ void *__dfsw___libc_calloc(size_t nmemb, size_t size,
   void *ret = calloc(nmemb, size);
   *ret_label = 0;
   if (ret) {
-    internal_memset((void*)shadow_for(ret), 0, sizeof(dfsan_label) * size * nmemb);
+    dfsan_shadow_clear(ret, size * nmemb);
     if (flags().trace_bounds) {
       dfsan_label bound = dfsan_union(nmemb_label, size_label, Alloca, sizeof(ret) * 8,
           (u64)ret, (u64)ret + (size * nmemb), pc);
@@ -1854,7 +1842,7 @@ void *__dfsw_malloc(size_t size, dfsan_label size_label,
   void *ret = malloc(size);
   *ret_label = 0;
   if (ret) {
-    internal_memset((void*)shadow_for(ret), 0, sizeof(dfsan_label) * size);
+    dfsan_shadow_clear(ret, size);
     if (flags().trace_bounds) {
       dfsan_label bound = dfsan_union(0, size_label, Alloca, sizeof(ret) * 8,
           (u64)ret, (u64)ret + size, pc);
@@ -1871,7 +1859,7 @@ void *__dfsw___libc_malloc(size_t size, dfsan_label size_label,
   void *ret = malloc(size);
   *ret_label = 0;
   if (ret) {
-    internal_memset((void*)shadow_for(ret), 0, sizeof(dfsan_label) * size);
+    dfsan_shadow_clear(ret, size);
     if (flags().trace_bounds) {
       dfsan_label bound = dfsan_union(0, size_label, Alloca, sizeof(ret) * 8,
           (u64)ret, (u64)ret + size, pc);
@@ -1889,7 +1877,7 @@ void *__dfsw_aligned_alloc(size_t alignment, size_t size,
   void *ret = aligned_alloc(alignment, size);
   *ret_label = 0;
   if (ret) {
-    internal_memset((void*)shadow_for(ret), 0, sizeof(dfsan_label) * size);
+    dfsan_shadow_clear(ret, size);
     if (flags().trace_bounds) {
       dfsan_label bound = dfsan_union(0, size_label, Alloca, sizeof(ret) * 8,
           (u64)ret, (u64)ret + size, pc);
@@ -1907,7 +1895,7 @@ int __dfsw_posix_memalign(void **memptr, size_t alignment, size_t size,
   int ret = posix_memalign(memptr, alignment, size);
   *ret_label = 0;
   if (!ret && memptr && *memptr) {
-    internal_memset((void*)shadow_for(*memptr), 0, sizeof(dfsan_label) * size);
+    dfsan_shadow_clear(*memptr, size);
     if (flags().trace_bounds) {
       dfsan_label bound = dfsan_union(0, size_label, Alloca, sizeof(*memptr) * 8,
           (u64)(*memptr), (u64)(*memptr) + size, pc);
@@ -1923,7 +1911,7 @@ void *__dfsw_valloc(size_t size, dfsan_label size_label, dfsan_label *ret_label,
   void *ret = valloc(size);
   *ret_label = 0;
   if (ret) {
-    internal_memset((void*)shadow_for(ret), 0, sizeof(dfsan_label) * size);
+    dfsan_shadow_clear(ret, size);
     if (flags().trace_bounds) {
       dfsan_label bound = dfsan_union(0, size_label, Alloca, sizeof(ret) * 8,
           (u64)ret, (u64)ret + size, pc);
@@ -1939,7 +1927,7 @@ void *__dfsw___libc_valloc(size_t size, dfsan_label size_label, dfsan_label *ret
   void *ret = valloc(size);
   *ret_label = 0;
   if (ret) {
-    internal_memset((void*)shadow_for(ret), 0, sizeof(dfsan_label) * size);
+    dfsan_shadow_clear(ret, size);
     if (flags().trace_bounds) {
       dfsan_label bound = dfsan_union(0, size_label, Alloca, sizeof(ret) * 8,
           (u64)ret, (u64)ret + size, pc);
@@ -1956,7 +1944,7 @@ void *__dfsw_memalign(size_t alignment, size_t size, dfsan_label alignment_label
   void *ret = memalign(alignment, size);
   *ret_label = 0;
   if (ret) {
-    internal_memset((void*)shadow_for(ret), 0, sizeof(dfsan_label) * size);
+    dfsan_shadow_clear(ret, size);
     if (flags().trace_bounds) {
       dfsan_label bound = dfsan_union(0, size_label, Alloca, sizeof(ret) * 8,
           (u64)ret, (u64)ret + size, pc);
@@ -1973,7 +1961,7 @@ void *__dfsw___libc_memalign(size_t alignment, size_t size, dfsan_label alignmen
   void *ret = memalign(alignment, size);
   *ret_label = 0;
   if (ret) {
-    internal_memset((void*)shadow_for(ret), 0, sizeof(dfsan_label) * size);
+    dfsan_shadow_clear(ret, size);
     if (flags().trace_bounds) {
       dfsan_label bound = dfsan_union(0, size_label, Alloca, sizeof(ret) * 8,
           (u64)ret, (u64)ret + size, pc);
@@ -1989,7 +1977,7 @@ void *__dfsw_pvalloc(size_t size, dfsan_label size_label, dfsan_label *ret_label
   void *ret = pvalloc(size);
   *ret_label = 0;
   if (ret) {
-    internal_memset((void*)shadow_for(ret), 0, sizeof(dfsan_label) * size);
+    dfsan_shadow_clear(ret, size);
     if (flags().trace_bounds) {
       dfsan_label bound = dfsan_union(0, size_label, Alloca, sizeof(ret) * 8,
           (u64)ret, (u64)ret + size, pc);
@@ -2005,7 +1993,7 @@ void *__dfsw___libc_pvalloc(size_t size, dfsan_label size_label, dfsan_label *re
   void *ret = pvalloc(size);
   *ret_label = 0;
   if (ret) {
-    internal_memset((void*)shadow_for(ret), 0, sizeof(dfsan_label) * size);
+    dfsan_shadow_clear(ret, size);
     if (flags().trace_bounds) {
       dfsan_label bound = dfsan_union(0, size_label, Alloca, sizeof(ret) * 8,
           (u64)ret, (u64)ret + size, pc);

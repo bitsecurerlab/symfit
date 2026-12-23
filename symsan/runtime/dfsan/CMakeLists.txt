@@ -5,6 +5,7 @@ set(DFSAN_RTL_SOURCES
   dfsan.cpp
   dfsan_custom.cpp
   dfsan_interceptors.cpp
+  shadow_memory.cpp
   taint_allocator.cpp
   union_util.cpp
   union_hashtable.cpp)
@@ -13,6 +14,7 @@ set(DFSAN_RTL_HEADERS
   dfsan.h
   dfsan_flags.inc
   dfsan_platform.h
+  shadow_memory.h
   taint_allocator.h
   union_util.h
   union_hashtable.h)

@@ -181,7 +181,6 @@ template <typename T>
 void dfsan_set_label(dfsan_label label, T &data, u64 pc) {  // NOLINT
   dfsan_set_label(label, (void *)&data, sizeof(T), pc);
 }
-//extern std::map<uintptr_t, dfsan_label *> g_shadow_pages; // Removed and relocated to dfsan.cpp
 extern uptr shadow_memory;
 
 namespace __dfsan {
@@ -202,23 +201,15 @@ inline const uintptr_t pageOffset(void *addr) {
   return ((uintptr_t)addr & (kPageSize - 1));
 }
 
+// Linear shadow address in native (compiler-instrumented) mode; returns null
+// in sparse SymFit mode, whose labels are reachable only through the
+// synchronized storage in shadow_memory.h.
 dfsan_label *shadow_for(void *ptr);
 
-/*
-inline dfsan_label *getOrCreateShadow(void *ptr, dfsan_label l) {
-    if (auto *shadow = shadow_for(ptr))
-      return shadow;
-    if (l == 0)
-      return nullptr;
-    auto *newShadow =
-        static_cast<dfsan_label *>(malloc(kPageSize * sizeof(dfsan_label)));
-    memset(newShadow, 0, kPageSize * sizeof(dfsan_label));
-    g_shadow_pages[pageStart(ptr)] = newShadow;
-    return newShadow + pageOffset(ptr);
-}
-*/
-
-//dfsan_label *getOrCreateShadow(void *ptr, dfsan_label label); // Please see dfsan.cpp for actual definition
+// Address-based shadow transfers for custom wrappers (both shadow modes).
+void dfsan_shadow_copy(void *dst, const void *src, uptr n);
+void dfsan_shadow_move(void *dst, const void *src, uptr n);
+void dfsan_shadow_clear(void *addr, uptr n);
 
 // inline dfsan_label *shadow_for(void *ptr) {
   // return (dfsan_label *) ((((uptr) ptr) & ShadowMask()) << 2);

@@ -25,13 +25,8 @@ namespace {
 
 static bool interceptors_initialized;
 
-void ReleaseShadowMemoryPagesToOS(void *addr, SIZE_T length) {
-  uptr beg_shadow_addr = (uptr)__dfsan::shadow_for(addr);
-  void *end_addr =
-      (void *)((uptr)addr + RoundUpTo(length, GetPageSizeCached()));
-  uptr end_shadow_addr = (uptr)__dfsan::shadow_for(end_addr);
-  ReleaseMemoryPagesToOS(beg_shadow_addr, end_shadow_addr);
-}
+// ReleaseShadowMemoryPagesToOS() was removed: it had no callers and assumed a
+// contiguous shadow range, which the sparse SymFit storage does not have.
 
 }
 

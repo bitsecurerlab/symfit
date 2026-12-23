@@ -32,6 +32,7 @@
 #include "sanitizer_common/sanitizer_posix.h"
 
 #include "dfsan.h"
+#include "shadow_memory.h"
 #include "taint_allocator.h"
 #include "union_util.h"
 #include "union_hashtable.h"
@@ -45,24 +46,21 @@
 #include <sys/types.h>
 #include <assert.h>
 #include <fcntl.h>
-#include <map>
-#include <unordered_map>
 //#include <algorithm>
 //#include <string> // For op-to-string conversion
 
-/* Shadow pages are looked up on every instrumented guest memory access, so
- * this has to be a constant-time container rather than an ordered one; a
- * std::map costs an O(log n) pointer-chasing walk per access, which on a
- * large tainted working set dominates the shadow path.  Nothing here needs
- * the keys ordered. */
-std::unordered_map<uintptr_t, dfsan_label *> g_shadow_pages;
+/* Sparse (SymFit) shadow memory lives in shadow_memory.{h,cpp}: a sharded,
+ * thread-safe page directory with per-shard label locks and a per-thread
+ * lookup cache.  See docs/shadow_memory_concurrency.md.  Nothing in this file
+ * touches sparse label storage directly; it snapshots labels into private
+ * buffers, builds expressions without any storage lock held, and commits
+ * prepared labels back.  shadow_any() (exported as dfsan_shadow_exists())
+ * becomes true once the first shadow page is published. */
+namespace shadow = __dfsan_shadow;
+static_assert(sizeof(dfsan_label) == sizeof(shadow::label_t),
+              "shadow storage label width");
+static_assert(__dfsan::kPageSize == shadow::kPageSize, "shadow page size");
 
-/* Set once, when the first shadow page is created.  While this is zero no
- * shadow memory exists anywhere, so every dfsan_read_label() must return 0
- * and every dfsan_store_label(0, ...) is a no-op.  The emulator reads this
- * through dfsan_shadow_exists() to decide whether the concrete-mode taint
- * checks need to be emitted at all. */
-static volatile int g_shadow_any = 0;
 // Defined only by the LLVM pass; QEMU uses sparse guest shadow memory.
 extern "C" SANITIZER_WEAK_ATTRIBUTE const int __dfsan_native_shadow;
 static bool g_native_shadow = false;
@@ -159,66 +157,50 @@ static void dfsan_check_label(dfsan_label label) {
   }
 }
 
-/* One-entry memo in front of the map, holding the last page looked up and its
- * shadow base -- which may legitimately be null.
- *
- * Caching the null answers is the important part: the common shape of a run is
- * a handful of tainted bytes against a very large concrete working set, so
- * nearly every lookup is a miss and a positive-only cache would never be
- * consulted.  Misses can be falsified by a later getOrCreateShadow(), so the
- * memo carries the shadow-table generation it was taken at and is ignored once
- * that moves.  Pages are never removed and a page's shadow base never changes,
- * so a generation match is sufficient.
- *
- * The memo is thread-local; the generation is shared.  Reading it relaxed means
- * a thread can briefly keep a stale miss after another thread creates that
- * page -- the same window that already exists in reading g_shadow_pages itself
- * without a lock, which this does not widen in kind. */
-static u64 g_shadow_gen = 0;
-static __thread u64 t_memo_gen = (u64)-1;
-static __thread uintptr_t t_memo_page = 0;
-static __thread dfsan_label *t_memo_base = nullptr;
-
+/* Linear shadow address for the native (compiler-instrumented) mode.  Sparse
+ * SymFit storage never exposes raw label pointers: every access goes through
+ * shadow_memory.h, which holds the right locks.  Returns null in sparse mode
+ * so that a stray direct access fails loudly instead of racing. */
 dfsan_label *__dfsan::shadow_for(void *ptr) {
     if (g_native_shadow)
         return reinterpret_cast<dfsan_label *>(
             (reinterpret_cast<uptr>(ptr) & ShadowMask()) * sizeof(dfsan_label));
-    const uintptr_t page = pageStart(ptr);
-    const u64 gen = __atomic_load_n(&g_shadow_gen, __ATOMIC_RELAXED);
-    if (t_memo_gen == gen && t_memo_page == page) {
-        return t_memo_base ? t_memo_base + pageOffset(ptr) : nullptr;
-    }
-    auto shadowPageIt = g_shadow_pages.find(page);
-    dfsan_label *base =
-        (shadowPageIt != g_shadow_pages.end()) ? shadowPageIt->second : nullptr;
-    t_memo_gen = gen;
-    t_memo_page = page;
-    t_memo_base = base;
-    return base ? base + pageOffset(ptr) : nullptr;
+    return nullptr;
 }
 
-dfsan_label *getOrCreateShadow(void *ptr, dfsan_label l) {
-    if (auto *shadow = shadow_for(ptr))
-        return shadow;
-    if (l == 0)
-        return nullptr;
-    auto *newShadow =
-        static_cast<dfsan_label *>(malloc(kPageSize * sizeof(dfsan_label)));
-    memset(newShadow, 0, kPageSize * sizeof(dfsan_label));
-    const uintptr_t page = pageStart(ptr);
-    g_shadow_pages[page] = newShadow;
-    g_shadow_any = 1;
-    /* Invalidate every cached miss, then seed this thread's memo. */
-    __atomic_add_fetch(&g_shadow_gen, 1, __ATOMIC_RELAXED);
-    t_memo_gen = __atomic_load_n(&g_shadow_gen, __ATOMIC_RELAXED);
-    t_memo_page = page;
-    t_memo_base = newShadow;
-    return newShadow + pageOffset(ptr);
-}
+/* Private label buffer: small requests (every scalar guest access) stay on
+ * the stack; larger ones are heap-allocated before any storage lock. */
+namespace {
+class LabelBuffer {
+ public:
+  explicit LabelBuffer(uptr n) : data_(stack_) {
+    if (n > kStack) {
+      data_ = static_cast<dfsan_label *>(malloc(n * sizeof(dfsan_label)));
+      if (!data_) {
+        Report("FATAL: DataFlowSanitizer: label buffer allocation failed\n");
+        Die();
+      }
+    }
+  }
+  ~LabelBuffer() {
+    if (data_ != stack_) free(data_);
+  }
+  dfsan_label *data() { return data_; }
+  dfsan_label &operator[](uptr i) { return data_[i]; }
+
+ private:
+  static const uptr kStack = 64;
+  dfsan_label stack_[kStack];
+  dfsan_label *data_;
+  LabelBuffer(const LabelBuffer &) = delete;
+  LabelBuffer &operator=(const LabelBuffer &) = delete;
+};
+}  // namespace
 
 /**** Gemini op decoding, Claude constraint printing code ****/
-static char unknown_op_buf[32];
-static char unknown_pred_buf[32];
+/* Thread-local: get_op_name() can run concurrently on several vCPUs. */
+static THREADLOCAL char unknown_op_buf[32];
+static THREADLOCAL char unknown_pred_buf[32];
 
 const char* get_predicate_name(u64 pred) { // This should probably be a u8, it doesn't need to be a u64...
     switch (pred) {
@@ -424,8 +406,8 @@ static bool isZeroOrPowerOfTwo(uint16_t x) { return (x & (x - 1)) == 0; }
 extern "C" SANITIZER_INTERFACE_ATTRIBUTE
 int dfsan_concrete_page(void *addr) {
   // Return true if the page is not shadowed.
-  if (g_shadow_pages.find(pageStart(addr)) == g_shadow_pages.end()) return 1;
-  return 0;
+  if (g_native_shadow) return 0;
+  return shadow::shadow_page_exists(reinterpret_cast<uptr>(addr)) ? 0 : 1;
 }
 
 static dfsan_pc_range __taint_filter_ranges[DFSAN_MAX_PC_FILTER_RANGES];
@@ -525,6 +507,10 @@ __taint_union(dfsan_label l1, dfsan_label l2, u16 op, u16 size,
             label, l1, l2, size, (unsigned long long)op1, (unsigned long long)op2,
             (unsigned long long)pc, __builtin_return_address(0));
   }
+  // Publish the metadata before announcing the label: a telemetry consumer may
+  // inspect the label as soon as the event arrives.
+  internal_memcpy(&__dfsan_label_info[label], &label_info, sizeof(dfsan_label_info));
+  __union_table.insert(&__dfsan_label_info[label], label);
   if (telemetry_enabled) {
       char jsonbuffer[956];
       char label_summary[256];
@@ -565,54 +551,35 @@ __taint_union(dfsan_label l1, dfsan_label l2, u16 op, u16 size,
           label_summary, label, l1, l2, op_name, size, op1, op2, pc);
       telemetry_send(jsonbuffer);
   }
-  internal_memcpy(&__dfsan_label_info[label], &label_info, sizeof(dfsan_label_info));
-  __union_table.insert(&__dfsan_label_info[label], label);
   return label;
 }
 
 inline uptr getPageStart(uptr addr) { return addr & ~(kPageSize - 1); }
 
-extern "C" SANITIZER_INTERFACE_ATTRIBUTE
-dfsan_label __taint_union_load(const dfsan_label *ls, const void *addr, uptr n) {
-  // TODO: Return if concrete.
-  if (ls == nullptr) return 0;
+/* Build the expression for an n-byte load from a private, contiguous label
+ * array (a snapshot in sparse mode, the linear shadow in native mode).  Never
+ * touches shadow storage, so it runs without any storage lock held and may
+ * allocate labels and emit telemetry.  `addr` is used only to read concrete
+ * bytes that are mixed with symbolic ones, as before. */
+static dfsan_label build_load_expression(const dfsan_label *ls,
+                                         const void *addr, uptr n) {
   dfsan_label label0 = ls[0];
   if (label0 == kInitializingLabel) return kInitializingLabel;
 
-  // for debugging
-  // dfsan_label l = atomic_load(&__dfsan_last_label, memory_order_relaxed);
-  // assert(label0 <= l);
   if (label0 >= CONST_OFFSET) assert(get_label_info(label0)->size != 0);
-  uptr pos = 0;
-  dfsan_label *next_ls = nullptr;
-  if (getPageStart((uptr)addr) != getPageStart((uptr)addr + n - 1)) {
-    // cross page
-    pos = kPageSize - ((uptr)addr & (kPageSize - 1));
-    uptr next_addr = (uptr)addr + n;
-    // the second argument is not used.
-    next_ls = getOrCreateShadow((void*)next_addr, -1);
-    AOUT("cross page load addr: %p, n: %u position %u\n", addr, n, pos);
-  }
 
   // fast path 1: constant and bounds
   if (is_constant_label(label0) || is_kind_of_label(label0, Alloca)) {
     bool same = true;
     for (uptr i = 1; i < n; i++) {
-      if (next_ls && i >= pos) {
-        if (next_ls[i - pos] != label0) {
-          same = false;
-          break;
-        }
-      } else {
-        if (ls[i] != label0) {
-          same = false;
-          break;
-        }
+      if (ls[i] != label0) {
+        same = false;
+        break;
       }
     }
     if (same) return label0;
   }
-  AOUT("label0 = %d, n = %d, ls = %p\n", label0, n, ls);
+  AOUT("label0 = %d, n = %d\n", label0, n);
 
   // shape
   bool shape = true;
@@ -622,12 +589,7 @@ dfsan_label __taint_union_load(const dfsan_label *ls, const void *addr, uptr n) 
   } else {
     off_t offset = get_label_info(label0)->op1.i;
     for (uptr i = 1; i != n; ++i) {
-      dfsan_label next_label;
-      if (next_ls && i >= pos) {
-        next_label = next_ls[i - pos];
-      } else {
-        next_label = ls[i];
-      }
+      dfsan_label next_label = ls[i];
       if (next_label == kInitializingLabel) return kInitializingLabel;
       else if (get_label_info(next_label)->op1.i != offset + i) {
         shape = false;
@@ -642,7 +604,7 @@ dfsan_label __taint_union_load(const dfsan_label *ls, const void *addr, uptr n) 
       return __taint_union(label0, CONST_LABEL, ZExt, 64, 0, 0, __dfsan_label_info[label0].pc);
     }
 
-    AOUT("shape: label0: %d %d shadow addr: %p app_for %p\n", label0, n, ls, app_for(ls));
+    AOUT("shape: label0: %d %d\n", label0, n);
     // return __taint_union(label0, (dfsan_label)n, Load, n * 8, 0, 0);
     if (n == 8 || g_native_shadow) {
       return __taint_union(label0, (dfsan_label)n, Load, n * 8, 0, 0, __dfsan_label_info[label0].pc);
@@ -658,12 +620,7 @@ dfsan_label __taint_union_load(const dfsan_label *ls, const void *addr, uptr n) 
     dfsan_label parent = get_label_info(label0)->l1;
     uptr offset = 0;
     for (uptr i = 0; i < n; i++) {
-      dfsan_label_info *info = nullptr;
-      if (next_ls && i >= pos) {
-        info = get_label_info(next_ls[i - pos]);
-      } else {
-        info = get_label_info(ls[i]);
-      }
+      dfsan_label_info *info = get_label_info(ls[i]);
       if (!is_kind_of_label(ls[i], Extract)
             || offset != info->op2.i
             || parent != info->l1) {
@@ -683,17 +640,12 @@ dfsan_label __taint_union_load(const dfsan_label *ls, const void *addr, uptr n) 
   // for (uptr i = get_label_info(label0)->size / 8; i < n;) {
   // symqemu:
   for (uptr i = 1; i < n;) {
-    dfsan_label next_label;
-    if (next_ls && i >= pos) {
-      next_label = next_ls[i - pos];
-    } else {
-      next_label = ls[i];
-    }
+    dfsan_label next_label = ls[i];
     u16 next_size = get_label_info(next_label)->size;
-    AOUT("next label=%u, size=%u ls = %p\n", next_label, next_size, &ls[i]);
+    AOUT("next label=%u, size=%u i=%u\n", next_label, next_size, i);
     if (next_size == 0) {
       // next_label = 0;
-      AOUT("shadow %p is not initialized\n", &ls[i]);
+      AOUT("shadow byte %u is not initialized\n", i);
     }
     if (!is_constant_label(next_label)) {
       // if (next_size <= (n - i) * 8) {
@@ -710,7 +662,8 @@ dfsan_label __taint_union_load(const dfsan_label *ls, const void *addr, uptr n) 
     } else {
       // Report("WARNING: taint mixed with concrete %d %p\n", i, &ls[i]);
       // symqemu: disable app_for for now.
-      // char *c = (char *)app_for(&ls[i]);
+      // The concrete byte is read from live memory; the label snapshot is not
+      // a snapshot of concrete memory (docs/shadow_memory_concurrency.md 3.4).
       const u8 concrete = reinterpret_cast<const u8 *>(addr)[i];
       ++i;
       // label = __taint_union(label, 0, Concat, i * 8, 0, *c);
@@ -723,53 +676,29 @@ dfsan_label __taint_union_load(const dfsan_label *ls, const void *addr, uptr n) 
   return label;
 }
 
-extern "C" SANITIZER_INTERFACE_ATTRIBUTE
-void __taint_union_store(dfsan_label l, dfsan_label *ls, const void *addr, uptr n, u64 pc) {
-  // AOUT("label = %d, n = %d, ls = %p\n", l, n, ls);
-  // TODO: add concrete page check
-  uptr pos = 0;
-  dfsan_label *next_ls = nullptr;
-  if (getPageStart((uptr)addr) != getPageStart((uptr)addr + n - 1)) {
-    // cross page
-    AOUT("cross page store addr: %p, n: %u\n", addr, n);
-    pos = kPageSize - ((uptr)addr & (kPageSize - 1));
-    uptr next_addr = (uptr)addr + n;
-    // the second argument is not used.
-    next_ls = getOrCreateShadow((void*)next_addr, -1);
-  }
-  if (l != kInitializingLabel) {
-    // for debugging
-    dfsan_label h = atomic_load(&__dfsan_last_label, memory_order_relaxed);
-    assert(l <= h);
-  } else {
-    for (uptr i = 0; i < n; ++i) {
-      if (next_ls && i >= pos) {
-        assert(pos != 0);
-        next_ls[i - pos] = l;
-      } else {
-        ls[i] = l;
-      }
-    }
+/* Prepare the n byte labels that storing value label `l` produces.  Depends
+ * only on `l`, never on the destination's current labels, and touches no
+ * shadow storage (it may create Extract labels). */
+static void build_store_labels(dfsan_label l, uptr n, u64 pc, dfsan_label *out) {
+  if (l == kInitializingLabel) {
+    for (uptr i = 0; i < n; ++i) out[i] = l;
     return;
   }
+  // for debugging
+  dfsan_label h = atomic_load(&__dfsan_last_label, memory_order_relaxed);
+  assert(l <= h);
+  (void)h;
 
   // fast path 1: constant and bounds
   if (l == 0 || is_kind_of_label(l, Alloca)) {
-    for (uptr i = 0; i < n; ++i){
-      if (next_ls && i >= pos) {
-        assert(pos != 0);
-        next_ls[i - pos] = l;
-      } else {
-        ls[i] = l;
-      }
-    }
+    for (uptr i = 0; i < n; ++i) out[i] = l;
     return;
   }
 
   dfsan_label_info *info = get_label_info(l);
   // fast path 2: single byte
   if (n == 1 && info->size == 8) {
-    ls[0] = l;
+    out[0] = l;
     return;
   }
 
@@ -780,27 +709,37 @@ void __taint_union_store(dfsan_label l, dfsan_label *ls, const void *addr, uptr 
     if (n > info->l2) {
       Report("WARNING: store size=%u larger than load size=%d\n", n, info->l2);
     }
-    for (uptr i = 0; i < n; ++i){
-      if (next_ls && i >= pos) {
-        assert(pos != 0);
-        next_ls[i - pos] = label0 + i;
-      } else {
-        ls[i] = label0 + i;
-      }
-    }
+    for (uptr i = 0; i < n; ++i) out[i] = label0 + i;
     return;
   }
 
   // default fall through
-  for (uptr i = 0; i < n; ++i) {
-    if (next_ls && i >= pos) {
-      assert(pos != 0);
-      next_ls[i - pos] = __taint_union(l, CONST_LABEL, Extract, 8, 0, i * 8, pc); // TO DO: Is the PC value for this sane?
-    } else {
-      ls[i] = __taint_union(l, CONST_LABEL, Extract, 8, 0, i * 8, pc);
-    }
-    // ls[i] = __taint_union(l, CONST_LABEL, Extract, 8, 0, i * 8);
+  for (uptr i = 0; i < n; ++i)
+    out[i] = __taint_union(l, CONST_LABEL, Extract, 8, 0, i * 8, pc); // TO DO: Is the PC value for this sane?
+}
+
+/* LLVM-pass ABI (native linear shadow): `ls` points at the contiguous linear
+ * shadow of [addr, addr+n).  In sparse mode `ls` is ignored and the labels
+ * are snapshotted from shadow storage instead. */
+extern "C" SANITIZER_INTERFACE_ATTRIBUTE
+dfsan_label __taint_union_load(const dfsan_label *ls, const void *addr, uptr n) {
+  if (n == 0) return 0;
+  if (g_native_shadow) {
+    if (ls == nullptr) return 0;
+    return build_load_expression(ls, addr, n);
   }
+  return dfsan_read_label(addr, n);
+}
+
+extern "C" SANITIZER_INTERFACE_ATTRIBUTE
+void __taint_union_store(dfsan_label l, dfsan_label *ls, const void *addr, uptr n, u64 pc) {
+  if (n == 0) return;
+  if (g_native_shadow) {
+    if (ls == nullptr) return;
+    build_store_labels(l, n, pc, ls);
+    return;
+  }
+  dfsan_store_label(l, const_cast<void *>(addr), n, pc);
 }
 
 extern "C" SANITIZER_INTERFACE_ATTRIBUTE
@@ -863,19 +802,32 @@ void __taint_check_bounds(dfsan_label l, uptr addr) {
 
 extern "C" SANITIZER_INTERFACE_ATTRIBUTE
 void dfsan_store_label(dfsan_label l, void *addr, uptr size, u64 pc) {
-  dfsan_label *ls = getOrCreateShadow(addr, l);
-  if (ls == nullptr) return;
-  if (l == 0 && getPageStart((uptr)addr) == getPageStart((uptr)addr + size - 1)) {
-    switch (size) {
-      case 1: if (ls[0] == 0) return; break;
-      case 2: if ((ls[0] | ls[1]) == 0) return; break;
-      case 4: if ((ls[0] | ls[1] | ls[2] | ls[3]) == 0) return; break;
-      case 8: if ((ls[0] | ls[1] | ls[2] | ls[3] |
-                   ls[4] | ls[5] | ls[6] | ls[7]) == 0) return; break;
+  if (size == 0) return;
+  if (g_native_shadow) {
+    dfsan_label *ls = shadow_for(addr);
+    if (l == 0 && getPageStart((uptr)addr) == getPageStart((uptr)addr + size - 1)) {
+      switch (size) {
+        case 1: if (ls[0] == 0) return; break;
+        case 2: if ((ls[0] | ls[1]) == 0) return; break;
+        case 4: if ((ls[0] | ls[1] | ls[2] | ls[3]) == 0) return; break;
+        case 8: if ((ls[0] | ls[1] | ls[2] | ls[3] |
+                     ls[4] | ls[5] | ls[6] | ls[7]) == 0) return; break;
+      }
     }
+    AOUT("Storing label %d with address %p, size %d, pc 0x%llx\n", l, addr, size, pc);
+    build_store_labels(l, size, pc, ls);
+    return;
+  }
+  if (l == 0) {
+    // Concrete store: clear the whole range.  Never allocates; a no-op while
+    // no shadow exists anywhere or the touched pages are absent.
+    shadow::shadow_clear_small(reinterpret_cast<uptr>(addr), size);
+    return;
   }
   AOUT("Storing label %d with address %p, size %d, pc 0x%llx\n", l, addr, size, pc);
-  __taint_union_store(l, ls, addr, size, pc);
+  LabelBuffer labels(size);
+  build_store_labels(l, size, pc, labels.data());   // no storage lock held
+  shadow::shadow_commit(reinterpret_cast<uptr>(addr), size, labels.data());
 }
 
 extern "C" SANITIZER_INTERFACE_ATTRIBUTE
@@ -938,36 +890,56 @@ dfsan_label dfsan_create_label_with_value(off_t offset, u8 value) {
   return label;
 }
 
+static void emit_set_label_event(uptr byte_addr, dfsan_label label, u64 pc) {
+  if (telemetry_enabled) {
+    char jsonbuffer[500];
+    snprintf(jsonbuffer, sizeof(jsonbuffer) - 1,
+        "{"
+        "\"source\": \"__dfsan_set_label\","
+        "\"trigger\": \"taint_introduction\","
+        "\"address\": \"0x%lx\","
+        "\"label\": %u,"
+        "\"label_size\": %d,"
+        "\"pc\": \"0x%llx\""
+        "}",
+        (unsigned long)byte_addr, label, get_label_info(label)->size, pc);
+    telemetry_send(jsonbuffer);
+  }
+  AOUT("set label %p = %u, label size %d, pc 0x%llx\n", (void *)byte_addr, label,
+       get_label_info(label)->size, pc);
+}
+
 extern "C" SANITIZER_INTERFACE_ATTRIBUTE
 void __dfsan_set_label(dfsan_label label, void *addr, uptr size, u64 pc) {
-  for (dfsan_label *labelp = getOrCreateShadow(addr, label); size != 0; --size, ++labelp) {
-    if (labelp == nullptr && label == 0) break;
-    // Don't write the label if it is already the value we need it to be.
-    // In a program where most addresses are not labeled, it is common that
-    // a page of shadow memory is entirely zeroed.  The Linux copy-on-write
-    // implementation will share all of the zeroed pages, making a copy of a
-    // page when any value is written.  The un-sharing will happen even if
-    // the value written does not change the value in memory.  Avoiding the
-    // write when both |label| and |*labelp| are zero dramatically reduces
-    // the amount of real memory used by large programs.
-    if (label == *labelp)
-      continue;
-    if (telemetry_enabled) {
-      char jsonbuffer[500];
-      snprintf(jsonbuffer, sizeof(jsonbuffer) - 1,
-          "{"
-          "\"source\": \"__dfsan_set_label\","
-          "\"trigger\": \"taint_introduction\","
-          "\"address\": \"0x%lx\","
-          "\"label\": %u,"
-          "\"label_size\": %d,"
-          "\"pc\": \"0x%llx\""
-          "}",
-          (unsigned long)addr, label, get_label_info(label)->size, pc);
-      telemetry_send(jsonbuffer);
+  if (size == 0) return;
+  if (g_native_shadow) {
+    dfsan_label *labelp = shadow_for(addr);
+    for (uptr i = 0; i < size; ++i) {
+      // Don't write the label if it is already the value we need it to be:
+      // avoids un-sharing zero shadow pages in large native programs.
+      if (labelp[i] == label) continue;
+      emit_set_label_event((uptr)addr + i, label, pc);
+      labelp[i] = label;
     }
-    AOUT("set label %p = %u, label size %d shadow addr: %p, pc 0x%llx\n", addr, label, get_label_info(label)->size, shadow_for(addr), pc);
-    *labelp = label;
+    return;
+  }
+  const uptr base = reinterpret_cast<uptr>(addr);
+  if (!telemetry_enabled && !print_debug) {
+    shadow::shadow_fill(base, size, label);
+    return;
+  }
+  if (label == 0 && !shadow::shadow_any()) return;
+  // Report every changed byte, window by window.  The change map is filled
+  // under the window's data locks; events are formatted and sent only after
+  // shadow_fill_window() has released them.
+  u8 changed[shadow::kWindowBytes];
+  for (uptr done = 0; done < size;) {
+    uptr w = Min(size - done, (uptr)shadow::kWindowBytes);
+    if (shadow::shadow_fill_window(base + done, w, label, changed)) {
+      for (uptr i = 0; i < w; ++i)
+        if (changed[i]) emit_set_label_event(base + done + i, label, pc);
+    }
+    done += w;
   }
 }
 
@@ -976,10 +948,33 @@ void dfsan_set_label(dfsan_label label, void *addr, uptr size, u64 pc) {
   __dfsan_set_label(label, addr, size, pc);
 }
 
+/* labels[i] = union(labels[i], label, op) for every byte, atomically per
+ * window: snapshot, build without locks, then compare-and-commit; retry if a
+ * concurrent writer changed any label in between. */
 SANITIZER_INTERFACE_ATTRIBUTE
 void dfsan_add_label(dfsan_label label, u8 op, void *addr, uptr size, u64 pc) {
-  for (dfsan_label *labelp = shadow_for(addr); size != 0; --size, ++labelp)
-    *labelp = __taint_union(*labelp, label, op, 1, 0, 0, pc);
+  if (size == 0) return;
+  if (g_native_shadow) {
+    dfsan_label *labelp = shadow_for(addr);
+    for (uptr i = 0; i < size; ++i)
+      labelp[i] = __taint_union(labelp[i], label, op, 1, 0, 0, pc);
+    return;
+  }
+  const uptr base = reinterpret_cast<uptr>(addr);
+  const uptr kChunk = 64;  // bounded retry unit; well within one window
+  dfsan_label old_labels[kChunk], new_labels[kChunk];
+  for (uptr done = 0; done < size;) {
+    uptr w = Min(size - done, kChunk);
+    for (unsigned attempt = 0;; ++attempt) {
+      shadow::shadow_snapshot(base + done, w, old_labels);
+      for (uptr i = 0; i < w; ++i)
+        new_labels[i] = __taint_union(old_labels[i], label, op, 1, 0, 0, pc);
+      if (shadow::shadow_compare_commit(base + done, w, old_labels, new_labels))
+        break;
+      if (attempt >= 8) internal_sched_yield();  // outside every storage lock
+    }
+    done += w;
+  }
 }
 
 // Unlike the other dfsan interface functions the behavior of this function
@@ -997,44 +992,106 @@ __attribute__((no_sanitize("dataflow"), noinline)) dfsan_label
 dfsan_read_label(const void *addr, uptr size) {
   if (size == 0)
     return 0;
-  return __taint_union_load(shadow_for(const_cast<void *>(addr)), addr, size);
+  if (g_native_shadow)
+    return build_load_expression(shadow_for(addr), addr, size);
+  if (size <= shadow::kAtomicBytes) {
+    // Scalar guest access: the common absent-page case resolves from the
+    // thread-local cache without taking any lock.
+    dfsan_label labels[shadow::kAtomicBytes];
+    if (!shadow::shadow_load_small(reinterpret_cast<uptr>(addr), size, labels))
+      return 0;
+    return build_load_expression(labels, addr, size);  // no lock held
+  }
+  if (!shadow::shadow_any())
+    return 0;  // no shadow anywhere yet: every label is zero
+  LabelBuffer labels(size);
+  shadow::shadow_snapshot(reinterpret_cast<uptr>(addr), size, labels.data());
+  return build_load_expression(labels.data(), addr, size);  // no lock held
 }
 
 SANITIZER_INTERFACE_ATTRIBUTE dfsan_label
 dfsan_get_label(const void *addr) {
-  return *shadow_for(addr);
+  if (g_native_shadow)
+    return *shadow_for(addr);
+  dfsan_label l = 0;
+  shadow::shadow_snapshot(reinterpret_cast<uptr>(addr), 1, &l);
+  return l;
 }
 
 /* Non-zero once any shadow page exists.  Monotonic: pages are never removed,
- * so a caller may cache a true result but must not cache a false one. */
+ * so a caller may cache a true result but must not cache a false one.  An
+ * acquire load: a caller that sees 1 also finds the first published page. */
 extern "C" SANITIZER_INTERFACE_ATTRIBUTE
 int dfsan_shadow_exists(void) {
-  return g_shadow_any;
+  return shadow::shadow_any() ? 1 : 0;
 }
 
+/* Coherent: returns 1 only if every label in the region was zero at one
+ * instant.  Allocates nothing. */
 extern "C" SANITIZER_INTERFACE_ATTRIBUTE
 __attribute__((no_sanitize("dataflow"), noinline)) int
 dfsan_region_is_concrete(const void *addr, uptr size) {
-  const u8 *cursor = reinterpret_cast<const u8 *>(addr);
-  uptr remaining = size;
-
-  while (remaining > 0) {
-    uptr page_bytes = Min(kPageSize - pageOffset(const_cast<u8 *>(cursor)), remaining);
-    const dfsan_label *shadow = shadow_for(const_cast<u8 *>(cursor));
-
-    if (shadow != nullptr) {
-      for (uptr i = 0; i < page_bytes; ++i) {
-        if (shadow[i] != 0) {
-          return 0;
-        }
-      }
-    }
-
-    cursor += page_bytes;
-    remaining -= page_bytes;
+  if (g_native_shadow) {
+    const dfsan_label *shadow = shadow_for(addr);
+    for (uptr i = 0; i < size; ++i)
+      if (shadow[i] != 0) return 0;
+    return 1;
   }
+  return shadow::shadow_is_concrete(reinterpret_cast<uptr>(addr), size) ? 1 : 0;
+}
 
-  return 1;
+/* Address-based shadow transfer helpers for the custom libc wrappers
+ * (dfsan_custom.cpp).  Native mode uses the linear shadow directly; sparse
+ * mode goes through the synchronized storage (windowed, never allocating for
+ * zero labels). */
+void __dfsan::dfsan_shadow_copy(void *dst, const void *src, uptr n) {
+  if (n == 0) return;
+  if (g_native_shadow) {
+    internal_memcpy(shadow_for(dst), shadow_for(src), n * sizeof(dfsan_label));
+    return;
+  }
+  shadow::shadow_copy(reinterpret_cast<uptr>(dst), reinterpret_cast<uptr>(src), n);
+}
+
+void __dfsan::dfsan_shadow_move(void *dst, const void *src, uptr n) {
+  if (n == 0) return;
+  if (g_native_shadow) {
+    internal_memmove(shadow_for(dst), shadow_for(src), n * sizeof(dfsan_label));
+    return;
+  }
+  shadow::shadow_move(reinterpret_cast<uptr>(dst), reinterpret_cast<uptr>(src), n);
+}
+
+void __dfsan::dfsan_shadow_clear(void *addr, uptr n) {
+  if (n == 0) return;
+  if (g_native_shadow) {
+    internal_memset(shadow_for(addr), 0, n * sizeof(dfsan_label));
+    return;
+  }
+  shadow::shadow_fill(reinterpret_cast<uptr>(addr), n, 0);
+}
+
+/* User-mode fork hooks (linux-user/main.c fork_start/fork_end).  Called with
+ * the other vCPU threads quiesced; see docs/shadow_memory_concurrency.md 12. */
+extern "C" SANITIZER_INTERFACE_ATTRIBUTE void dfsan_shadow_fork_prepare(void) {
+  shadow::shadow_fork_prepare();
+}
+
+extern "C" SANITIZER_INTERFACE_ATTRIBUTE void dfsan_shadow_fork_parent(void) {
+  shadow::shadow_fork_parent();
+}
+
+extern "C" SANITIZER_INTERFACE_ATTRIBUTE void dfsan_shadow_fork_child(void) {
+  shadow::shadow_fork_child();
+}
+
+/* Called once, outside every storage lock, by the thread whose publication
+ * created the first sparse shadow page.  SymFit overrides this weak default
+ * to open its translate-time taint-check gate immediately. */
+extern "C" SANITIZER_WEAK_ATTRIBUTE void __dfsan_shadow_first_page_hook(void) {}
+
+static void dfsan_first_page_trampoline(void) {
+  __dfsan_shadow_first_page_hook();
 }
 
 extern "C" SANITIZER_INTERFACE_ATTRIBUTE
@@ -1297,10 +1354,14 @@ static void dfsan_init(int argc, char **argv, char **envp) {
   print_debug = flags().debug;
 
   ::InitializePlatformEarly();
+  // Sparse shadow storage: constructed here, before any shadow API can run
+  // (dfsan_init is called from .preinit_array).
+  shadow::shadow_init();
+  shadow::shadow_set_first_page_hook(dfsan_first_page_trampoline);
   g_native_shadow = &__dfsan_native_shadow != nullptr;
   if (g_native_shadow) {
     MmapFixedSuperNoReserve(ShadowAddr(), HashTableAddr() - ShadowAddr());
-    g_shadow_any = 1;
+    shadow::shadow_mark_any();
   }
   MmapFixedSuperNoReserve(HashTableAddr(), UnionTableAddr() - HashTableAddr());
   __dfsan_label_info = (dfsan_label_info *)UnionTableAddr();

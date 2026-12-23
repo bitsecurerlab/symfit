@@ -114,8 +114,16 @@ int dfsan_region_is_concrete(const void *addr, size_t size);
 /// result may be cached, a false one may not.
 int dfsan_shadow_exists(void);
 
-/// Retrieves the starting address for the shadow memory of the given address
+/// Unsupported: declared for historical reasons but not defined.  Sparse
+/// SymFit shadow labels are reachable only through the synchronized
+/// read/store/set APIs; there is no raw-pointer interface.
 const dfsan_label * dfsan_shadow_for(const void * addr);
+
+/// User-mode fork hooks for the sparse shadow storage.  Call prepare with all
+/// other threads quiesced right before fork(), then parent or child after it.
+void dfsan_shadow_fork_prepare(void);
+void dfsan_shadow_fork_parent(void);
+void dfsan_shadow_fork_child(void);
 
 /// Returns whether the given label label contains the label elem.
 int dfsan_has_label(dfsan_label label, dfsan_label elem);
