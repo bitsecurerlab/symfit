@@ -1,7 +1,8 @@
 # SymFit Shadow Memory Concurrency Design
 
-Status: implementation design with a phased implementation and test plan
-(Section 13 and Section 14). Source baseline: `52cd8fcd16` (`main`). The
+Status: implemented on `hengyin/shadow-memory-concurrency` (Phases 1 to 4 of
+Section 13); results are in Section 14.5. Source baseline: `52cd8fcd16`
+(`main`). The
 previous revision of this document described `f7794ed915`; Section 1.1 lists
 what changed in between.
 
@@ -1087,6 +1088,73 @@ is a sanity check, not a tuning study.
 - Budget: at most 10% slower wall-clock for the tainted and mostly concrete
   system and user workloads, and no measurable change while the gate is
   closed. Any larger regression blocks merging until it is understood.
+
+### 14.5 Results (implementation on `hengyin/shadow-memory-concurrency`)
+
+The measurements were taken on an x86_64 host with 16 cores, building with
+clang-12. The SymFit builds cover x86_64-softmmu and x86_64-linux-user.
+"Baseline" is a build of `52cd8fcd16`.
+
+Standalone storage tests (`symsan/runtime/dfsan/tests/run_tsan.sh`, 8 threads):
+
+- About 14,700 checks pass in each of the plain, ThreadSanitizer and
+  ASan+UBSan builds, with zero TSan reports. The TSan binary runs under
+  `setarch -R`, because recent kernels' mmap randomization breaks the TSan
+  runtime.
+- Each of the following deliberate bugs in a mutated copy of
+  `shadow_memory.cpp` makes the suite fail:
+  - No generation validation (cross-page publication and mixed-clear tests).
+  - No version validation (large-query test).
+  - Per-page instead of window-atomic commit (A/B, publication and
+    missing-page tests).
+  - A mixed clear that drops the directory mutex (mixed-clear test).
+
+SymFit regressions (new build and baseline give identical results):
+
+- All 9 `tests/symfit/interactive` IA/RPC smoke tests pass.
+- `run_symfit_system_smoke.sh` (x86_64) passes.
+- `dynamiq` offline pytest: 337 passed, 37 skipped.
+- `dynamiq` live `test_live_system_backend.py`: 12 passed, including the
+  multi-CPU cases.
+- `ia_rpc_terminal_pause_smoke` fails intermittently ("No response for method
+  'resume'") about 1 run in 25 on both builds. It is a pre-existing timing
+  flake.
+
+Multi-vCPU concurrent taint test
+(`tests/symfit/system/smp_taint/symfit_smp_taint_test.py`, 2000 iterations,
+repeated 3 times):
+
+- The new build passes all 12 cases: `-smp 2` and `-smp 4`, each under
+  MTTCG and `thread=single`.
+- The baseline fails all 12 cases:
+  - Under MTTCG it segfaults (exit code -11) or hangs.
+  - In every configuration it loses labels on page-straddling bytes (defects
+    1 and 4) and leaves taint after concrete clears.
+
+Performance sanity check:
+
+- User-mode mostly concrete workload (64 MiB `memcpy`/scan loops, 16-byte
+  tainted input, `taskset` to one core, median of 5 runs):
+
+  | Input | Baseline | New |
+  | --- | --- | --- |
+  | Tainted (gate open) | 0.89 s | 0.86 s |
+  | Untainted (gate closed) | 0.46 s | 0.47 s |
+
+- Storage microbenchmark (`shadow_memory_bench --bench`), per 8-byte
+  operation with the cache on:
+
+  | Operation | Time |
+  | --- | --- |
+  | `load_small`, missing page | 2.5 ns |
+  | `load_small`, present page | 6.6 ns |
+  | `clear_small`, missing page | 2.2 ns |
+  | Commit, present page | 15 ns |
+  | 1024-byte concreteness probe | 72 ns |
+
+  Snapshot and commit on disjoint pages scale linearly: 81, 160, 315 and 608
+  Mops/s at 1, 2, 4 and 8 threads. A single shared page is contended: 90,
+  54, 25 and 15 Mops/s.
 
 ## 15 Acceptance criteria and remaining work
 
