@@ -163,6 +163,7 @@ def kernel_workflow_tool_specs() -> list[dict[str, Any]]:
                 "symbolize_at, symbolizes the kernel input buffer (tracking per-iteration base_offset), "
                 "collects new path constraints, solves negated branches with Z3 (including parallel patch "
                 "merging), and explores until any target_addresses breakpoint is reached or budgets expire. "
+                "Omit target_addresses (or pass []) to run coverage mode, maximizing unique edges and returning a corpus + dynamic indirect edges. "
                 "Optionally restores snapshot_id before each iteration for stateful drivers."
             ),
             "inputSchema": {
@@ -176,8 +177,8 @@ def kernel_workflow_tool_specs() -> list[dict[str, Any]]:
                     "target_addresses": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "minItems": 1,
-                        "description": "Goal breakpoints (hex, 'module+0xoff', 'module:symbol', or symbol).",
+                        "default": [],
+                        "description": "Goal breakpoints (hex, 'module+0xoff', 'module:symbol', or symbol). Omit or pass [] for coverage exploration mode.",
                     },
                     "avoid_addresses": {
                         "type": "array",
@@ -280,7 +281,7 @@ def kernel_workflow_tool_specs() -> list[dict[str, Any]]:
                         "default": _DEFAULT_TIME_BUDGET_S,
                     },
                 },
-                "required": ["trigger_command", "target_addresses", "symbolize_at"],
+                "required": ["trigger_command", "symbolize_at"],
                 "additionalProperties": False,
             },
         },
@@ -452,8 +453,10 @@ def run_probe_kernel(arguments: dict[str, Any], session: Any) -> dict[str, Any]:
         raise ValueError("trigger_command is required")
 
     raw_targets = arguments.get("target_addresses")
-    if not isinstance(raw_targets, list) or not raw_targets:
-        raise ValueError("target_addresses must be a non-empty list")
+    if raw_targets is None:
+        raw_targets = []
+    if not isinstance(raw_targets, list):
+        raise ValueError("target_addresses must be a list")
     raw_avoids = arguments.get("avoid_addresses") or []
     if not isinstance(raw_avoids, list):
         raise ValueError("avoid_addresses must be a list")
@@ -514,6 +517,8 @@ def run_probe_kernel(arguments: dict[str, Any], session: Any) -> dict[str, Any]:
 
     target_set = set(target_addrs)
     avoid_set = set(avoid_addrs)
+    mode = "directed" if target_addrs else "coverage"
+    corpus: list[dict[str, Any]] = []
 
     saved_bps = list(getattr(session, "breakpoints", []))
     saved_conds = dict(getattr(session, "breakpoint_conditions", {}))
@@ -844,10 +849,13 @@ def _load_kernel_cfg_guidance(
         if cfg is None:
             return None
         goal_cfg_addrs = [addr + cfg_delta for addr in target_addrs]
-        fn_list, dist_map, max_dist, edge_dist = cfg.compute_distance_map(goal_cfg_addrs)
+        if goal_cfg_addrs:
+            fn_list, dist_map, max_dist, edge_dist = cfg.compute_distance_map(goal_cfg_addrs)
+        else:
+            fn_list, dist_map, max_dist, edge_dist = [], {}, 0, {}
     except Exception:  # noqa: BLE001
         return None
-    if not dist_map and not edge_dist:
+    if goal_cfg_addrs and not dist_map and not edge_dist:
         return None
     return {
         "cfg": cfg,
@@ -895,7 +903,7 @@ def _merge_kernel_indirect_edges(
         return 0
     try:
         added = int(guidance["cfg"].merge_indirect_edges(relocated))
-        if added > 0:
+        if added > 0 and guidance["goal_cfg_addrs"]:
             fn_list, dist_map, max_dist, edge_dist = guidance["cfg"].compute_distance_map(guidance["goal_cfg_addrs"])
             guidance["fn_list"] = fn_list
             guidance["dist_map"] = dist_map
@@ -970,8 +978,10 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
         raise ValueError("trigger_command must include '{input_hex}' placeholder")
 
     raw_targets = arguments.get("target_addresses")
-    if not isinstance(raw_targets, list) or not raw_targets:
-        raise ValueError("target_addresses must be a non-empty list")
+    if raw_targets is None:
+        raw_targets = []
+    if not isinstance(raw_targets, list):
+        raise ValueError("target_addresses must be a list")
     raw_avoids = arguments.get("avoid_addresses") or []
     if not isinstance(raw_avoids, list):
         raise ValueError("avoid_addresses must be a list")
@@ -1041,6 +1051,8 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
 
     target_set = set(target_addrs)
     avoid_set = set(avoid_addrs)
+    mode = "directed" if target_addrs else "coverage"
+    corpus: list[dict[str, Any]] = []
 
     saved_bps = list(getattr(session, "breakpoints", []))
     saved_conds = dict(getattr(session, "breakpoint_conditions", {}))
@@ -1108,6 +1120,7 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
 
             if pc1 is not None and pc1 in target_set:
                 return {
+                    "mode": mode,
                     "reached": True,
                     "matched_address": hex(pc1),
                     "input_hex": candidate.hex(),
@@ -1167,6 +1180,7 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
 
             if final_pc is not None and final_pc in target_set:
                 return {
+                    "mode": mode,
                     "reached": True,
                     "matched_address": hex(final_pc),
                     "input_hex": candidate.hex(),
@@ -1201,6 +1215,16 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
                 if edge not in seen_edges:
                     seen_edges.add(edge)
                     new_edges += 1
+
+            if new_edges > 0 and len(corpus) < 64:
+                corpus.append(
+                    {
+                        "input_hex": candidate.hex(),
+                        "new_edges": new_edges,
+                        "total_edges": len(seen_edges),
+                        "iteration": iterations,
+                    }
+                )
 
             if len(iter_entries) > best_depth:
                 best_depth = len(iter_entries)
@@ -1345,6 +1369,7 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
             stop_reason = "max_solves"
 
         out: dict[str, Any] = {
+            "mode": mode,
             "reached": False,
             "best_input_hex": best_input.hex(),
             "resolved_targets": resolved_targets,
@@ -1356,32 +1381,36 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
                 "unsat_solves": unsat_solves,
                 "solve_errors": solve_errors,
                 "unique_edges": len(seen_edges),
-                "cfg_guided": cfg_guidance is not None,
+                "corpus_size": len(corpus),
+                "cfg_guided": cfg_guidance is not None and bool(target_addrs),
                 "best_cfg_dist": best_cfg_dist,
                 "dynamic_icalls_added": dynamic_icalls_added,
                 "remaining_frontier": len(frontier),
                 "elapsed_s": round(time.monotonic() - t0, 3),
             },
         }
+        if mode == "coverage":
+            out["corpus"] = corpus
         if last_solve_error:
             out["last_solve_error"] = last_solve_error
         if iterations == 0 or not seen_edges:
             out["hint"] = (
                 "No symbolic branches were explored; verify symbolize_at is reached by trigger_command "
-                "and symbolize_buffer/symbolize_length point to the input bytes."
+                "and symbolize_buffer/symbolize_length (or symbolize_register) point to the input."
             )
-        elif stop_reason == "frontier_exhausted":
-            out["hint"] = (
-                f"Frontier exhausted after {iterations} iterations ({sat_solves}/{solves} SAT, "
-                f"{len(seen_edges)} edges); try a different seed_hex, larger input_length, or inspect "
-                "best_input_hex with probe_kernel."
-            )
-        elif stop_reason in {"time_budget", "max_iterations", "max_solves"}:
-            out["hint"] = (
-                f"Search stopped due to {stop_reason} ({iterations} iters, {sat_solves}/{solves} SAT, "
-                f"{len(seen_edges)} edges); resume from best_input_hex with a larger time_budget_s/"
-                "max_solves or narrower focus_module."
-            )
+        elif mode == "directed":
+            if stop_reason == "frontier_exhausted":
+                out["hint"] = (
+                    f"Frontier exhausted after {iterations} iterations ({sat_solves}/{solves} SAT, "
+                    f"{len(seen_edges)} edges); try a different seed_hex, larger input_length, or inspect "
+                    "best_input_hex with probe_kernel."
+                )
+            elif stop_reason in {"time_budget", "max_iterations", "max_solves"}:
+                out["hint"] = (
+                    f"Search stopped due to {stop_reason} ({iterations} iters, {sat_solves}/{solves} SAT, "
+                    f"{len(seen_edges)} edges); resume from best_input_hex with a larger time_budget_s/"
+                    "max_solves or narrower focus_module."
+                )
         return out
     finally:
         _restore_breakpoints(session, saved_bps, saved_conds)

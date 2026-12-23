@@ -21,7 +21,7 @@ When solving reachability / test-input generation inside a VM, **do not spend ma
   - Supports hex addresses, `module+0xoffset` (e.g. `"target+0x5f0"`), `module:symbol`, and bare kernel symbols for `target_addresses`, `avoid_addresses`, and `symbolize_at`.
   - Pass `symbolize_at` + `symbolize_buffer` (register, `reg+off`, or `[ptr]`/`[mod:sym]` deref) + `symbolize_length` (int, register, or `[mod:sym]`) and/or `symbolize_register` to automatically taint kernel inputs and return collected path constraints, registers, backtrace, and serial output in one call.
 - **Automated kernel SMT search (`kernel_concolic_search`):**
-  - Iteratively runs `trigger_command` (substituting `{input_hex}`), breaks at `symbolize_at`, symbolizes `symbolize_buffer`, collects per-iteration path constraints, and solves negated branches with Z3 until any `target_addresses` breakpoint is reached.
+  - Iteratively runs `trigger_command` (substituting `{input_hex}`), breaks at `symbolize_at`, symbolizes `symbolize_buffer` (or `symbolize_register`), collects per-iteration path constraints, and solves negated branches with Z3 until any `target_addresses` breakpoint is reached (directed mode). Omit `target_addresses` (or pass `[]`) to run **coverage mode**, maximizing unique edges and returning a deduplicated `corpus` + runtime indirect edges.
   - Pass `snapshot_id` for stateful drivers so each iteration starts from a clean booted snapshot; omit `snapshot_id` for stateless device triggers to run directly in the booted VM.
 - **VM snapshots (`snapshot_save`, `snapshot_load`):**
   - Save once after boot (`snapshot_save {"name":"booted"}`) and restore (`snapshot_load {"snapshot_id":"booted"}`) between experiments to skip reboot latency.

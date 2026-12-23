@@ -427,3 +427,73 @@ def test_kernel_concolic_search_supports_symbolize_register() -> None:
     )
     assert res["reached"] is True
     assert res["input_hex"] == "05003713"
+    assert res["mode"] == "directed"
+
+
+def test_kernel_concolic_search_coverage_mode_builds_corpus() -> None:
+    class _CovSession:
+        def __init__(self) -> None:
+            self.breakpoints: list[int] = []
+            self.breakpoint_conditions: dict[int, dict[str, Any]] = {}
+            self.constraints: list[dict[str, Any]] = []
+            self.cur = 0
+            self.leg = 0
+
+        def _is_system_mode(self) -> bool:
+            return True
+
+        def _resolve_symbol_breakpoint(self, symbol: str, module: str | None) -> tuple[int, dict[str, Any]]:
+            return 0x4008005C, {}
+
+        def bp_clear(self) -> dict[str, Any]:
+            self.breakpoints.clear()
+            return {"result": {}}
+
+        def bp_add(self, address: str, **kwargs: Any) -> dict[str, Any]:
+            self.breakpoints.append(int(address, 0))
+            return {"result": {}}
+
+        def bp_del(self, address: str) -> dict[str, Any]:
+            return {"result": {}}
+
+        def _stream_cursor(self, _name: str) -> int:
+            return 0
+
+        def write_stdin(self, data: str, symbolic: bool = False) -> dict[str, Any]:
+            self.cur = bytes.fromhex(data.strip().split()[-1])[0]
+            self.leg = 0
+            return {"result": {}}
+
+        def symbolize_register(self, register: str, name: str | None = None) -> dict[str, Any]:
+            return {"result": {"register": register, "base_offset": 0}}
+
+        def advance(self, **kwargs: Any) -> dict[str, Any]:
+            self.leg += 1
+            if self.leg == 1:
+                return {"result": {"stop_reason": "breakpoint", "pc": "0x4008005c", "matched": False, "cursor": 1}}
+            self.constraints.append(
+                {"pc": "0x40080070", "label": f"0x{len(self.constraints)+1}", "taken": self.cur == 0x41, "exportable": True}
+            )
+            return {"result": {"stop_reason": "stdout_match", "pc": "0x40080100", "matched": True, "cursor": 2}}
+
+        def recent_path_constraints(self, limit: int = 128) -> dict[str, Any]:
+            return {"result": {"constraints": list(reversed(self.constraints))[:limit], "total": len(self.constraints)}}
+
+        def solve_path_constraint(self, label: str, negate: bool = True) -> dict[str, Any]:
+            return {"result": {"status": "sat", "assignments": [{"offset": 0, "value": 0x41}]}}
+
+    res = run_kernel_concolic_search(
+        {
+            "trigger_command": "feed {input_hex}",
+            "symbolize_at": "dispatch",
+            "symbolize_register": "x0",
+            "input_length": 1,
+            "max_iterations": 4,
+        },
+        _CovSession(),
+    )
+    assert res["mode"] == "coverage"
+    assert res["reached"] is False
+    assert res["stats"]["unique_edges"] == 2
+    assert len(res["corpus"]) == 2
+    assert [c["input_hex"] for c in res["corpus"]] == ["00", "41"]

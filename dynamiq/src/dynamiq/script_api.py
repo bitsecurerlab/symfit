@@ -639,7 +639,7 @@ class ScriptSession:
 
         args: dict[str, Any] = {
             "trigger_command": trigger_command,
-            "target_addresses": list(target_addresses),
+            "target_addresses": list(target_addresses or []),
             "avoid_addresses": list(avoid_addresses or []),
             "privilege": privilege,
             "completion_marker": completion_marker,
@@ -671,7 +671,7 @@ class ScriptSession:
         self,
         *,
         trigger_command: str,
-        target_addresses: list[str],
+        target_addresses: list[str] | None = None,
         symbolize_at: str,
         symbolize_buffer: str | None = None,
         symbolize_length: int | str | None = None,
@@ -697,7 +697,7 @@ class ScriptSession:
 
         args: dict[str, Any] = {
             "trigger_command": trigger_command,
-            "target_addresses": list(target_addresses),
+            "target_addresses": list(target_addresses or []),
             "avoid_addresses": list(avoid_addresses or []),
             "symbolize_at": symbolize_at,
             "input_length": input_length,
