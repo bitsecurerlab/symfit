@@ -1,18 +1,23 @@
+# SymFit
+
 ## What is SymFit?
 
 SymFit is a symbolic execution framework for analyzing binaries. It combines a
 QEMU-based execution engine, the Symsan symbolic runtime/solver stack, and
 Dynamiq's Python control layer for interactive analysis.
 
-SymFit supports user-mode and system-mode analysis for i386, x86_64, and
-AArch64 targets.
+SymFit supports user-mode analysis for i386, x86_64, and AArch64 targets, and
+system-mode (full-VM) analysis for x86_64 and AArch64 targets.
 
 ## Repository Layout
 
 SymFit now carries its companion projects in this repository:
 
 - `symsan/` - Symsan compiler, runtime, and solver sources
-- `dynamiq/` - Python control and analysis tooling for live SymFit sessions
+- `dynamiq/` - Python control and analysis tooling for live SymFit sessions,
+  including the MCP server and agent skills
+- `aci-evolution/` - agent-computer interface (ACI) evolution harness and
+  benchmarks ([README](aci-evolution/README.md))
 - `tests/symfit/` - concolic, IA/RPC, and system-mode smoke tests
 - `docs/interactive_scripting_contract.md` - IA/RPC contract for interactive analysis
 
@@ -23,21 +28,29 @@ libc++ archives are optional and require the separate build described in
 
 ## MCP Server for LLM Agents
 
-The MCP server lives in `dynamiq/`. It exposes interactive IA/RPC sessions for
-live SymFit targets (start/advance/pause, registers, memory, breakpoints,
-tracing, symbolic stdin, and solving) over stdio. The repository-level
-`.mcp.json` launches it through `dynamiq/scripts/run_mcp_server.sh`.
+The MCP server lives in `dynamiq/`. It exposes live SymFit sessions over stdio:
+high-level concolic workflows (`concolic_search`, `probe_target`,
+`kernel_concolic_search`), interactive debugging (run control, registers,
+memory, breakpoints, watchpoints), symbolic stdin and memory, path-constraint
+solving, system-mode VMs, snapshots, and tracing. Tools are grouped into
+categories; the default `core` profile exposes a lean subset and agents can
+unlock more with `enable_tools`. The repository-level `.mcp.json` launches it
+through `dynamiq/scripts/run_mcp_server.sh` (run your MCP client from the
+repository root).
 
-See [dynamiq/README.md](dynamiq/README.md) for setup instructions and the
-exposed tool list.
+See [dynamiq/README.md](dynamiq/README.md#mcp-server-stdio) for setup, profiles,
+and the full tool list, and
+[dynamiq/skills/dynamiq-mcp/SKILL.md](dynamiq/skills/dynamiq-mcp/SKILL.md) for
+agent-facing guidance.
 
-## Interactive + Scripting Roadmap
+## Interactive IA/RPC Contract
 
-The branch development plan for interactive analysis and scripting is documented in:
+The backend RPC surface shared by user-mode and system-mode SymFit binaries is
+documented in:
 
 - [docs/interactive_scripting_contract.md](docs/interactive_scripting_contract.md)
 
-This contract defines a versioned backend RPC surface that can support both interactive debugging-style workflows and symbolic execution commands through a unified API.
+This contract defines a versioned backend RPC surface that supports both interactive debugging-style workflows and symbolic execution commands through a unified API.
 
 ## Quick Start with Docker
 
@@ -277,7 +290,7 @@ trace, inspect status, and stop tracing in one spawned session:
 
 ```bash
 cd tests/symfit/interactive
-SOCKET_PATH="$PWD/../../../mcp-workdir/ia-client.sock" \
+SOCKET_PATH=/tmp/symfit-ia-trace.sock \
 ./run_ia_rpc_client.sh \
   --spawn \
   --sequence-json '[

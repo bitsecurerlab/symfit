@@ -1,10 +1,12 @@
 # Project Plan
 
+> Archived: this document is kept for design history only and is not maintained.
+
 This is the original phase-1 plan, retained for design history. The current
 repository contains SymFit, Symsan, and Dynamiq together, and both user-mode
 and system-mode integrations are implemented. Repository-split recommendations
 and uncompleted phase descriptions below are historical; use the
-[current README](../README.md) and [live contract](live_backend_contract.md)
+[current README](../../README.md) and [live contract](../live_backend_contract.md)
 for implementation and testing instructions.
 
 ## 1. Scope Split
@@ -70,8 +72,8 @@ Before real QEMU work begins, freeze the initial protocol contract.
 
 Contract documents:
 
-- [design.md](../design.md)
-- [docs/live_backend_contract.md](./live_backend_contract.md)
+- [design.md](design.md)
+- [docs/live_backend_contract.md](../live_backend_contract.md)
 
 Freeze these items for v0:
 

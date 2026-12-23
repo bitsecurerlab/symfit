@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "dynamiq": {
-      "command": "${workspaceFolder}/dynamiq/scripts/run_mcp_server.sh",
+      "command": "dynamiq/scripts/run_mcp_server.sh",
       "args": []
     }
   }

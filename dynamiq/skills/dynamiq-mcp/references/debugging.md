@@ -9,7 +9,7 @@
 - **EOF-driven readers:** call `close_stdin` after `send_bytes` so programs reading until EOF do not block.
 - **Blocked syscalls:** `status: "blocked"` (`stop_reason: "syscall_block"`) is inspectable — `regs`, `mem`, `disasm`, `mem_write` all work while paused or blocked.
 - **Terminal pause:** on `exit`/`exit_group` or fatal signals (`SIGABRT`/`SIGSEGV`), SymFit pauses (`state.pending_termination == true`) so inspection still works until `close`.
-- **Memory RPC limit:** `mem` and `mem_write` support up to **4096 bytes** per call (chunk larger regions across calls).
+- **Memory RPC limit:** `mem` and `mem_write` support up to **4096 bytes** per call in user mode and **256 bytes** in system mode (chunk larger regions across calls).
 
 ## Extended Patterns (`debug_extra`)
 - **ASLR / dynamically loaded libraries:** resolve symbols with `syms` (`loaded_address`), and prefer module-relative breakpoints (`bp_add {"module":"<libname>", "offset":"<hex_offset>"}` or `"symbol":"<name>"`) over cached absolute addresses.

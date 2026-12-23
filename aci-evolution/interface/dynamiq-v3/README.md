@@ -14,8 +14,9 @@ while exposing the promoted bounded workflow tools (`aci_concolic_search` and
    hard constraints instead of rediscovering framing or length fields from scratch.
 2. **When `aci_concolic_search` is most effective**: use it for multi-branch input
    validation, coupled arithmetic/comparison/CSP constraints, SSE2 IEEE-754
-   floating-point checks, state machines, large call-graph mazes (`cfg_guidance: true`
-   builds a static CFG edge-distance map automatically from `target_addresses`),
+   floating-point checks, state machines, large call-graph mazes (passing `target_addresses`
+   selects directed mode, which builds a persistent CFG edge-distance map
+   automatically; omit it for coverage mode),
    and struct/buffer validation where SymFit's SMT solver can systematically invert
    branches. In a single call, it starts/restarts the target, taints stdin
    symbolically, closes stdin EOF cleanly so EOF-sensitive targets do not stall,

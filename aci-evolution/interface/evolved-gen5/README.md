@@ -1,5 +1,12 @@
 # Dynamiq ACI Concolic Workflow Bundle
 
+> [!NOTE]
+> Archived bundle kept for reproducibility of the Generation 5 results in
+> [DESIGN_AND_PROGRESS.md](../../DESIGN_AND_PROGRESS.md). Its `aci_*` tools and
+> parameters (for example `aci_probe_stdin`) predate the current
+> Dynamiq workflows; the maintained versions are `concolic_search` and
+> `probe_target` in `dynamiq/src/dynamiq/workflows/concolic.py`.
+
 This bundle preserves all base Dynamiq MCP tools and `AnalysisSession` semantics
 while adding two deterministic, bounded workflow tools (`aci_concolic_search` and
 `aci_probe_stdin`) for automated symbolic exploration and single-run probing.

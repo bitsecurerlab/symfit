@@ -8,13 +8,18 @@ This project is analysis-first: it focuses on controllable execution plus struct
 
 ## Repository Contents
 
-- runtime implementation in `src/dynamiq/`
+- runtime implementation in `src/dynamiq/` (high-level MCP workflows in
+  `src/dynamiq/workflows/`)
 - tests in `tests/`
 - runnable examples in `examples/`
-- architecture and scope notes in `design.md`
+- helper scripts in `scripts/` (`build_qemu_toolchain.sh`, `run_mcp_server.sh`)
 - live backend contract in `docs/live_backend_contract.md`
-- project planning in `docs/project_plan.md`
-- LLM operation guidance in `skills/dynamiq-mcp/SKILL.md`
+- historical phase-1 design and plan in `docs/archive/`
+- agent skills in `skills/`:
+  - `skills/dynamiq-mcp/SKILL.md` - MCP tool guidance (with per-category
+    references)
+  - `skills/dynamiq-scripting/SKILL.md` - Python `ScriptSession` scripting API
+  - `skills/symfit-field-notes/SKILL.md` - operational gotchas
 
 ## Quick Setup
 
@@ -208,9 +213,9 @@ This path expects an IA/RPC-capable runtime binary, typically from
 
 ## MCP Server (stdio)
 
-The repo includes a minimal MCP server for external coding platforms.
+The repo includes an MCP server for external coding agents and platforms.
 
-Start it with:
+Start it with the installed console script:
 
 ```bash
 dynamiq-mcp-server
@@ -222,33 +227,82 @@ For repo-local use without installing the console script:
 PYTHONPATH=src .venv/bin/python -m dynamiq.mcp_server
 ```
 
+`scripts/run_mcp_server.sh` wraps the repo-local command (it prefers
+`.venv/bin/python` when present) and is what the monorepo `.mcp.json` launches.
+All three accept `--profile` and `--categories` (see below).
+
 In operator-managed deployments, launch the MCP server with the correct
 instrumented runtime for the target class. Runtime selection is an environment
 decision made by the launcher, not something delegated to the model.
 
-Backward-compatible module path is still supported:
-
-```bash
-PYTHONPATH=src .venv/bin/python -m dynamiq.mcp_server
-```
-
 ### Supported MCP methods
 
-- `initialize`
+- `initialize` (advertises `capabilities.tools.listChanged: true`)
 - `tools/list`
 - `tools/call`
+- emits `notifications/tools/list_changed` after `enable_tools`
 
-### Exposed tools
+### Tool categories and profiles
 
-- `start`, `close`, `caps`, `state`
-- `advance`, `pause`
-- `send_bytes`, `send_line`, `send_file`, `stdout`, `stderr`
-- `regs`, `bt`, `disasm`, `mem`, `maps`, `syms`
-- `symbolize_mem`, `symbolize_reg`, `expr`
-- `trace_start`, `trace_stop`, `trace_status`, `trace_get`
-- `bp_add`, `bp_del`, `bp_list`, `bp_clear`
+Tools are grouped into five disjoint categories (source of truth:
+`MCP_TOOL_CATEGORIES` in `src/dynamiq/mcp_server.py`):
 
-`state` is the main summary view for agents. After you call `regs` or `recent_path_constraints`, it also surfaces cached symbolic summaries:
+| Category | Tools |
+|---|---|
+| `workflows` (2) | `concolic_search`, `probe_target` |
+| `debug` (12) | `start`, `close`, `state`, `advance`, `bp_add`, `send_bytes`, `close_stdin`, `regs`, `mem`, `mem_write`, `disasm`, `bt` |
+| `debug_extra` (16) | `bp_del`, `bp_list`, `bp_clear`, `watch`, `watch_clear`, `send_line`, `send_file`, `send_bytes_advance`, `send_line_advance`, `stdout`, `stderr`, `maps`, `syms`, `mem_search`, `pause`, `caps` |
+| `symbolic` (7) | `symbolize_mem`, `symbolize_reg`, `expr`, `recent_path_constraints`, `path_constraint_closure`, `solve_path_constraint`, `constraint_pc_filter` |
+| `system` (9) | `start_system`, `probe_kernel`, `kernel_concolic_search`, `snapshot_save`, `snapshot_load`, `trace_start`, `trace_stop`, `trace_status`, `trace_get` |
+
+Profiles select categories:
+
+| Profile | Categories | Tools exposed |
+|---|---|---|
+| `core` (default) | `workflows`, `debug` | 14 + `enable_tools` = 15 |
+| `workflows` | `workflows` | 2 + `enable_tools` = 3 |
+| `full` | all five | 46 |
+| `primitives` | `debug`, `debug_extra`, `symbolic`, `system` | 42 (drops all workflow tools, including `probe_kernel` and `kernel_concolic_search`) |
+
+Whenever only some categories are active (and the profile is not
+`primitives`), the server also exposes `enable_tools`. Agents call
+`enable_tools {"categories": ["debug_extra" | "symbolic" | "system" | "workflows" | "all"]}`
+to unlock more tools mid-session without restarting the server.
+
+Server configuration:
+
+| Setting | Meaning |
+|---|---|
+| `--profile <name>` / `DYNAMIQ_MCP_PROFILE` | Tool profile (default `core`). |
+| `--categories a,b` / `DYNAMIQ_MCP_CATEGORIES` | Explicit comma-separated category list; overrides the profile. |
+| `DYNAMIQ_MCP_PRIMITIVES_ONLY=1` | Drop all workflow tools (`concolic_search`, `probe_target`, `probe_kernel`, `kernel_concolic_search`); equivalent to `primitives` unless categories are given. |
+| `DYNAMIQ_MCP_QEMU_USER_PATH` | Default instrumented `qemu-user` runtime for `start` and workflow tools (workflows also honor `DYNAMIQ_QEMU_USER`). |
+| `DYNAMIQ_MCP_MAX_ADVANCE_TIMEOUT` | Upper bound in seconds for a single `advance` slice (default `20`). |
+| `DYNAMIQ_MCP_RPC_TIMEOUT` | IA/RPC request timeout in seconds (default `30`). |
+| `DYNAMIQ_DEBUG_MCP=1` | Append request debugging to `/tmp/dynamiq-mcp-debug.log`. |
+
+Example MCP client entry exposing every tool:
+
+```json
+{
+  "mcpServers": {
+    "dynamiq": {
+      "command": "/path/to/symfit/dynamiq/scripts/run_mcp_server.sh",
+      "args": ["--profile", "full"]
+    }
+  }
+}
+```
+
+Agent-facing usage guidance for each category lives in
+[skills/dynamiq-mcp/SKILL.md](skills/dynamiq-mcp/SKILL.md) and its
+`references/` guides.
+
+### Symbolic summaries and solving
+
+`state` is the main summary view for agents. After you call `regs` or
+`recent_path_constraints` (`symbolic` category), it also surfaces cached
+symbolic summaries:
 - `state.result.symbolic_registers`
 - `state.result.recent_symbolic_pcs`
 
@@ -306,12 +360,23 @@ result = solve_for(session, "0x4218b6faf0", replay, limit=16, max_replays=128)
 
 ### MCP quickstart for interactive stdin/stdout
 
+For most reachability questions, start with the default-profile workflow tools:
+`probe_target` (run once and report whether addresses were hit) and
+`concolic_search` (automated directed or coverage-guided concolic search). The
+manual flow below drives a session step by step.
+
 Use this order for interactive programs:
 
 1. `start`
 2. `advance` with `{"mode":"continue"}`
-3. one or more `send_bytes` / `send_line` / `send_file`
-4. poll `stdout` and `stderr`
+3. one or more `send_bytes` (call `close_stdin` when the target reads until EOF)
+4. inspect with `state`, `regs`, `mem`, `bt`
+
+`start`, `advance`, `send_bytes`, `close_stdin`, `state`, and `bt` are in the
+default `core` profile. The `send_line`, `send_file`, `stdout`, and `stderr`
+examples below need `debug_extra`, and `trace_*` needs `system`: call
+`enable_tools {"categories":["debug_extra","system"]}` first, or launch with
+`--profile full`.
 
 Example `tools/call` arguments:
 
@@ -454,14 +519,22 @@ custom loader root:
 - Session is `idle` and target is not running:
   Use `start` (defaults to launch mode), then `advance {"mode":"continue"}`.
 - Trace start rejects unsupported filters:
-  The SymFit RPC backend currently supports only `event_types=["basic_block"]`
-  and does not support address-range filtering.
+  Dynamiq's SymFit backends support only basic-block tracing. User mode rejects
+  other `event_types` and address-range filters; system mode ignores them. (The
+  user-mode runtime advertises `trace_branch`, but Dynamiq does not expose it
+  yet.)
+- A tool returns "unknown tool":
+  It is probably in a category that is not enabled. Call `enable_tools` with the
+  category from the table above, or restart with `--profile full`.
 - Large multiline payloads fail in tool UI:
   Use `send_file` (preferred) or split into multiple `send_bytes` calls.
 
 ## Reference Docs
 
-- [design.md](design.md)
 - [docs/live_backend_contract.md](docs/live_backend_contract.md)
 - [skills/dynamiq-mcp/SKILL.md](skills/dynamiq-mcp/SKILL.md)
-- [docs/project_plan.md](docs/project_plan.md)
+- [skills/dynamiq-scripting/SKILL.md](skills/dynamiq-scripting/SKILL.md)
+- [skills/symfit-field-notes/SKILL.md](skills/symfit-field-notes/SKILL.md)
+- [../docs/interactive_scripting_contract.md](../docs/interactive_scripting_contract.md)
+- Historical phase-1 documents: [docs/archive/design.md](docs/archive/design.md),
+  [docs/archive/project_plan.md](docs/archive/project_plan.md)

@@ -30,6 +30,45 @@ The private build record captures the exact compiler, linker and strip versions,
 compiler flags, target ABI, adapted-source hash, and nondeterministic input/EOF
 contract alongside the reference ELF and witness.
 
+> [!NOTE]
+> This README covers the original pilot scaffold and the harness mechanics. For
+> the full chronological record of results (Hard Suites v2-v5, the system-mode
+> kernel benchmark, live agent A/B evaluations, and what was promoted into
+> Dynamiq), see [DESIGN_AND_PROGRESS.md](DESIGN_AND_PROGRESS.md).
+
+## Benchmarks, harnesses, and commands at a glance
+
+Benchmark catalogs under `benchmark/`:
+
+| Catalog | Tasks | Notes |
+|---|---|---|
+| `catalog.json` | 26 | Original pilot: seven Test-Comp families, `-O0`, schema'd stdin (built by `demo-testcomp` / `dynamiq-smoke`). |
+| `hard_catalog.json` | 12 | Stripped `-O2` Test-Comp hard suite (`build-hard --catalog hard`). |
+| `realworld_hard_catalog.json` | 12 | Hard Suite v2: Coreutils, AWS C Common, RERS (`--catalog realworld`). |
+| `realworld_hard_v3_catalog.json` | 6 | Hybrid Hard Suite v3 (`--catalog realworld-v3`). |
+| `realworld_hard_v4_catalog.json` | 6 | Hard Suite v4 with crc32 / zlib / base64 envelopes (`--catalog realworld-v4`). |
+| `kernel/kernel_catalog.json` | reuses the catalogs above | System-mode kernel-module counterpart (60 of 62 tasks build); see [benchmark/kernel/README.md](benchmark/kernel/README.md). |
+
+Agent harnesses: `codex` (`runner/codex.py`) and `agy` (Antigravity CLI,
+`runner/agy.py`). Batch and evolution configs select one with
+`"harness": "codex" | "agy"` (see `configs/*.example.json`; most recorded
+results used `agy`). The system-mode kernel A/B harness
+(`benchmark/kernel/eval_ab.py`) also supports `--runner opencode|codex|claude`.
+
+`python3 -m aci_evolution` subcommands (run with `PYTHONPATH=aci-evolution`):
+
+| Group | Subcommands |
+|---|---|
+| Build and grade | `build`, `build-hard`, `demo`, `demo-testcomp`, `grade` |
+| Live smoke | `dynamiq-smoke` |
+| Agent runs | `prepare-task`, `codex-baseline`, `codex-batch` (honors `"harness"`) |
+| Optimizer | `summarize-trajectories`, `prepare-optimizer`, `propose-candidate`, `validate-candidate`, `decide-candidate` |
+| Evolution | `evolve`, `freeze-interface`, `final-eval` |
+
+Interface bundles under `interface/`: `baseline` (no extension tools),
+`dynamiq-v3` (thin wrappers over the promoted Dynamiq workflows), and the
+archived `evolved-gen4` / `evolved-gen5` bundles.
+
 Run the complete local path from the repository root:
 
 ```sh
@@ -77,7 +116,10 @@ PYTHONPATH=aci-evolution:dynamiq/src python3 -m aci_evolution dynamiq-smoke \
   --qemu-user build/symfit/x86_64-linux-user/symfit-x86_64
 ```
 
-## Opt-in Codex baseline
+## Opt-in Codex / Antigravity baseline
+
+The examples below use the Codex harness; batch and evolution configs can select
+the Antigravity CLI harness instead with `"harness": "agy"`.
 
 The baseline runner prepares a fresh public task workspace for a Codex
 CLI session with one Dynamiq MCP server, enables the existing `ScriptSession`
@@ -167,11 +209,14 @@ python3 aci-evolution/aci_evolution/runner/probe_isolation.py \
 The `--mode full` probe confirmed: public-file reading, workspace writing,
 denial of private sibling files, runtime symlink escapes, `/home/aci-controller`
 credentials, `run_dir` artifact tampering, protected-file writes, and host
-loopback networking; live MCP `start`/`write_stdin`/`advance`/`close` with zero
+loopback networking; live MCP `start`/`send_bytes`/`advance`/`close` with zero
 errors; unredacted token counts in `harness.jsonl` and `run-result.json`; and
-optimizer candidate proposal + isolated runtime validation (38 tools,
-network-isolated). These probes make no real model calls and use no benchmark
-sources or real credentials.
+optimizer candidate proposal + isolated runtime validation (38 tools at the
+time, network-isolated). These probes make no real model calls and use no benchmark
+sources or real credentials. The 38-tool count predates the category-scoped
+MCP profiles and the system-mode tools; the current server exposes 15 tools in
+the default `core` profile and 46 in `full` (see
+[dynamiq/README.md](../dynamiq/README.md#tool-categories-and-profiles)).
 
 The MCP worker requires a local systemd user manager reachable at
 `/run/user/<uid>/bus`, with the cgroup v2 memory and PID controllers available.
@@ -183,8 +228,8 @@ runs. Bubblewrap exposes only the current run's artifacts and mounts the public
 binary read-only. Prepare a fresh workspace if its ELF was copied by a runner
 that removed the execute bit.
 
-The host probe confirmed the effective memory, swap, and task caps. Dynamiq
-initialized MCP, listed 38 tools, and started and closed instrumented QEMU on
+The host probe (2026-12-17) confirmed the effective memory, swap, and task caps. Dynamiq
+initialized MCP, listed 38 tools (the full catalog at that time), and started and closed instrumented QEMU on
 the synthetic `case_0001` fixture. The worker wrote four primitive API events.
 The separate candidate validator also initialized the checked-in baseline
 bundle and listed 38 tools in its own network-isolated namespace.
@@ -296,14 +341,17 @@ replay confirmed reachability of the public target. This is an orchestrated
 `ScriptSession` smoke, not a model-agent run. Candidate runtime validation and
 the MCP worker require bubblewrap namespaces. On hosts where namespace creation
 is denied, they fail closed. Host-level namespace and full-harness `BubblewrapSandbox` synthetic probes now
-pass on the current development host, as described above. No real Codex/model
-call or final holdout evaluation has been run yet. The checked-in
-benchmark has 26 validated tasks in seven families. Several witnesses are simple
-enough that static inspection may solve them without Dynamiq. No model baseline
-has been run, so task difficulty and actual Dynamiq dependence remain
-unmeasured; the current task count and uneven family sizes are not sufficient
-evidence that the interface is good enough or that interface evolution
-improves solving.
+pass on the current development host, as described above. The 26-task pilot
+catalog (`catalog.json`) is small and several of its witnesses are simple enough
+that static inspection may solve them without Dynamiq, so pilot results alone
+are not evidence about interface quality.
+
+Live model-agent evaluations have since been run on the harder catalogs and the
+kernel benchmark (paired baseline vs. evolved A/B runs, autonomous evolution
+generations, and one-shot final holdouts, mostly through the `agy` harness).
+Their setup and results are recorded in
+[DESIGN_AND_PROGRESS.md](DESIGN_AND_PROGRESS.md) (sections 3-14) rather than
+repeated here.
 
 An exploratory one-shot Dynamiq smoke on recursive `case_0062` returned
 `not_found`. That smoke does not iteratively replay candidate seeds and is not a
@@ -329,4 +377,7 @@ multi-branch solver.
   property verdict, wire format and trusted feasible witness. The witness stays
   in the private build output and is checked against the exact public ELF.
 
-This scaffold deliberately does not change Dynamiq or start a model session.
+The harness itself does not modify Dynamiq or start a model session unless you
+run an agent command. Workflows that proved out in evolution (`concolic_search`,
+`probe_target`, `probe_kernel`, `kernel_concolic_search`) were later promoted
+into `dynamiq/src/dynamiq/workflows/` by separate commits.

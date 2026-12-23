@@ -11,7 +11,7 @@ For additional directions, please see <symfit main source directory>/dynamiq/ski
 
 Examples below assume one of these setups:
 - dynamiq is installed into the active Python environment, or
-- you are running from the repo root with `PYTHONPATH=src`
+- you are running from the `dynamiq/` directory with `PYTHONPATH=src` (or from the monorepo root with `PYTHONPATH=dynamiq/src`)
 
 Repo-local example runner:
 ```bash
@@ -147,7 +147,7 @@ A breakpoint that does not fire proves nothing unless you verify the execution a
 TARGET = "0x1db1c"
 CONTROL = "0x1d7d8"   # known-good: magic check, always executes
 
-result = session.run_until_any_address([TARGET, CONTROL], timeout=120)
+result = session.break_at_addresses([TARGET, CONTROL], timeout=120)
 stop = result.get("result", result)
 
 if stop.get("matched_address") == TARGET:
@@ -167,7 +167,9 @@ Report the terminal state (`termination_kind`) — "ran to completion without hi
 
 ### System-mode breakpoints
 
-In system mode, `bp_add` returns `unsupported: set_breakpoints is not supported in system mode`. Use `run_until_address` or `run_until_any_address` instead — they work because they are built on a different mechanism. Do not use `bp_add` + `bp_run` in system mode; `bp_add` mutates client-side state before the backend error escapes, leaving a phantom breakpoint that `bp_run` silently resolves via `run_until_any_address`.
+System mode supports persistent breakpoints: `bp_add` arms them in the VM through the `set_breakpoints` RPC (up to 256), and the backend `capabilities` report `breakpoints` and `breakpoint_conditions`. Pass `privilege` (x86 CPL / AArch64 EL) and/or `root` (the `cr3` / `ttbr0_el1` value from `get_registers`) to restrict where a breakpoint fires, for example `session.bp_add(module="target", offset="0x5f0", privilege=0)`. Breakpoints fire on any resume, and continuing from a breakpoint PC does not re-trap.
+
+Check the `armed` field returned by `bp_add`. If a backend does not support `set_breakpoints`, `bp_add` returns `armed: False` (and rolls back the client-side list if arming raises a different error). `bp_run` is a client-side loop over `break_at_addresses`, so it can still stop at an unarmed address. For one-shot stops, `run_until_address` and `break_at_addresses` work in both modes without arming persistent breakpoints.
 
 ### Step off before re-running
 
@@ -187,7 +189,7 @@ To test whether any of several addresses are reached:
 sites = ["0x1db1c", "0x1dad0", "0x1d840"]
 control = "0x1d7d8"
 
-result = session.run_until_any_address(sites + [control], timeout=120)
+result = session.break_at_addresses(sites + [control], timeout=120)
 stop = result.get("result", result)
 matched = stop.get("matched_address")
 
@@ -382,7 +384,7 @@ with ScriptSession(target="/bin/ls", auto_start=True) as session:
 
 ### 2. All AnalysisSession Methods Available
 - **Lifecycle**: `start()`, `close()`, `capabilities()`
-- **Execution**: `step()`, `run()`, `pause()`, `advance_basic_blocks()`, `run_until_address()`, `run_until_any_address()`
+- **Execution**: `step()`, `run()`, `pause()`, `advance_basic_blocks()`, `run_until_address()`, `break_at_addresses()`
 - **Breakpoints/watchpoints**: `bp_add()`, `bp_del()`, `bp_list()`, `bp_clear()`, `bp_run()`, `watch()`, `watch_clear()`
 - **Inspection**: `get_registers()`, `read_memory()`, `read_symbolic_memory()`, `mem_search()`, `backtrace()`, `disassemble()`, `symbols()`, `list_memory_maps()`, `get_state()`
 - **I/O**: `write_stdin()`, `write_stdin_and_advance()`, `read_stdout()`, `read_stderr()`
@@ -956,12 +958,16 @@ except InvalidStateError as e:
     # Handle gracefully in autonomous context
 ```
 
-`read_memory` is capped at 256 bytes per call (the backend's `read_memory` RPC
-rejects sizes outside 0–256). Chunk larger reads across multiple calls rather
-than requesting one large read.
+Per-call size limits come from the backend RPC and differ by mode:
 
-Likewise, `symbolize_memory` is capped at 256 bytes per call; please bear in
-mind that similar restrictions will apply to function calls.
+| Call | User mode | System mode |
+|---|---|---|
+| `read_memory` | 0–4096 bytes | 0–256 bytes |
+| `write_memory` | 1–4096 bytes | 1–256 bytes |
+| `symbolize_memory` | 1–4096 bytes | up to 65536 bytes (`max_symbolize_bytes`) |
+
+Chunk larger reads and writes across multiple calls rather than requesting one
+large transfer.
 
 Currently, there is a maximum of 1024 read and 1024 write watchpoints that may
 be set at any given time. At this time, watchpoints cannot be cleared on an

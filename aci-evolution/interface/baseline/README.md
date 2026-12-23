@@ -1,8 +1,12 @@
 # Baseline interface bundle
 
 This bundle adds no extension tools. The baseline surface is the current
-Dynamiq MCP catalog plus the approved playbook and scripting documentation
-supplied in `docs/`.
+Dynamiq MCP catalog plus the approved playbook and scripting documentation that
+`prepare-task` copies into the solver workspace's `docs/` directory (from
+`dynamiq/skills/dynamiq-mcp/SKILL.md` with its `references/`, and
+`dynamiq/skills/dynamiq-scripting/SKILL.md`; see
+`aci_evolution/runner/workspace.py`). This bundle directory itself has no
+`docs/` folder.
 
 ## Extension contract (`aci_interface/__init__.py`)
 

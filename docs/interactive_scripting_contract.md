@@ -95,13 +95,14 @@ Common interactive methods (availability is advertised by `capabilities`):
 - `query_status`
 - `resume`
 - `pause`
-- `get_registers`
-- `read_memory`
+- `get_registers` (aliases in system mode: `read_registers`, `read_register`)
+- `read_memory` (system-mode alias: `read_mem`)
+- `write_memory` (system-mode alias: `write_mem`)
+- `disassemble` (requires Capstone; `build.sh` enables it)
 
 User-mode-only inspection methods:
 
 - `list_memory_maps`
-- `disassemble` (requires Capstone)
 
 Additional capability-gated methods:
 
@@ -109,18 +110,27 @@ Additional capability-gated methods:
 - `resume_until_address`
 - `resume_until_basic_block`
 - `resume_until_any_address`
+- `set_breakpoints` (both modes) and `list_breakpoints` (system mode)
+- `set_watchpoints`
 - `select_cpu` (system mode)
-- `set_registers` and `write_memory` (system mode)
+- `set_registers` (system mode; aliases `write_registers`, `write_register`)
+- `take_snapshot` and `restore_snapshot` (system mode)
 - `close`
+- `read_symbolic_memory`
+- `symbolize_memory` and `symbolize_register`
 - `get_symbolic_expression`
 - `get_path_constraints`
 - `get_recent_path_constraints`
+- `get_path_constraint_smt2` and `get_path_constraint_evaluated`
 - `solve_path_constraint`
 - `query_value_range`
 - `query_value_eq`
 - `begin_value_query_capture`
 - `begin_value_solver_capture`
 - `export_value_solver`
+- `get_indirect_edges`
+- `set_constraint_pc_filter`, `get_constraint_pc_filter`,
+  `clear_constraint_pc_filter` (system mode)
 - `queue_stdin_chunk` (user mode)
 - `start_trace`
 - `stop_trace`
@@ -133,11 +143,18 @@ Additional capability-gated methods:
 | --- | --- | --- |
 | Register/memory inspection and symbolization | Supported on implemented architectures | Supported on implemented architectures |
 | CPU selection (`select_cpu`) | Not advertised | Paused vCPU selection |
-| Memory maps and disassembly | Supported; disassembly needs Capstone | Not advertised |
+| Memory maps | Supported | Not advertised |
+| Disassembly | Supported with Capstone | Supported with Capstone |
+| Persistent breakpoints (`set_breakpoints`) | Supported (address list) | Supported, up to 256, with optional `root` / `privilege` conditions |
+| Watchpoints (`set_watchpoints`) | Supported | Supported |
+| `symbolize_memory` size limit | 4096 bytes | 65536 bytes (`max_symbolize_bytes`) |
+| Constraint PC filter | Not advertised | Supported |
+| Indirect edges / branch calling context | Supported | Supported (softmmu records edges only while symbolic instrumentation is active) |
 | Physical memory (`address_space="physical"`) | Not supported | Supported |
 | Symbolic stdin chunks | Supported | Not advertised |
 | Snapshots | Not advertised | Requires a snapshot-capable VM configuration |
 | Basic-block tracing | Supported | Supported |
+| Branch tracing (`trace_branch`) | Advertised | Not advertised |
 
 Always query the actual binary: optional solver functions and architecture
 support determine the advertised flags. The protocol version does not imply
@@ -256,7 +273,7 @@ Behavior:
 Parameters:
 
 - `address`: hex string
-- `size`: integer from 0 to 256
+- `size`: integer from 0 to 4096 in user mode, 0 to 256 in system mode
 - `address_space`: system-mode-only optional `"virtual"` (default) or `"physical"`
 
 Returns:
@@ -264,6 +281,24 @@ Returns:
 - `address`: normalized hex string
 - `size`: integer
 - `bytes`: lowercase hex string
+
+### `write_memory`
+
+Behavior:
+
+- valid while paused; available in both modes (`write_memory` capability)
+- overwrites concrete guest bytes; it does not create symbolic labels
+
+Parameters:
+
+- `address`: hex string
+- user mode: `bytes_hex` (or `bytes`), a hex string encoding 1 to 4096 bytes
+- system mode: `data`, a hex string encoding 1 to 256 bytes, plus optional
+  `address_space` (`"virtual"` or `"physical"`)
+
+Returns:
+
+- `address`, `size` (and `address_space` in system mode)
 
 ### `list_memory_maps`
 
@@ -352,8 +387,10 @@ Returns:
 Behavior:
 
 - valid while paused
-- user-mode only; requires Capstone support in the backend build
-- system mode advertises `disassemble: false`
+- requires Capstone support in the backend build (`build.sh` passes
+  `--enable-capstone=git`); builds without Capstone advertise
+  `disassemble: false`
+- supports x86 (16/32/64-bit) and AArch64 in system mode
 
 Parameters:
 
@@ -634,14 +671,132 @@ Returns:
 - `trace_kind`: optional string
 - `trace_file`: optional path to the completed trace artifact
 
+### `set_breakpoints` and `list_breakpoints`
+
+Behavior:
+
+- replaces the whole persistent breakpoint set; an empty list clears it
+- breakpoints are armed in translated code and fire on any resume
+  (`stop_reason: "breakpoint"` in `query_status`); resuming from the PC that
+  just stopped does not immediately re-trap
+- `list_breakpoints` (system mode) returns the current set
+
+Parameters:
+
+- `addresses`: array of hex strings (both modes), or
+- `breakpoints` (system mode): array of objects with `address` and optional
+  `root` (alias `cr3` / `ttbr0_el1`; page-aligned address-space root) and
+  `privilege` (x86 CPL or AArch64 EL). System mode accepts up to 256 entries.
+
+Returns:
+
+- system mode: `breakpoints` (objects with `address`, optional `root` and
+  `privilege`) and `count`
+- user mode: `breakpoints`, `armed`, and `status`
+
+Capabilities: system mode advertises `breakpoints` and
+`breakpoint_conditions`. User mode implements `set_breakpoints` without a
+separate capability flag.
+
+### `set_watchpoints`
+
+Parameters:
+
+- `watchpoints`: array of objects with `address` (hex string), `size`
+  (integer), and `mode` (`"read"` or `"write"`); an empty array clears them
+
+Behavior:
+
+- watchpoints persist until replaced and trap before the overlapping access;
+  `query_status` then reports `stop_reason: "watchpoint"` and a `watchpoint`
+  object (`mode`, `address`, `size`, `hit_address`, `hit_size`, `pc`)
+- continuing executes the trapped access once without re-trapping
+
+### `read_symbolic_memory`
+
+Parameters: `address` (hex string) and `size` (integer).
+
+Returns `address`, `size`, and `bytes`: per-byte objects carrying the symbolic
+label (`"0x0"` for concrete bytes).
+
+### `symbolize_memory` and `symbolize_register`
+
+Behavior:
+
+- valid while paused; marks guest bytes or a register symbolic in the current
+  execution so later branches record path constraints
+- `symbolize_memory` accepts up to 4096 bytes in user mode and up to 65536
+  bytes in system mode (`max_symbolize_bytes` capability)
+
+Parameters:
+
+- `symbolize_memory`: `address` (hex string) and `size` (integer); system mode
+  also accepts `include_bytes` (boolean)
+- `symbolize_register`: `register` (name)
+
+Returns:
+
+- `symbolize_memory`: `address`, `size`, `base_offset` (map solver offsets back
+  with `buf[offset - base_offset]`), and `bytes`. In system mode, results above
+  256 bytes omit the per-byte list (`bytes_omitted: true`, `first_byte`).
+- `symbolize_register`: `register`, `value`, `label`, `symbolic`, and
+  `base_offset` in system mode
+
+### `get_path_constraint_smt2` and `get_path_constraint_evaluated`
+
+Parameters: a branch-condition `label` recorded by `get_recent_path_constraints`
+and optional `negate` (boolean, default `true`) selecting whether to flip the
+branch.
+
+Returns SMT2 text for the constraint closure; `get_path_constraint_evaluated`
+resolves concrete values into the expression. Labels without recorded branch
+history return an error.
+
+### `get_indirect_edges`
+
+Returns `edges` (objects with `from`, `to`, and `kind`: `icall` or `ijmp`) and
+`count`. Edges are recorded for x86-64 `call`/`jmp` through registers or memory
+and AArch64 `BLR`/`BR`, deduplicated, up to 4096 unique edges. System mode
+records edges only while symbolic instrumentation is active. Recent path
+constraints also carry a calling-context hash when `branch_calling_context` is
+advertised.
+
+### Constraint PC filter (system mode)
+
+- `set_constraint_pc_filter`: `ranges`, an array of `{start, end}` hex objects.
+  Code in these ranges is excluded from taint propagation and path-constraint
+  recording (a denylist). Returns `count`.
+- `get_constraint_pc_filter`: returns `ranges` and `count`.
+- `clear_constraint_pc_filter`: removes all ranges; returns `cleared: true`.
+
+Do not exclude helpers that copy tainted data (for example `copy_from_user`),
+or taint is lost.
+
+### `take_snapshot` and `restore_snapshot` (system mode)
+
+- `take_snapshot`: optional `name`; returns `snapshot_id`, `name`, `pc`, and
+  `created_at`.
+- `restore_snapshot`: `snapshot_id` (or `name`); returns `snapshot_id` and
+  `status`.
+
+Snapshots use QEMU `savevm`/`loadvm` and need a writable qcow2 drive attached
+to the VM.
+
 ## Capability Flags
 
 Current v1 capability flags include:
 
 - `select_cpu` (system mode)
 - `write_registers` (system mode)
-- `write_memory` (system mode)
+- `write_memory` (both modes)
+- `read_symbolic_memory`
 - `watchpoints`
+- `breakpoints` and `breakpoint_conditions` (system mode)
+- `max_symbolize_bytes` (system mode; integer, currently 65536)
+- `indirect_edges`
+- `branch_calling_context`
+- `trace_branch` (`true` in user mode, `false` in system mode)
+- `trace_memory` and `trace_syscall` (currently `false`)
 - `close`
 - `take_snapshot`
 - `restore_snapshot`

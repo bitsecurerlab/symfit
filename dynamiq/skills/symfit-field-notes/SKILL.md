@@ -9,6 +9,11 @@ Companion to `dynamiq-scripting` and `dynamiq-mcp`. Those describe what the API
 *offers*; this describes what actually happens, and the specific ways a session
 goes wrong. Each item is something that was measured, not inferred.
 
+**Build caveat:** most items were measured on specific (often Android/arm64)
+builds. Section 0's capability notes and the `labels.dmp` notes were
+re-checked against `main` at `64132b21dd`. If an item conflicts with
+`capabilities()` on your build, trust `capabilities()` and the code.
+
 **The meta-lesson first:** on these targets, a plausible-looking *positive*
 result is more often instrumentation error than target behaviour. Three times in
 one session a "finding" was the harness: a crash that was a shim, a breakpoint
@@ -46,39 +51,29 @@ The same error shape recurs: an absent *spelling* read as an absent *feature*.
 Compare the `taint_file=1 taint_file_name=...` trap in section 4 -- a silent
 no-op because only `taint_file=<abs path>` is wired up.
 
-### What is actually present on this build (softmmu, attached)
+### What is actually present (softmmu, re-verified against `main` at `64132b21dd`)
 
-**Breakpoints: measured, and subtler than either naive answer.** In system mode
-the engine's `set_breakpoints` RPC **is genuinely unsupported** --
-`bp_add` returns `unsupported: set_breakpoints is not supported in system mode`.
-So "no breakpoints in system mode" was right about the RPC. But
-`break_at_addresses(["0x..."])` **works**, because it is built on
-`run_until_any_address`, which is supported. Use that directly.
+**Breakpoints: supported in system mode.** Older builds rejected
+`set_breakpoints` in softmmu (`unsupported: set_breakpoints is not supported in
+system mode`), and older SDK versions left a phantom client-side breakpoint
+when arming failed. Both are fixed on current `main`:
 
-Do **not** use `bp_add` + `bp_run`. Read `dynamiq/session.py`:
+- `ia-rpc-softmmu.c` implements `set_breakpoints` (up to 256 persistent TCG
+  breakpoints) and `capabilities` reports `breakpoints: true` and
+  `breakpoint_conditions: true`.
+- `bp_add(..., root=..., privilege=...)` restricts a breakpoint to one address
+  space (`cr3` / `ttbr0_el1`) or privilege level (x86 CPL / AArch64 EL).
+- `dynamiq/src/dynamiq/session.py` `bp_add` rolls the client list back if
+  arming raises, and returns `armed: False` when the backend has no
+  `set_breakpoints` support. **Check `armed`** before relying on a breakpoint.
+- `bp_run` is still a client-side loop over `break_at_addresses(...)` (which
+  uses `run_until_any_address` on the RPC side), so an unarmed breakpoint can
+  still "fire" through `bp_run`. Breakpoints armed with `bp_add` also fire on a
+  plain resume or `advance`.
 
-```python
-def bp_add(...):
-    if value not in self.breakpoints:
-        self.breakpoints.append(value)       # mutates the client list FIRST
-    armed = self._sync_backend_breakpoints() # then the backend error escapes
-
-def bp_run(...):
-    if not self.breakpoints: raise InvalidStateError("no breakpoints configured")
-    return self.break_at_addresses([...])    # -> run_until_any_address
-```
-
-`bp_add` records the address locally and *then* raises, leaving the session
-holding a breakpoint the engine never armed (`armed: False` at best). A
-subsequent `bp_run` then succeeds -- via `run_until_any_address`, not via
-breakpoints. It looks like working breakpoint support and is not. If you wrap
-calls in a try/except that swallows errors, you will conclude breakpoints work
-in system mode. **Report as an SDK bug: partial state mutation before a failing
-arm, plus a `bp_run` that silently substitutes a different mechanism.**
-
-`capabilities()` does not report a breakpoint capability at all. It reports
-`watchpoints: true`, but `watch()` builds a client-side list by the same
-pattern, so treat that as unverified until a watchpoint is seen to fire.
+`break_at_addresses(["0x..."])` remains the simplest one-shot stop in both
+modes. `watchpoints: true` is reported in both modes; confirm a watchpoint
+fires (`stop_reason == "watchpoint"`) before trusting a negative result.
 
 Symbolic/solver surface, well beyond `query_value_range`:
 
@@ -94,10 +89,12 @@ Symbolic/solver surface, well beyond `query_value_range`:
 | `set_constraint_pc_filter([{start,end}])`                                  | **RPC-side** constraint scoping                                                |
 | `trace_region(start, end)`, `trace_start(event_types, address_ranges)`     | scoped tracing                                                                 |
 
-Reported **absent** on this build, so do not design around them:
-`disassemble`, `list_memory_maps`, `trace_memory`, `trace_branch`,
-`trace_syscall`. (Read instruction bytes with `read_memory` -- 256 bytes per
-call -- and disassemble them host-side.)
+Reported **absent** in softmmu on current `main`, so do not design around them:
+`list_memory_maps`, `trace_memory`, `trace_branch`, `trace_syscall`.
+`disassemble` is present when SymFit is built with Capstone (the `build.sh`
+default passes `--enable-capstone=git`); older or Capstone-less builds report it
+absent, in which case read instruction bytes with `read_memory` and
+disassemble them host-side.
 
 ### `query_value_range` is SEED-ANCHORED -- phrase the window accordingly
 
@@ -306,7 +303,9 @@ Everything below is required; omit any one and you get a silent empty dump.
 3. **Interpose libc `syscall()` in the ENGINE process.**
    `syscall@GLIBC_2.17` is an imported (UND) symbol in the engine, so
    `LD_PRELOAD` works. Route `__NR_exit_group` (94 on arm64) and `__NR_exit`
-   (93) through `exit()`. See `tools/exitfix.c` and `tools/engine-wrap.sh`;
+   (93) through `exit()`. The original analysis used a small `exitfix.c`
+   interposer plus an `engine-wrap.sh` wrapper; these helpers are **not checked
+   into this repository**, so write an equivalent (a few lines of C) and
    point `qemu_user_path` at the wrapper. Note `dfsan_dump_labels` is **not**
    exported, so you cannot call it directly -- you must make `atexit` run.
 4. **Release the terminal pause.** With an RPC session attached,
@@ -321,12 +320,16 @@ Everything below is required; omit any one and you get a silent empty dump.
    be._response(be._require_rpc().request("close", {}, timeout=60.0))
    ```
 
-Parse with `tools/census_labels_dmp.py --bias <load bias>`; `ICmp` is **op 28**
-with the predicate packed as `(predicate << 8) | 28`.
+Parse each line as `<label> (<l1> <l2> <op> <size> <pc>)` (the original
+`census_labels_dmp.py --bias <load bias>` parser is not in this repository);
+`ICmp` is **op 28** with the predicate packed as `(predicate << 8) | 28`.
 
 ### Bonus: linux-user has MORE capabilities than softmmu
-The linux-user `capabilities` response reports `trace_branch: True`,
-`disassemble: True`, `list_memory_maps: True` -- all **False** in softmmu. Check
+The linux-user `capabilities` response reports `trace_branch: True` and
+`list_memory_maps: True` -- both **False** in softmmu. (`disassemble` is True
+in both modes on Capstone-enabled builds.) Softmmu instead adds
+`breakpoints`, `breakpoint_conditions`, `take_snapshot`/`restore_snapshot`,
+`select_cpu`, and a larger `max_symbolize_bytes` (64 KiB vs 4096 bytes). Check
 `capabilities` per mode rather than assuming parity.
 
 ### Other routes, for reference
@@ -335,18 +338,19 @@ Harder than it looks. Three routes, with their real constraints:
 
 - **Telemetry** is the system-mode route and works there. Wire format:
   **4-byte big-endian length, then UTF-8 JSON** (not line-delimited -- a naive
-  reader gets garbage). Working listener + analyser in `tools/`. The engine-side
+  reader gets garbage). The original listener and analyser are not checked into
+  this repository; see `symfit-telemetry/symfit_telemetry.c` for the sender. The engine-side
   sender is implemented and maintained; only a Python-layer consumer is missing.
 - **`labels.dmp`** (`TAINT_OPTIONS=dump_labels_at_exit=<path>`) contains
   `<label> (<l1> <l2> <op> <size> <pc>)` for every label, so ICmp labels and
   their PCs are in it. `ICmp` is **op 28**, with the compare predicate packed as
-  `(predicate << 8) | 28`. Parser: `tools/census_labels_dmp.py`.
+  `(predicate << 8) | 28`.
   **But**: the dump is an `atexit` handler inside the DFSan runtime, so it only
   fires when (a) DFSan was actually initialised -- a plain linux-user run with no
-  symbolic activity produces no dump and no INFO line at all -- and (b) the
-  ENGINE exits on its own. `ScriptSession.close()` kills it first, so the dump
-  never happens. Note the flag's compiled default is a hardcoded
-  `/home/aerwi002/labels.dmp`, a host path that may not exist in a container.
+  symbolic activity produces no dump and no INFO line at all -- (b) the
+  ENGINE exits on its own, and (c) `dump_labels_at_exit` is set. `ScriptSession.close()`
+  kills the engine first, so the dump never happens. The flag's compiled default
+  is now empty (no dump); older builds hardcoded `/home/aerwi002/labels.dmp`.
 - **`taint_file=<path>`** is a real DFSan flag, but it did **not** take effect
   through QEMU's syscall path -- expected, since DFSan is linked into the engine
   and a guest `read` is not intercepted by its libc hooks. Introduce taint with
@@ -514,9 +518,9 @@ echo x | APE_BYTE_COPY=1 \
   Nothing warns you; you just get an empty census and conclude "no taint
   reaches here", which is wrong. Always check the dump is non-empty before
   interpreting it.
-- **`TAINT_OPTIONS` overrides the compile-time dump path.** The hardcoded
-  `$HOME/labels.dmp` is not a constraint — pass
-  `dump_labels_at_exit=<writable path>`. Confirm by timestamp, not existence:
+- **Always pass the dump path in `TAINT_OPTIONS`.** The compiled default of
+  `dump_labels_at_exit` is empty (older builds hardcoded a developer home
+  path), so pass `dump_labels_at_exit=<writable path>`. Confirm by timestamp, not existence:
   stale 0-byte `labels.dmp` files from earlier runs sit around and are very easy
   to misattribute to the run you just did.
 - `engine-wrap.sh` must supply `LD_PRELOAD=exitfix.so`: linux-user exits via

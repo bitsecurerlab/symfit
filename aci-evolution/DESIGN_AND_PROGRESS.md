@@ -1,5 +1,24 @@
 # SymFit + Dynamiq ACI Evolution: High-Level Design & Progress
 
+> [!NOTE]
+> **Current state (as of `main` at `64132b21dd`).** This file is a chronological
+> log, so tool counts and names in earlier sections reflect the code at that time.
+> Today:
+>
+> - The Dynamiq MCP server exposes 46 tools in 5 categories: `workflows` (2:
+>   `concolic_search`, `probe_target`), `debug` (12), `debug_extra` (16),
+>   `symbolic` (7), and `system` (9, including `start_system`, `probe_kernel`,
+>   `kernel_concolic_search`, snapshots, and tracing).
+> - Profiles: `core` (default, `workflows` + `debug` + `enable_tools` = 15 tools),
+>   `workflows`, `full` (46), and `primitives` (42, which drops all four workflow
+>   tools, including `probe_kernel` and `kernel_concolic_search`). Select
+>   them with `--profile`, `--categories`, `DYNAMIQ_MCP_PROFILE`,
+>   `DYNAMIQ_MCP_CATEGORIES`, or `DYNAMIQ_MCP_PRIMITIVES_ONLY=1`.
+> - `probe_stdin` was renamed `probe_target` (section 9); the old name survives
+>   only as an internal dispatch alias and in archived bundles.
+> - Canonical references: [dynamiq/README.md](../dynamiq/README.md#tool-categories-and-profiles)
+>   and [dynamiq/skills/dynamiq-mcp/SKILL.md](../dynamiq/skills/dynamiq-mcp/SKILL.md).
+
 ## The Big Idea
 
 Symbolic execution engines like **SymFit** and **Dynamiq** can solve binary reachability puzzles that are practically impossible to reverse-engineer by hand. Yet when an AI agent is given raw low-level symbolic execution tools, it often struggles: it burns dozens of turns manually stepping the debugger, hits timeouts, or gives up and falls back to reading disassembly (`objdump`).
@@ -15,6 +34,10 @@ Rather than hand-tuning tools by guesswork, we run a disciplined, automated impr
 ---
 
 ## Core Design Principles
+
+*Original pilot design. The 12-task, 4/4/4-split suite described here was later
+supplemented by Hard Suites v2-v5 and the system-mode kernel benchmark (sections
+4-14).*
 
 - **Real, non-trivial benchmarks only**: All 12 benchmark challenges come from real, stripped, compiler-optimized (`-O2`) programs from **Test-Comp 2026** — spanning constraint-satisfaction puzzles, protocol state machines, and product-line control logic. None can be solved by trivial guesses, and the hardest ones are infeasible to solve by static disassembly alone.
 - **No leakage, no cheating**: Tasks are split into three completely separate groups by program family:
@@ -125,7 +148,7 @@ Live agent runs exposed real bugs in SymFit and Dynamiq that we tracked down and
   - `s3_clnt_2` (OpenSSL SSLv3 state machine) & `rers2018_p12` (260-fn reactive SM): run cleanly with `0` errors / `0` timeouts (`95/103 SAT` and `145/254 SAT`, genuine deep state-space exploration targets).
 - **Zero-bloat non-stdin ergonomics (`dynamiq/src/dynamiq/workflows/concolic.py`, `SKILL.md`)**: `concolic_search` (in `symbolize_at_address` mode) and `probe_target` (renamed from `probe_stdin`, kept as an internal dispatch alias) skip writing spurious default 64-byte zero stdin when `args` is provided without an explicit stdin seed (or with `input_length=0`)—adding **0 new tools** and **0 new parameters**.
 - **Category-scoped MCP toolsets paired with hierarchical `SKILL.md` (`dynamiq/src/dynamiq/mcp_server.py`, `dynamiq/skills/dynamiq-mcp/`)**: Partitioned all 41 MCP tools into 5 disjoint categories (`workflows`, `debug`, `debug_extra`, `symbolic`, `system`) selectable via `DYNAMIQ_MCP_PROFILE` (`core` default = 14 tools including `bt` / `13.9k` chars, **-46.8%** schema overhead vs. `full` = 41 tools / `26.1k` chars; `workflows` = 2 tools / `6.6k` chars, **-74.5%**; `primitives` = 39 tools) or `DYNAMIQ_MCP_CATEGORIES` / `--profile` / `--categories`, paired with a ~60-line root `SKILL.md` (keeping core workflow recipes inline) and 3 on-demand specialized guides under `references/` (`debugging.md`, `symbolic.md`, `system-and-tracing.md`).
-  - **Empirical Hard Suite v4 A/B (`dynamiq-v3` 41-tool flat vs. `core` lean hierarchical, `gemini-4-neon-medium`)**: On the directly matched Dynamiq task (`h4_0004`, identical 3-call sequence), `core` was **7.4% faster (`145.4s` vs `157.0s`) and used 15.5% fewer tokens (`105.8k` vs `125.2k`)**, and `h4_0005` ran **24.0% faster / -31.9% tokens**; none of the tasks needed the 3 specialized reference guides. However, moving the primary `workflows` recipe out of root `SKILL.md` into `references/workflows.md` reduced voluntary adoption on `h4_0003` (and `bt` was actively used on `h4_0003`), motivating our final refined layout: core workflows inline in root `SKILL.md` + `bt` in `core` + specialized categories split into `references/`.
+  - **Empirical Hard Suite v4 A/B (`dynamiq-v3` 41-tool flat vs. `core` lean hierarchical, `gemini-4-neon-medium`)**: On the directly matched Dynamiq task (`h4_0004`, identical 3-call sequence), `core` was **7.4% faster (`145.4s` vs `157.0s`) and used 15.5% fewer tokens (`105.8k` vs `125.2k`)**, and `h4_0005` ran **24.0% faster / -31.9% tokens**; none of the tasks needed the 3 specialized reference guides. However, moving the primary `workflows` recipe out of root `SKILL.md` into a separate `references/workflows.md` (since removed) reduced voluntary adoption on `h4_0003` (and `bt` was actively used on `h4_0003`), motivating our final refined layout: core workflows inline in root `SKILL.md` + `bt` in `core` + specialized categories split into `references/`.
 
 ### 10. Tiered `strcmp`/`LoadAddr` Relaxation, Large Real-World Parsers (`QuickJS`, `libxml2`, `libzstd`), Generic Strategic `SKILL.md` & Hard Suite v5
 - **Compiler/ISA-agnostic `strcmp`/`LoadAddr` self-contradiction fix (`symsan/solvers/z3.cpp`, `dynamiq/src/dynamiq/workflows/concolic.py`)**:
@@ -143,7 +166,7 @@ Live agent runs exposed real bugs in SymFit and Dynamiq that we tracked down and
 - **Dynamic mid-session MCP tool loading (`dynamiq/src/dynamiq/mcp_server.py`, `dynamiq/skills/dynamiq-mcp/`)**:
   - Advertised `capabilities.tools.listChanged: true` in MCP `initialize` and added a single `enable_tools` meta-tool whenever a partial category set is active (default `core` = **15 tools**: `workflows` + `debug` + `enable_tools`; `full` and `primitives` omit it).
   - Calling `enable_tools {"categories": ["debug_extra" | "symbolic" | "system" | "workflows" | "all"]}` merges the requested category into the active tool registry immediately, queues `notifications/tools/list_changed` (emitted on stdio by `run_stdio`), and hides `enable_tools` once all categories are active. Paired `SKILL.md` and `references/*.md` instruct agents to unlock specialized categories on demand rather than restarting the server.
-- **Interactive multi-turn protocol & watchpoint QA fixes (tested on `tests/symfit/interactive/protocol_vault_game.c`)**:
+- **Interactive multi-turn protocol & watchpoint QA fixes (tested on a local `protocol_vault_game.c` multi-stage stdin fixture, also used as Hard Suite v5 task `h5_0007`; the fixture source is not checked into this repository)**:
   1. **Clean guest `stdout` (`tcg/tcg.c`)**: Gated unconditional `[TCG-CONFIG]` startup `printf` spam (~930 bytes) behind `SYMFIT_TCG_DEBUG` on `stderr`, restoring clean guest protocol `stdout`.
   2. **Mid-`syscall_block` breakpoint & watchpoint arming (`linux-user/ia-rpc.c`, `dynamiq/src/dynamiq/session.py`)**: Added `ia_update_active_flag_locked()` + `tb_flush()` to `ia_handle_set_breakpoints` and `tb_flush()` to `ia_handle_set_watchpoints`, preserved armed breakpoints when `resume_until_address`/`resume_until_any_address` times out while blocked in `read(0)`, and updated `write_stdin_and_advance` to re-sync breakpoints/watchpoints before unblocking stdin and wait past the stale pre-write `syscall_block`.
   3. **Exact watchpoint PC reporting & continue-past-watchpoint (`accel/tcg/tcg-runtime-symsan.c`, `linux-user/ia-rpc.c`, `dynamiq/src/dynamiq/backends/qemu_user_instrumented.py`)**: Forwarded host `GETPC()` directly from watchpoint TCG helpers into `symsan_stop_for_watchpoint`, synced `ia_rpc_set_exec_state(IA_EXEC_PAUSED)` from the restored guest PC (`write_watchpoint_hit_pc`/`skip_pc`, `read_watchpoint_hit_pc`/`skip_pc`, `last_block_pc`/`last_insn_pc`), returned `"pc"` in `ia_handle_query_status`, cleared stale `last_insn_pc`/`read_watchpoint_matched`/`start_paused` in `ia_handle_resume`, and propagated live `"pc"` in `QemuUserInstrumentedBackend._apply_runtime_status`.
