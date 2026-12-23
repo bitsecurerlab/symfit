@@ -659,6 +659,33 @@ bool shadow_is_concrete(uintptr_t addr, size_t n) {
 void shadow_commit(uintptr_t addr, size_t n, const label_t *in) {
   SHADOW_ASSERT(g_initialized);
   if (!range_ok(addr, n)) return;
+  // A published page is stable for the process lifetime.  Scalar stores to a
+  // warm page need only its data lock; the generic window engine is still
+  // needed for publication and page-straddling atomic commits.
+  if (g_cache_enabled && n <= kAtomicBytes &&
+      page_base(addr) == page_base(addr + n - 1)) {
+    const uintptr_t page = page_base(addr);
+    CacheEntry &e = cache_slot(page);
+    if (e.key == (page | 1) && e.page) {
+      const unsigned s = shard_of_page(page);
+      label_t *dst = e.page->labels + (addr - page);
+      bool changed = false;
+      data_lock(s);
+      for (size_t i = 0; i < n; ++i) {
+        if (dst[i] != in[i]) {
+          dst[i] = in[i];
+          changed = true;
+        }
+      }
+      if (changed) {
+        uint64_t v = ++g_data[s].version;
+        SHADOW_ASSERT(v != 0);
+        (void)v;
+      }
+      data_unlock(s);
+      return;
+    }
+  }
   for (size_t done = 0; done < n;) {
     size_t w = n - done < kWindowBytes ? n - done : kWindowBytes;
     commit_window(addr + done, w, in + done);

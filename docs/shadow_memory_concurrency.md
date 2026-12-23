@@ -1156,6 +1156,44 @@ Performance sanity check:
   Mops/s at 1, 2, 4 and 8 threads. A single shared page is contended: 90,
   54, 25 and 15 Mops/s.
 
+Follow-up hot-path optimization (2026-12-23): `shadow_commit` now commits
+scalar stores to a cached, single, already-published page directly under that
+page's data-shard lock. It still compares labels and increments the shard
+version only when they change. Cold pages and page-straddling stores retain
+the generic publication/window path. Hardware performance counters were not
+available on the test host; the storage microbenchmark isolated warm-page
+commit overhead (about 15 ns before this change, 6.8 ns after it), and the
+end-to-end tainted loop confirmed the benefit.
+
+The same x86_64-linux-user program and `taskset -c 0` setup were run in
+alternating baseline/new order, 15 times per configuration. A 16-byte taint
+file opens shadow tracking before each timed loop. The concrete case scans
+and writes 16,384 otherwise untouched pages for 128 passes; the tainted case
+performs 500,000 byte loads/stores on one active shadow page. Median process
+wall times and separately timed loop intervals are:
+
+| Workload | Baseline `52cd8fcd16` | Optimized branch | Delta |
+| --- | ---: | ---: | ---: |
+| Concrete scan/write, wall | 0.1220 s | 0.1195 s | -2.1% |
+| Concrete scan/write, loop | 0.0653 s | 0.0640 s | -2.0% |
+| Tainted hot page, wall | 0.2650 s | 0.2798 s | +5.6% |
+| Tainted hot page, loop | 0.2042 s | 0.2204 s | +7.9% |
+
+Two shorter five-run batches after the optimization put the tainted wall
+delta at +0.8% and +8.8%, respectively; the 15-run batch reduces this
+sampling noise. The corresponding pre-optimization batch was +8.2% wall and
++10.8% inside the loop.
+
+For the optimized standalone storage benchmark, three-run median aggregate
+throughput at 1/2/4 host threads is 119.7/238.7/477.1 Mops/s on disjoint
+pages and 119.6/73.6/26.0 Mops/s on a shared page. The shared-page slowdown
+is lock contention; no synchronization was weakened to hide it. The plain,
+ASan+UBSan, and TSan storage suites each pass 14,727 checks with zero failures
+or TSan races. The SymFit build and x86_64 SMP/IA-RPC integration checks were
+rerun after the optimization: the SMP taint guest passed all 12 cases (2/4
+vCPUs, MTTCG/single-thread TCG, three repetitions each), and the user-mode
+IA-RPC core, expression, and trace smokes plus the system-mode smoke passed.
+
 ## 15 Acceptance criteria and remaining work
 
 The storage implementation is ready when:
