@@ -137,7 +137,16 @@ def stage_mcp_plugin(workspace: Path, arm: str, api_log: Path, *, runner: str = 
     if arm_env is None:
         if runner == "opencode":
             cfg_path = workspace / "opencode.json"
-            cfg_path.write_text(json.dumps({"$schema": "https://opencode.ai/config.json", "mcp": {}}, indent=2) + "\n")
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "$schema": "https://opencode.ai/config.json",
+                        "mcp": {"dynamiq": {"type": "local", "command": ["true"], "enabled": False}},
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
             return cfg_path
         return None
     env = {

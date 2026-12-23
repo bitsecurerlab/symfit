@@ -941,7 +941,6 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
     time_budget_s = min(_MAX_TIME_BUDGET_S, max(1.0, float(arguments.get("time_budget_s", _DEFAULT_TIME_BUDGET_S))))
 
     t0 = time.monotonic()
-    deadline = t0 + time_budget_s
     seed = _build_kernel_seed(arguments)
 
     if use_snapshot and snapshot_name:
@@ -1007,6 +1006,7 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
     best_input = seed
     best_depth = -1
     stop_reason = "frontier_exhausted"
+    deadline = time.monotonic() + time_budget_s
 
     try:
         while frontier and iterations < max_iterations and solves < max_solves:
@@ -1156,7 +1156,8 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
                 if not pc_str or not label:
                     continue
                 taken = bool(entry.get("taken", False))
-                ctx_key = str(entry.get("context") or f"d{idx}").lower()
+                ctx_raw = str(entry.get("context") or "").lower()
+                ctx_key = f"{ctx_raw}:d{idx}" if ctx_raw else f"d{idx}"
                 flip_key = (pc_str, not taken, ctx_key)
                 if flip_key in attempted_flips:
                     continue
@@ -1202,7 +1203,8 @@ def run_kernel_concolic_search(arguments: dict[str, Any], session: Any) -> dict[
                     break
                 pc_str = str(entry["pc"]).lower()
                 taken = bool(entry.get("taken", False))
-                ctx_key = str(entry.get("context") or f"d{idx}").lower()
+                ctx_raw = str(entry.get("context") or "").lower()
+                ctx_key = f"{ctx_raw}:d{idx}" if ctx_raw else f"d{idx}"
                 flip_key = (pc_str, not taken, ctx_key)
                 attempted_flips.add(flip_key)
                 attempts_this_run += 1

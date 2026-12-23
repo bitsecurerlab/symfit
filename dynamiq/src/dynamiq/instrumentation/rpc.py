@@ -46,7 +46,7 @@ class InstrumentationRpcClient:
                 except OSError as exc:
                     sock.close()
                     last_error = exc
-                    if exc.errno not in {errno.ENOENT, errno.ECONNREFUSED}:
+                    if exc.errno not in {errno.ENOENT, errno.ECONNREFUSED, errno.EAGAIN}:
                         raise
                     if time.time() >= deadline:
                         raise InstrumentationRpcError(
@@ -89,7 +89,11 @@ class InstrumentationRpcClient:
         request itself; execution is forward-only, so the caller decides.
         """
         self.close()
-        self.connect()
+        try:
+            self.connect()
+        except Exception:
+            self._needs_reconnect = True
+            raise
 
     def request(
         self,

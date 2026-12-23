@@ -639,7 +639,10 @@ class QemuSystemInstrumentedBackend:
 
     def solve_path_constraint(self, label: str, negate: bool = True) -> dict[str, Any]:
         self._require_started()
-        return self._response(self._rpc_request("solve_path_constraint", {"label": label, "negate": negate}))
+        return self._response(
+            self._rpc_request("solve_path_constraint", {"label": label, "negate": negate}, timeout=20.0),
+            refresh_live_status=False,
+        )
 
     @staticmethod
     def _u64(v: "int | str") -> str:
@@ -656,13 +659,16 @@ class QemuSystemInstrumentedBackend:
         base is subtracted from min/max so you get reach directly.
         Returns {min, max, min_hex, max_hex, soundness}."""
         self._require_started()
-        return self._response(self._rpc_request("query_value_range", {
-            "label": label,
-            "lo": self._u64(lo),
-            "hi": self._u64(hi),
-            "base": self._u64(base),
-            "relaxation": relaxation,
-        }))
+        return self._response(
+            self._rpc_request("query_value_range", {
+                "label": label,
+                "lo": self._u64(lo),
+                "hi": self._u64(hi),
+                "base": self._u64(base),
+                "relaxation": relaxation,
+            }, timeout=20.0),
+            refresh_live_status=False,
+        )
 
     def query_value_eq(self, label: str, target: "int | str",
                        relaxation: str = "auto") -> dict[str, Any]:
@@ -670,11 +676,14 @@ class QemuSystemInstrumentedBackend:
         under the path constraints? Returns {status: 'sat'|'unsat', assignments,
         soundness}; on sat the assignments are the input bytes for concrete replay."""
         self._require_started()
-        return self._response(self._rpc_request("query_value_eq", {
-            "label": label,
-            "target": self._u64(target),
-            "relaxation": relaxation,
-        }))
+        return self._response(
+            self._rpc_request("query_value_eq", {
+                "label": label,
+                "target": self._u64(target),
+                "relaxation": relaxation,
+            }, timeout=20.0),
+            refresh_live_status=False,
+        )
 
     def set_constraint_pc_filter(self, ranges: list[dict[str, str]]) -> dict[str, Any]:
         self._require_started()
